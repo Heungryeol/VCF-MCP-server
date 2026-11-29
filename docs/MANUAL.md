@@ -1,4 +1,4 @@
-# VCF MCP Server 매뉴얼 (v1.0)
+# VCF MCP Server 매뉴얼 (v0.9)
 
 1. [무엇인가](#1-무엇인가)
 2. [준비물](#2-준비물)
@@ -205,7 +205,7 @@ read -rs PKR_VAR_vcenter_password && export PKR_VAR_vcenter_password   # 화면�
 1. 지금 체크아웃된 커밋을 git bundle 로 묶습니다(커밋되지 않은 수정이 있으면 멈춥니다).
 2. Packer 가 Photon 5 VM 을 무인 설치하고, 코드를 `/opt/brcm-mcp` 에 clone 한 뒤 `install.sh` 를 돌립니다.
 3. VM 안에서 **오프라인 시험**(게이트웨이, 네 제품 서버, 설치 도구)과 서비스 기동 확인이 돕니다. 하나라도 실패하면 OVA 가 만들어지지 않습니다.
-4. 배포 화면의 입력 칸(vApp 속성)을 더해 `dist/brcm-mcp-<버전>-<커밋>.ova`(예: `brcm-mcp-1.0-1a2b3c4.ova`)와 `.sha256` 을 만듭니다.
+4. 배포 화면의 입력 칸(vApp 속성)을 더해 `dist/brcm-mcp-<버전>-<커밋>.ova`(예: `brcm-mcp-0.9-1a2b3c4.ova`)와 `.sha256` 을 만듭니다.
 
 끝나면 빌드용 vCenter 에 남은 **빌드 VM(`brcm-mcp-photon5-build`)을 지웁니다**(빌드 IP 를 쥐고 있습니다).
 
@@ -287,23 +287,128 @@ VCF Operations for Logs 는 기본값 `LOGS_HOST=auto` 로 Operations 계정을 
 
 ## 6. AI 에이전트에 등록
 
-```bash
-brcm-setup token     # 등록할 헤더 한 줄: "Authorization: Apikey <토큰>"
-```
+연결을 마친 MCP 서버를 VCF 의 **Private AI Services(PAIS)** 에이전트에 붙이고, 사용자는 **Open WebUI** 에서 그 에이전트와 대화합니다.
+Open WebUI pipe(6.5)는 **PAIS 앞에 Authentik 이 있는 구성**을 전제로 합니다(Authentik OAuth2 password grant 로 토큰을 받습니다).
+에이전트에 넣을 지시문과 Open WebUI 에 올릴 pipe 코드는 이 저장소에 있습니다.
 
-에이전트(MCP 클라이언트)에 다음을 넣습니다.
+| 파일 | 쓰는 곳 |
+|---|---|
+| `pais/agent-instructions.txt` | PAIS 에이전트의 **Instructions** 칸(파일 내용 전체, 약 18,000자) |
+| `pais/agent-description.txt` | PAIS 에이전트의 **Description** 칸 |
+| `openwebui/pais_multi_agent_pipe.py` | Open WebUI 의 **Function**(pipe) — PAIS 에이전트를 Open WebUI 모델 목록에 보여 줍니다 |
+| `openwebui/update_function.py` | 이미 올린 pipe 코드를 새 버전으로 바꿀 때(선택) |
+
+### 6.1 MCP 주소와 토큰 확인 (VM 에서)
+
+```bash
+brcm-setup selftest  # 에이전트가 여는 것과 같은 MCP 세션 — 도구 목록이 나와야 합니다
+brcm-setup token     # PAIS 에 넣을 헤더 한 줄: "Authorization: Apikey <토큰>"
+```
 
 | 항목 | 값 |
 |---|---|
 | URL | `http://<VM 주소>:8080/mcp` |
 | 전송 방식 | Streamable HTTP |
-| 헤더 | `brcm-setup token` 이 출력한 `Authorization` 한 줄 |
+| 헤더 | 이름 `Authorization`, 값은 `brcm-setup token` 출력에서 콜론(`:`) 뒤 전부(보통 `Apikey <토큰>`) |
 
-토큰을 바꾸려면 `brcm-setup token rotate`(바꾼 뒤 에이전트 쪽 헤더도 고칩니다).
-작은 컨텍스트의 모델을 쓰면 `brcm-setup profile 16k` 또는 `4k` 로 답 크기를 맞춥니다.
+PAIS 가 돌고 있는 곳(Supervisor 네임스페이스)에서 VM 의 8080 으로 닿아야 합니다.
 
-에이전트에 보이는 도구는 제품마다 접두어가 다릅니다: `vcenter_*`, `nsx_*`, `ops_*`, `logs_*`.
-대부분의 질문은 `vcenter_query` · `nsx_query` · `ops_query` · `logs_query` 에 **사용자의 문장을 그대로** 넘기면 됩니다.
+### 6.2 PAIS 에 MCP 서버 등록
+
+1. VCF Automation 에 로그인해 조직을 고르고 **Build & Deploy** → 네임스페이스 → **Services** → **Private AI** → **Agent Builder** 로 들어갑니다.
+2. **MCP** → **MCP Servers** → **Add server**.
+3. 값을 넣고 **Add** 합니다.
+
+   | 필드 | 값 |
+   |---|---|
+   | Name | 예: `vcf-mcp` |
+   | Transport type | `Streamable HTTP` |
+   | Endpoint URL | `http://<VM 주소>:8080/mcp` |
+   | Custom header | `Authorization` = `brcm-setup token` 출력의 콜론 뒤 전부(보통 `Apikey <토큰>`) |
+
+4. 도구 목록이 나오면 **APPROVE ALL TOOLS** 를 누릅니다. 네 제품(vCenter·NSX·Operations·Logs)이 모두 연결된 기본 설정에서는 도구 10개가 보입니다: `vcenter_query` · `vcenter_server_info` · `nsx_query` · `nsx_server_info` · `ops_query` · `ops_top_n` · `ops_get_metric` · `logs_query` · `logs_incident` · `logs_correlate`. 연결된 제품의 도구만 보입니다(vSphere 만 등록하면 `vcenter_*` 둘). 지금 어떤 도구가 있는지는 `brcm-setup selftest` 가 보여 줍니다.
+
+- PAIS 에서는 등록한 헤더를 고칠 수 없습니다. `brcm-setup token rotate` 로 토큰을 바꾸면 서버를 지우고 다시 등록합니다.
+- `brcm-setup update` 로 도구가 늘거나 바뀐 버전을 받았으면(`brcm-setup selftest` 의 도구 목록이 달라졌으면), 서버를 지우고 다시 등록한 뒤 **APPROVE ALL TOOLS** 를 다시 누릅니다(PAIS 는 처음 받은 도구 목록을 기억합니다).
+- **서버를 다시 등록했으면 에이전트에도 도구를 다시 붙입니다**: 에이전트 편집 → **Tools** 에서 옛 도구를 빼고 **Add tools** 로 새로 승인된 도구를 고른 뒤 저장합니다(6.3 의 3단계). 하지 않으면 에이전트가 지워진 서버의 도구를 가리킨 채 남습니다.
+
+### 6.3 PAIS 에이전트 만들기
+
+1. **Agent Builder** → **Create Agent**.
+2. 값을 넣습니다.
+
+   | 항목 | 값 |
+   |---|---|
+   | Name | 예: `vcf-ops-agent` |
+   | Description | `pais/agent-description.txt` 내용 |
+   | Model Endpoint | **도구 호출(tool calling)을 지원하는** 모델 |
+   | Instructions | 켜고 `pais/agent-instructions.txt` 내용 **전체**를 붙여 넣습니다(줄이지 않습니다) |
+   | Knowledge base | 붙이지 않습니다 — 문서·KB 검색은 MCP 서버가 합니다 |
+   | Session | **Use session 은 Off** — 이어 보기("나머지 보여줘")는 서버가 기억합니다. 켜면 대화가 길어질수록 턴이 무거워집니다 |
+
+3. **Tools** → **Add tools** 에서 6.2 에서 승인한 도구를 모두 고르고 **Create** 합니다.
+
+지시문은 **컨텍스트 16K 이상** 모델에 맞춘 것입니다. 이 저장소에는 4K 모델용 지시문이 없으므로 4K 모델은 지원하지 않습니다(지시문만으로 4K 를 넘습니다).
+
+| 시험한 조합 | 값 |
+|---|---|
+| 모델 | `gemma-4-26b-a4b-gptq` |
+| 서빙 | vLLM 0.30.0 — `--max-model-len 16384 --gpu-memory-utilization 0.85 --max-num-seqs 16 --enable-prefix-caching --enable-auto-tool-choice --tool-call-parser gemma4 --reasoning-parser gemma4 --language-model-only` |
+| PAIS 모델 설정 | 응답 토큰 상한(`max_tokens`) **1,500 이상** — 작으면 표가 있는 답이 중간에 잘립니다 |
+| 서버 답 크기 | `brcm-setup profile 16k`(OVA 기본값과 같음) |
+
+다른 모델도 도구 호출을 지원하고 컨텍스트가 16K 이상이면 쓸 수 있지만, 위 조합 말고는 시험하지 않았습니다.
+
+### 6.4 Playground 에서 확인
+
+Agent Builder 의 **Playground** 에서 새 세션으로 물어봅니다.
+
+| 질문 | 불려야 하는 도구 | 정상 |
+|---|---|---|
+| `VM 목록 보여줘` → `나머지 보여줘` | `vcenter_query` 두 번 | 표, 이어지는 표 |
+| `NSX 알람 보여줘` | `nsx_query` | NSX 알람 표 |
+| `지난 일주일 동안 CPU 사용률이 가장 높았던 VM 5개` | `ops_query` 또는 `ops_top_n` | Operations 값 |
+| `NSX 인증서 교체는 어떻게 해?` | `nsx_query` | 문서 답 |
+
+도구를 부르지 않고 말로만 답하면 모델이 도구 호출을 지원하지 않거나 Tools 에 도구가 붙지 않은 것입니다.
+VM 에서 `brcm-setup calls` 로 게이트웨이가 받은 호출을 볼 수 있습니다.
+
+### 6.5 Open WebUI 에 pipe 올리기
+
+pipe 는 PAIS 의 OpenAI 호환 API 로 에이전트 목록을 읽어 Open WebUI 모델로 보여 주고, 질문을 그 에이전트로 넘깁니다.
+PAIS 토큰은 **Authentik 의 OAuth2 password grant** 로 받습니다(PAIS 앞에 Authentik 이 있는 구성). 다른 IdP 를 쓰면 토큰을 받는 부분(`_fetch_token`)을 그 IdP 에 맞게 바꿔야 합니다.
+
+1. Open WebUI 에 관리자로 로그인 → **관리자 패널 → Functions → + (새 Function)**.
+2. 이름을 정하고(예: `PAIS Multi Agent Pipe`) 코드 칸을 `openwebui/pais_multi_agent_pipe.py` 내용으로 바꾼 뒤 **저장**하고 **켭니다**.
+3. Function 의 **Valves**(톱니바퀴)에 접속 정보를 넣습니다.
+
+   | Valve | 값 |
+   |---|---|
+   | `PAIS_API_BASE_URL` | `https://<PAIS 주소>/api/v1/compatibility/openai/v1` |
+   | `AUTHENTIK_TOKEN_URL` | `https://<Authentik 주소>/application/o/token/` |
+   | `OIDC_CLIENT_ID` | PAIS 용 Authentik 애플리케이션(OAuth2 provider)의 Client ID |
+   | `OIDC_CLIENT_SECRET` | Confidential 클라이언트일 때만. Public 이면 비웁니다 |
+   | `OIDC_USERNAME` | PAIS 접근 그룹(예: `pais-users`)에 든 Authentik **서비스 계정** 이름 |
+   | `OIDC_PASSWORD` | 그 계정의 **App Password(앱 비밀번호) 토큰** — Authentik 관리 화면 → Directory → Tokens and App passwords 에서 그 사용자의 App password 로 만듭니다. 로그인 비밀번호를 넣으면 토큰 발급이 실패합니다 |
+   | `VERIFY_SSL` | 사설 CA 를 Open WebUI 가 신뢰하기 전까지 `false`, 운영에서는 `true`(Open WebUI 컨테이너에 CA 묶음을 넣고 `SSL_CERT_FILE` 로 가리킵니다) |
+
+   그 밖의 Valve(대화 이력 다듬기·힌트·칩)는 기본값 그대로 둡니다.
+4. 모델 목록에 PAIS 에이전트 이름(6.3 에서 정한 Name)이 보이면 연결된 것입니다. 목록에 오류 문구가 보이면 그 문구가 원인입니다(토큰 발급 실패·주소 오류 등).
+5. **관리자 패널 → 설정 → 인터페이스** 에서
+   - **후속 질문 생성(Follow Up Generation)** 을 켭니다 — 답 끝의 "이어서 물어볼 만한 것" 이 질문 칩으로 보입니다.
+   - **작업 모델(Task Model)** 의 외부(External) 칸은 비워 두거나 이 pipe 의 모델로 둡니다. 다른 모델을 고르면 칩·제목이 pipe 를 거치지 않습니다.
+   - 사용자마다 **설정 → 인터페이스 → Follow-Up Auto-Generation**(기본 켬)이 켜져 있어야 칩이 보입니다.
+   - 제대로 걸렸으면 Open WebUI 로그에 `pais pipe: Open WebUI task follow_up_generation answered locally` 가 찍힙니다.
+6. 새 채팅에서 6.4 의 질문을 물어 같은 답이 나오는지 봅니다.
+
+- **코드를 새 버전으로 바꾼 뒤에는 Valves 를 다시 확인합니다.** 코드를 저장하면 Valves 가 빈 기본값으로 돌아갈 수 있습니다(`invalid_client` 오류가 그 증상입니다).
+- 코드만 바꾸는 스크립트: `OPENWEBUI_URL=https://<open webui> OPENWEBUI_KEY=<관리자 API 키> OPENWEBUI_FUNCTION_ID=<Function ID> python3 openwebui/update_function.py`(사설 CA 면 `--insecure`). Function ID 는 Functions 화면의 주소나 모델 ID 의 앞부분(`<Function ID>.<에이전트 ID>`)에서 봅니다.
+- pipe 는 Open WebUI 0.10 에서 시험했습니다. Function 에는 `httpx` 가 필요합니다(Open WebUI 이미지에 들어 있습니다).
+
+### 6.6 다른 MCP 클라이언트
+
+PAIS 가 아닌 MCP 클라이언트도 6.1 의 URL·헤더로 붙일 수 있습니다. 에이전트에 보이는 도구는 제품마다 접두어가 다릅니다: `vcenter_*`, `nsx_*`, `ops_*`, `logs_*`.
+대부분의 질문은 `vcenter_query` · `nsx_query` · `ops_query` · `logs_query` 에 **사용자의 문장을 그대로** 넘기면 됩니다 — 지시문(`pais/agent-instructions.txt`)이 그 규칙을 담고 있으니 다른 클라이언트의 시스템 프롬프트로도 씁니다.
 
 ## 7. 운영
 
@@ -354,7 +459,7 @@ brcm-setup token     # 등록할 헤더 한 줄: "Authorization: Apikey <토큰>
 | 에이전트가 401 을 받음 | `brcm-setup token` 의 헤더(스킴 포함)를 그대로 넣었는지 |
 | 답이 중간에 잘림 | `brcm-setup profile` 로 모델 컨텍스트에 맞는 크기를 고름 |
 
-## 10. 알려진 한계 (v1.0)
+## 10. 알려진 한계 (v0.9)
 
 이 판에서 알고 있지만 고치지 않은 동작입니다. 문장을 바꿔 물으면 닿는 항목은 그 방법을 함께 적었습니다. 우회가 없는 항목도 있습니다. 다음 판에서 줄여 갑니다.
 

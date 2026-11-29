@@ -4,7 +4,7 @@ VMware Cloud Foundation(VCF)·vSphere 환경을 자연어로 조회하는 **MCP 
 vCenter, NSX, VCF Operations, VCF Operations for Logs 를 하나의 MCP 엔드포인트로 묶고,
 제품 문서·KB 검색을 함께 제공합니다. 모든 호출은 **읽기 전용**입니다.
 
-- 버전: **1.0** (`VERSION` 파일)
+- 버전: **0.9** (`VERSION` 파일)
 - 이 저장소만 있으면 OVA 를 직접 빌드해 vCenter 에 임포트할 수 있습니다. KB 묶음(`kb/`)이 함께 들어 있어 따로 받을 것이 없습니다.
 
 ```
@@ -35,6 +35,8 @@ brcm-setup status
 brcm-setup check
 brcm-setup token
 ```
+
+4) 에이전트 연결: PAIS 에 MCP 서버를 등록하고 에이전트에 `pais/agent-instructions.txt` 를 붙인 뒤, Open WebUI 에 `openwebui/pais_multi_agent_pipe.py` 를 Function 으로 올립니다 — [매뉴얼 6장](docs/MANUAL.md#6-ai-에이전트에-등록).
 
 vSphere Client 의 "OVF 템플릿 배포" 로 임포트해도 됩니다. 배포 화면의 입력 칸(네트워크, root, 제품 접속 정보)을 채우면 첫 부팅 때 적용됩니다.
 

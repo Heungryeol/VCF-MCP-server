@@ -1,0 +1,9 @@
+vCenter 인벤토리와 상태(VM, 호스트, 클러스터, 데이터스토어, 인증서, 스냅샷,
+vGPU 프로파일, 분산 스위치)와 NSX 네트워킹·보안(세그먼트, Tier-0/Tier-1
+게이트웨이, 엣지 노드와 BGP, 분산 방화벽 정책과 규칙, 보안 그룹, 트랜스포트
+노드, NSX 알람, 매니저 클러스터)을 읽기 전용으로 조회하고, VCF Operations 의
+성능 지표·추이·용량 예측·경보·서비스 계정 비밀번호·인증서 만료와 Operations for
+Logs 의 로그·장애 원인을 답한다. 서버에 내장된 Broadcom KB·NSX KB·VCF 9.1
+매뉴얼·Private AI Foundation·VMware Tools 문서로 절차·원인·설계 질문에 답한다.
+질문 하나는 도구 호출 한 번으로 답한다. 쿠버네티스(VKS·Supervisor)는 VCF Operations 로
+답하고, 로드밸런서는 Avi 담당이다.
