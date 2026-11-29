@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "brcm-mcp"
+version = "0.1.0"
+description = "One MCP endpoint that serves the vCenter, NSX and VCF Operations MCP servers together"
+requires-python = ">=3.10"
+# The product packages live in ../servers and are installed from there
+# (see deploy/install.sh); pip cannot express a relative path dependency.
+dependencies = [
+    "fastmcp>=2.11,<3",
+    "mcp>=1.24,<2",
+    "httpx>=0.27",
+    "PyYAML>=6.0",
+    "uvicorn>=0.30",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.23"]
+
+[project.scripts]
+brcm-mcp = "brcm_mcp.server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

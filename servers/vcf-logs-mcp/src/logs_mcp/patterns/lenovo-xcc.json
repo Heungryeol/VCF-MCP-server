@@ -1,0 +1,175 @@
+{
+ "pack": "lenovo-xcc",
+ "version": "2026-10-14",
+ "source": "https://pubs.lenovo.com/xcc3/ (XClarity Controller 3 Messages and Codes; ThinkSystem V4)",
+ "docs_from": [
+  "broadcom",
+  "vendor"
+ ],
+ "patterns": [
+  {
+   "id": "xcc.event",
+   "component": "Lenovo XCC/UEFI",
+   "severity": "warning",
+   "match": [
+    "\\bFQX[A-Z]{2}[A-Z0-9]{4,8}[A-Z]?\\b"
+   ],
+   "hint": [
+    "FQXSP",
+    "FQXSF"
+   ],
+   "title": "Lenovo XCC/UEFI 이벤트(FQX 코드)",
+   "meaning": "XCC(BMC)나 UEFI 가 기록한 하드웨어 이벤트다(FQXSP… XCC, FQXSF… UEFI). 코드별 뜻·조치는 서버의 Messages Reference 에 있다.",
+   "check": "코드를 XCC 메시지 가이드에서 조회, XCC 웹의 Event Log",
+   "docs": "Lenovo XClarity Controller event FQXSP",
+   "docs_from": [
+    "vendor"
+   ],
+   "generic": true
+  },
+  {
+   "id": "xcc.memory",
+   "component": "Lenovo SR650 V4 memory",
+   "severity": "critical",
+   "match": [
+    "DIMM\\s*\\d+.*(uncorrectable|failed|disabled|PFA)",
+    "[Uu]ncorrectable (memory|ECC)\\b.*(DIMM|memory|error)"
+   ],
+   "hint": [
+    "DIMM",
+    "uncorrectable"
+   ],
+   "title": "메모리(DIMM) 정정 불가·비활성",
+   "meaning": "DIMM 에서 정정할 수 없는 오류가 났거나 DIMM 이 꺼졌다. PSOD·재부팅으로 이어진다.",
+   "check": "XCC 의 DIMM 슬롯 번호, 같은 슬롯의 correctable 증가 이력, 교체",
+   "docs": "uncorrectable memory error DIMM",
+   "kb": [
+    "kb-373203"
+   ]
+  },
+  {
+   "id": "xcc.memory_ce",
+   "component": "Lenovo SR650 V4 memory",
+   "severity": "warning",
+   "match": [
+    "\\b(correctable|CE)\\b.{0,80}\\b(memory|DIMM)\\b.{0,80}\\b(threshold|limit|exceed)",
+    "\\b(DIMM|memory)\\b.{0,80}(?<!un)correctable.{0,80}\\b(threshold|limit|exceed)"
+   ],
+   "hint": [
+    "correctable",
+    "logging limit"
+   ],
+   "title": "메모리 정정 오류 임계 초과",
+   "meaning": "정정된(correctable) 메모리 오류가 한도를 넘었다. 정정 불가 오류의 전조일 수 있다.",
+   "check": "해당 DIMM 추세, 펌웨어(UEFI/XCC) 버전",
+   "docs": "correctable memory error threshold DIMM",
+   "kb": [
+    "kb-373203"
+   ]
+  },
+  {
+   "id": "xcc.cpu",
+   "component": "Lenovo SR650 V4 CPU",
+   "severity": "critical",
+   "match": [
+    "(processor|CPU)\\s*\\d*.*(IERR|internal error|thermal trip|configuration error)",
+    "CATERR"
+   ],
+   "hint": [
+    "IERR",
+    "CATERR",
+    "thermal trip"
+   ],
+   "title": "프로세서 치명 오류(IERR/CATERR·과열 정지)",
+   "meaning": "CPU 가 내부 오류나 과열로 멈췄다.",
+   "check": "XCC 이벤트, 쿨링(팬)·흡기 온도, UEFI 펌웨어",
+   "docs": "processor IERR CATERR",
+   "kb": [
+    "kb-336323"
+   ]
+  },
+  {
+   "id": "xcc.power",
+   "component": "Lenovo SR650 V4 power",
+   "severity": "error",
+   "match": [
+    "(power supply|PSU)\\s*\\d*.*(fail|lost|removed|input lost)",
+    "[Pp]ower (supply )?redundancy.*(lost|degraded)"
+   ],
+   "hint": [
+    "power supply",
+    "PSU",
+    "redundancy"
+   ],
+   "title": "전원 공급 장치 장애·이중화 손실",
+   "meaning": "PSU 하나가 꺼졌거나 입력을 잃었다. 남은 PSU 로 동작하지만 이중화가 없다.",
+   "check": "PDU·전원 케이블, PSU 상태 LED, 교체",
+   "docs": "power supply failure redundancy lost",
+   "docs_from": [
+    "vendor"
+   ]
+  },
+  {
+   "id": "xcc.fan_temp",
+   "component": "Lenovo SR650 V4 cooling",
+   "severity": "error",
+   "match": [
+    "[Ff]an\\s*\\d*.*(fail|fault|below|removed)",
+    "(temperature|thermal).*(critical|upper|exceed|over)"
+   ],
+   "hint": [
+    "fan",
+    "temperature",
+    "thermal"
+   ],
+   "title": "팬 고장·온도 임계",
+   "meaning": "팬이 멈췄거나 온도가 임계를 넘었다. 성능 제한(throttling)·정지로 이어질 수 있다.",
+   "check": "팬 교체, 랙 흡기 온도, GPU 슬롯 근처 공기 흐름(L40S 는 패시브 쿨링)",
+   "docs": "fan failure temperature critical",
+   "docs_from": [
+    "vendor"
+   ]
+  },
+  {
+   "id": "xcc.drive",
+   "component": "Lenovo SR650 V4 storage",
+   "severity": "error",
+   "match": [
+    "\\b[Dd]rive\\b\\s*\\d*.*\\b(fault|fail(?:ed|ure)?|PFA|predictive)\\b",
+    "\\b(RAID|virtual drive|logical drive|drive array)\\b.*\\b(degraded|rebuild\\w*|offline)\\b"
+   ],
+   "hint": [
+    "drive",
+    "PFA",
+    "degraded"
+   ],
+   "title": "드라이브 장애·예측 경고(PFA)",
+   "meaning": "드라이브가 고장 났거나 고장 예측(PFA)을 냈다. vSAN 이면 디스크 그룹이 영향받는다.",
+   "check": "드라이브 슬롯, vSAN 디스크 상태, 교체",
+   "docs": "drive predictive failure PFA",
+   "docs_from": [
+    "vendor"
+   ]
+  },
+  {
+   "id": "xcc.pcie",
+   "component": "Lenovo SR650 V4 PCIe",
+   "severity": "error",
+   "match": [
+    "PCIe.*(error|fault|degraded)",
+    "(slot|riser)\\s*\\d+.*(fault|error)"
+   ],
+   "hint": [
+    "PCIe",
+    "riser"
+   ],
+   "title": "PCIe 오류(슬롯·라이저)",
+   "meaning": "PCIe 장치(GPU, NIC, HBA)와의 링크에 오류가 났다.",
+   "check": "슬롯 번호로 장치 확인, GPU Xid 79 와 같은 시각인지",
+   "docs": "PCIe error slot riser",
+   "kb": [
+    "kb-336323"
+   ]
+  }
+ ]
+}

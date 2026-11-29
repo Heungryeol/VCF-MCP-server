@@ -1,0 +1,219 @@
+{
+ "pack": "db",
+ "version": "2026-10-14",
+ "source": "Oracle (ORA- error reference), PostgreSQL (server log), MySQL/MariaDB (error log), Microsoft SQL Server (ERRORLOG) documentation; regex ideas after VCF AIops 2.1.0 (Apache-2.0), rewritten",
+ "docs_from": [
+  "vendor"
+ ],
+ "patterns": [
+  {
+   "id": "db.oracle_internal",
+   "component": "Oracle",
+   "severity": "critical",
+   "match": [
+    "\\bORA-(?:00)?600\\b",
+    "\\bORA-0?7445\\b"
+   ],
+   "hint": [
+    "ORA-00600",
+    "ORA-07445",
+    "ORA-600"
+   ],
+   "title": "Oracle 내부 오류(ORA-00600 / ORA-07445)",
+   "meaning": "DB 커널의 내부 오류·예외다. 대개 Oracle 버그나 손상이며 인수([...])가 사례를 가른다. 세션이 끊기고 반복되면 인스턴스가 내려갈 수 있다.",
+   "check": "alert.log 의 인수와 trace 파일, Oracle Support 의 ORA-600/7445 lookup 도구, 같은 시각 스토리지·메모리 오류",
+   "docs": "Oracle ORA-00600 internal error ORA-07445"
+  },
+  {
+   "id": "db.oracle_memory",
+   "component": "Oracle",
+   "severity": "error",
+   "match": [
+    "\\bORA-0?4031\\b",
+    "\\bORA-0?4030\\b"
+   ],
+   "hint": [
+    "ORA-04031",
+    "ORA-04030"
+   ],
+   "title": "Oracle 메모리 부족(ORA-04031 shared pool / ORA-04030 PGA)",
+   "meaning": "SGA 의 shared pool(04031) 이나 프로세스 메모리(04030)가 부족했다. 파라미터(SGA/PGA 크기), 단편화, 바인드 변수 없는 SQL 이 흔한 원인이다.",
+   "check": "오류의 풀 이름·요청 크기, SGA/PGA 설정(sga_target, pga_aggregate_target), VM 메모리와 벌룬(ballooning), 같은 시각 OS 메모리 오류",
+   "docs": "Oracle ORA-04031 shared pool ORA-04030 memory"
+  },
+  {
+   "id": "db.oracle_corruption",
+   "component": "Oracle",
+   "severity": "critical",
+   "match": [
+    "\\bORA-0?1578\\b",
+    "\\bORA-(?:00)?353\\b",
+    "\\bORA-27072\\b",
+    "\\bORA-0?1115\\b"
+   ],
+   "hint": [
+    "ORA-01578",
+    "ORA-00353",
+    "ORA-27072",
+    "ORA-01115"
+   ],
+   "title": "Oracle 블록 손상·파일 I/O 오류(ORA-01578 / 00353 / 27072 / 01115)",
+   "meaning": "데이터 블록이나 리두 로그가 손상되었거나(01578, 00353) 데이터 파일 읽기·쓰기가 OS 수준에서 실패했다(27072, 01115). 스토리지 경로·디스크 오류와 같은 시각인 경우가 많다.",
+   "check": "같은 시각 게스트 I/O 오류·ESXi 스토리지 패턴(APD·sense), RMAN validate / DBVERIFY, 백업에서 복구 필요 여부",
+   "docs": "Oracle ORA-01578 block corruption ORA-27072 file I/O error"
+  },
+  {
+   "id": "db.oracle_archiver",
+   "component": "Oracle",
+   "severity": "critical",
+   "match": [
+    "\\bORA-(?:00)?257\\b",
+    "\\bORA-19809\\b",
+    "\\bORA-16038\\b",
+    "\\bORA-16014\\b"
+   ],
+   "hint": [
+    "ORA-00257",
+    "ORA-19809",
+    "ORA-16038",
+    "ORA-16014"
+   ],
+   "title": "Oracle 아카이브 로그 공간 부족(ORA-00257 / 19809 / 16038)",
+   "meaning": "아카이브 로그를 쓸 공간(FRA, 아카이브 대상)이 없어 DB 가 멈춘다(archiver stuck). 아카이브 백업·삭제가 밀렸거나 FRA 크기가 작다.",
+   "check": "db_recovery_file_dest_size 와 사용량(v$recovery_area_usage), 아카이브 백업·삭제 작업 상태, 아카이브 대상 파일시스템 공간",
+   "docs": "Oracle ORA-00257 archiver error ORA-19809 recovery area"
+  },
+  {
+   "id": "db.oracle_bgproc",
+   "component": "Oracle",
+   "severity": "critical",
+   "match": [
+    "\\bORA-(?:00)?47[012]\\b",
+    "\\bORA-29740\\b",
+    "\\bORA-(?:00)?494\\b"
+   ],
+   "hint": [
+    "ORA-00470",
+    "ORA-00471",
+    "ORA-29740",
+    "ORA-00494"
+   ],
+   "title": "Oracle 백그라운드 프로세스 종료·인스턴스 축출(ORA-00470/471/472 / 29740 / 494)",
+   "meaning": "LGWR·DBWR·PMON 같은 핵심 프로세스가 죽었거나(인스턴스 종료) RAC 에서 인스턴스가 축출되었다(29740). OS 메모리 부족, 스토리지 지연, RAC 인터커넥트 끊김이 흔한 원인이다.",
+   "check": "alert.log 의 직전 오류(I/O·메모리), 같은 시각 게스트 OOM·hung task·ESXi 패턴, RAC 면 인터커넥트 네트워크와 CSS 로그",
+   "docs": "Oracle ORA-00470 LGWR terminated ORA-29740 evicted"
+  },
+  {
+   "id": "db.oracle_other",
+   "component": "Oracle",
+   "severity": "warning",
+   "match": [
+    "\\bORA-\\d{5}\\b"
+   ],
+   "hint": [],
+   "title": "Oracle 오류(ORA-, 기타 코드)",
+   "meaning": "Oracle 이 오류 코드를 기록했다. 코드별 뜻은 Oracle Error Messages 문서에 있다. 애플리케이션 오류(제약 조건·잠금 대기)인 경우가 많다.",
+   "check": "코드와 메시지, 같은 코드의 반복 여부, 위의 전용 패턴(내부·메모리·손상·아카이브)에 든 코드인지",
+   "docs": "Oracle ORA error code",
+   "generic": true
+  },
+  {
+   "id": "db.postgres_panic",
+   "component": "PostgreSQL",
+   "severity": "critical",
+   "match": [
+    "\\bPANIC:\\s",
+    "\\bdatabase system was interrupted\\b",
+    "\\bcould not write to file\\b.{0,80}\\bNo space left\\b",
+    "\\bthe database system is in recovery mode\\b"
+   ],
+   "hint": [
+    "PANIC",
+    "database system was interrupted",
+    "in recovery mode"
+   ],
+   "title": "PostgreSQL PANIC·복구 모드",
+   "meaning": "서버 프로세스가 PANIC 으로 죽어 전체가 재시작·복구 중이거나, WAL/데이터 디렉터리에 쓰지 못했다(공간 없음). 디스크 가득 참과 스토리지 오류가 흔한 원인이다.",
+   "check": "데이터·WAL 디렉터리의 공간, 같은 시각 게스트 I/O 오류·OOM, 서버 재시작 뒤 복구 완료 줄, 복제 슬롯이 WAL 을 붙잡고 있는지",
+   "docs": "PostgreSQL PANIC database system was interrupted recovery mode"
+  },
+  {
+   "id": "db.postgres_fatal",
+   "component": "PostgreSQL",
+   "severity": "error",
+   "match": [
+    "\\bFATAL:\\s+(?:the database system is (?:starting up|shutting down)|remaining connection slots are reserved|sorry, too many clients already|could not (?:open|read|write|access|create))",
+    "\\bout of shared memory\\b",
+    "\\bERROR:\\s+(?:could not extend file|deadlock detected)"
+   ],
+   "hint": [
+    "too many clients",
+    "remaining connection slots",
+    "out of shared memory",
+    "deadlock detected"
+   ],
+   "title": "PostgreSQL 연결 한도·공유 메모리·교착",
+   "meaning": "연결 수가 max_connections 에 닿았거나(too many clients), 공유 메모리(락 테이블)가 부족하거나, 교착(deadlock)이 났다. 연결 풀 없는 애플리케이션과 급증한 요청이 흔한 원인이다.",
+   "check": "max_connections 와 현재 연결 수(pg_stat_activity), 연결 풀러(pgbouncer) 사용 여부, max_locks_per_transaction, 교착이면 관련 쿼리",
+   "docs": "PostgreSQL too many clients out of shared memory deadlock"
+  },
+  {
+   "id": "db.postgres_auth",
+   "component": "PostgreSQL",
+   "severity": "warning",
+   "match": [
+    "\\bFATAL:\\s+password authentication failed for user \\\"(?P<user>[^\\\"]+)\\\"",
+    "\\bFATAL:\\s+no pg_hba\\.conf entry for host \\\"(?P<source>[^\\\"]+)\\\", user \\\"(?P<user>[^\\\"]+)\\\""
+   ],
+   "hint": [
+    "password authentication failed",
+    "pg_hba.conf entry"
+   ],
+   "title": "PostgreSQL 인증 실패(비밀번호 / pg_hba.conf)",
+   "meaning": "클라이언트가 틀린 비밀번호나 허용되지 않은 주소에서 접속했다. 바뀐 비밀번호를 모르는 애플리케이션·모니터링 계정이 흔하고, 반복되면 무차별 시도일 수 있다.",
+   "check": "사용자·출발지(host)·반복 횟수, 그 계정을 쓰는 애플리케이션의 설정, pg_hba.conf 의 허용 범위",
+   "docs": "PostgreSQL password authentication failed pg_hba.conf"
+  },
+  {
+   "id": "db.mysql",
+   "component": "MySQL/MariaDB",
+   "severity": "error",
+   "match": [
+    "\\bInnoDB: (?:Database page corruption|Assertion failure|Unable to lock|Operating system error)",
+    "\\bmysqld got signal (?:6|11)\\b",
+    "\\bis marked as crashed and (?:should be repaired|last \\(automatic\\?\\) repair failed)",
+    "\\[ERROR\\].{0,80}\\bDisk is full\\b",
+    "\\[ERROR\\] \\[MY-\\d+\\] \\[InnoDB\\]"
+   ],
+   "hint": [
+    "InnoDB",
+    "mysqld got signal",
+    "marked as crashed"
+   ],
+   "title": "MySQL/MariaDB 손상·크래시·디스크 가득 참",
+   "meaning": "InnoDB 가 페이지 손상이나 assertion 으로 멈췄거나, mysqld 가 시그널(6/11)로 죽었거나, 테이블이 crashed 로 표시되었다. 디스크 가득 참·스토리지 오류·OOM 이 흔한 원인이다.",
+   "check": "같은 시각 게스트 OOM·I/O 오류·디스크 공간, innodb_force_recovery 필요 여부, 백업 상태, CHECK TABLE / mysqlcheck",
+   "docs": "MySQL InnoDB page corruption mysqld got signal 11 table marked as crashed"
+  },
+  {
+   "id": "db.mssql",
+   "component": "Microsoft SQL Server",
+   "severity": "critical",
+   "match": [
+    "\\bThe transaction log for database '[^']+' is full\\b",
+    "\\bError: (?:9002|823|824|825|833|17883), Severity: \\d+",
+    "\\bI/O requests taking longer than 15 seconds\\b",
+    "\\bSQL Server detected a logical consistency-based I/O error\\b"
+   ],
+   "hint": [
+    "I/O requests taking longer",
+    "transaction log for database",
+    "logical consistency-based I/O error"
+   ],
+   "title": "SQL Server I/O 오류·지연·트랜잭션 로그 가득 참",
+   "meaning": "SQL Server 가 디스크 I/O 오류·논리 손상(823/824/825), 15초 넘는 I/O(833), 로그 가득 참(9002), 스케줄러 멈춤(17883)을 기록했다. 스토리지 지연과 같은 시각인 경우가 많고, 9002 는 로그 백업 누락이 흔하다.",
+   "check": "같은 시각 ESXi 스토리지 패턴·데이터스토어 지연, DBCC CHECKDB, 로그 백업 일정과 파일 증가 설정, 833 이면 그 파일의 데이터스토어",
+   "docs": "SQL Server error 823 824 833 9002 transaction log full"
+  }
+ ]
+}

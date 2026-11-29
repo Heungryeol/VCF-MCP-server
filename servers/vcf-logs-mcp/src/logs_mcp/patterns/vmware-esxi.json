@@ -1,0 +1,448 @@
+{
+ "pack": "vmware-esxi",
+ "version": "2026-10-14",
+ "source": "https://techdocs.broadcom.com/ (ESXi, vSAN) + Broadcom KB",
+ "docs_from": [
+  "broadcom",
+  "vendor"
+ ],
+ "patterns": [
+  {
+   "id": "esxi.apd",
+   "component": "ESXi storage",
+   "severity": "critical",
+   "match": [
+    "\\bAPD\\b.*(start|timeout|enter)",
+    "All Paths Down"
+   ],
+   "hint": [
+    "APD",
+    "All Paths Down"
+   ],
+   "title": "스토리지 경로 전부 끊김(All Paths Down)",
+   "meaning": "호스트가 데이터스토어로 가는 모든 경로를 잃었다. 원인은 스토리지 쪽(어레이, 스위치, 케이블)인 경우가 많다.",
+   "check": "같은 시간 다른 호스트에도 같은 줄이 있는지(공용 스토리지 문제), 스위치 포트·HBA 링크 로그",
+   "docs": "All Paths Down APD lost access to volume",
+   "kb": [
+    "kb-318712"
+   ]
+  },
+  {
+   "id": "esxi.vmfs_hb",
+   "component": "ESXi storage",
+   "severity": "error",
+   "match": [
+    "[Ll]ost access to volume",
+    "[Ss]uccessfully restored access to volume"
+   ],
+   "hint": [
+    "Lost access to volume"
+   ],
+   "title": "VMFS 하트비트 시간 초과(lost access to volume)",
+   "meaning": "호스트가 데이터스토어 하트비트를 제때 쓰지 못했다. 짧게 끊겼다 'restored' 가 따라오면 경로 지연, 오래가면 APD 로 이어진다.",
+   "check": "같은 시각 경로·SCSI sense 줄, 데이터스토어 지연, 'restored access' 가 따라왔는지",
+   "docs": "Lost access to volume due to connectivity issues VMFS heartbeat"
+  },
+  {
+   "id": "esxi.pdl",
+   "component": "ESXi storage",
+   "severity": "critical",
+   "match": [
+    "Permanent Device Loss",
+    "\\bPDL\\b",
+    "0x5 0x25 0x0"
+   ],
+   "hint": [
+    "Permanent Device Loss",
+    "PDL"
+   ],
+   "title": "스토리지 장치 영구 손실(Permanent Device Loss)",
+   "meaning": "어레이가 LUN 을 더 이상 제공하지 않는다고 알렸다(언매핑·삭제·장애).",
+   "check": "어레이에서 LUN 매핑, 의도한 제거인지",
+   "docs": "Permanent Device Loss PDL LUN",
+   "kb": [
+    "kb-318712"
+   ]
+  },
+  {
+   "id": "esxi.scsi_sense",
+   "component": "ESXi storage",
+   "severity": "warning",
+   "match": [
+    "Valid sense data: 0x[0-9a-f]+ 0x[0-9a-f]+",
+    "nmp_ThrottleLogForDevice",
+    "H:0x[1-9a-f]"
+   ],
+   "hint": [
+    "Valid sense data",
+    "nmp_ThrottleLogForDevice"
+   ],
+   "title": "SCSI 명령 실패(sense code)",
+   "meaning": "장치가 명령을 거절하거나 경로가 오류를 냈다. H:(호스트 쪽) D:(장치 쪽) 코드로 어느 쪽인지 갈린다.",
+   "check": "sense key·ASC 값으로 KB 검색, 같은 naa ID 가 반복되는지",
+   "docs": "SCSI sense code H:0x D:0x Valid sense data"
+  },
+  {
+   "id": "esxi.path_dead",
+   "component": "ESXi storage",
+   "severity": "warning",
+   "match": [
+    "path .* (dead|is down)",
+    "state in doubt",
+    "Path redundancy .* (degraded|lost)"
+   ],
+   "hint": [
+    "path",
+    "redundancy"
+   ],
+   "title": "스토리지 경로 이중화 저하(path down / redundancy degraded)",
+   "meaning": "경로 하나 이상이 내려갔다. 남은 경로로 서비스는 되지만 이중화가 없다.",
+   "check": "HBA·스위치 포트 링크, 멀티패스 정책",
+   "docs": "path redundancy degraded storage path dead",
+   "kb": [
+    "kb-318850"
+   ]
+  },
+  {
+   "id": "esxi.net_lost",
+   "component": "ESXi network",
+   "severity": "critical",
+   "match": [
+    "Lost network connectivity on virtual switch"
+   ],
+   "hint": [
+    "Lost network connectivity"
+   ],
+   "title": "포트그룹 네트워크 단절(업링크 전부 다운)",
+   "meaning": "가상 스위치의 업링크가 모두 내려가 그 포트그룹의 VM·vmk 가 통신하지 못한다.",
+   "check": "상단 스위치(Arista) 양쪽 포트, MLAG, 케이블",
+   "docs": "Lost network connectivity on virtual switch uplinks down"
+  },
+  {
+   "id": "esxi.nic_down",
+   "component": "ESXi network",
+   "severity": "warning",
+   "match": [
+    "vmnic\\d+.*(link (is )?down|Link Down|NIC Link is Down)",
+    "Lost uplink redundancy"
+   ],
+   "hint": [
+    "vmnic",
+    "uplink redundancy"
+   ],
+   "title": "물리 NIC 링크 다운 / 업링크 이중화 손실",
+   "meaning": "호스트의 vmnic 링크가 내려갔거나 포트그룹의 업링크 이중화가 사라졌다.",
+   "check": "상단 스위치(Arista) 같은 시각 인터페이스 로그, 케이블·트랜시버",
+   "docs": "vmnic link down lost uplink redundancy",
+   "kb": [
+    "kb-318898"
+   ]
+  },
+  {
+   "id": "esxi.psod",
+   "component": "ESXi kernel",
+   "severity": "critical",
+   "match": [
+    "\\bPSOD\\b",
+    "Purple Screen",
+    "#PF Exception",
+    "@BlueScreen",
+    "\\bPANIC\\b.*vmkernel",
+    "VMkernel.*(?<![\\w-])panic\\b(?! handler)"
+   ],
+   "hint": [
+    "PSOD",
+    "Purple Screen",
+    "PF Exception",
+    "panic"
+   ],
+   "title": "ESXi 커널 패닉(PSOD)",
+   "meaning": "호스트가 퍼플 스크린으로 멈췄다. 직전의 하드웨어(MCE, 메모리)·드라이버 줄이 원인 단서다.",
+   "check": "코어 덤프(vmkernel-zdump), 같은 시각 XCC 이벤트·MCE, 드라이버/펌웨어 호환성(HCL)",
+   "docs": "purple diagnostic screen PSOD core dump",
+   "kb": [
+    "kb-343033"
+   ]
+  },
+  {
+   "id": "esxi.mce_fatal",
+   "component": "ESXi hardware",
+   "severity": "critical",
+   "match": [
+    "(MCE|Machine Check).*(uncorrect|fatal|\\bUC\\b|PCC)",
+    "Machine Check Exception"
+   ],
+   "hint": [
+    "Machine Check",
+    "MCE"
+   ],
+   "title": "정정 불가 하드웨어 오류(Machine Check Exception)",
+   "meaning": "프로세서가 정정할 수 없는 하드웨어 오류를 보고했다. PSOD 로 이어진다.",
+   "check": "XCC 이벤트 로그의 DIMM·CPU 항목, 코어 덤프, 펌웨어 버전",
+   "docs": "Machine Check Exception MCE PSOD ESXi",
+   "kb": [
+    "kb-372284"
+   ]
+  },
+  {
+   "id": "esxi.mce",
+   "component": "ESXi hardware",
+   "severity": "warning",
+   "match": [
+    "vmkernel.*\\bMCE\\b",
+    "\\bMCA\\b.*(error|bank)",
+    "Machine Check.*[Cc]orrected"
+   ],
+   "hint": [
+    "MCE",
+    "Machine Check"
+   ],
+   "title": "CPU/메모리 정정 하드웨어 오류(MCE, corrected)",
+   "meaning": "프로세서가 정정된(corrected) 하드웨어 오류를 보고했다. 같은 bank/DIMM 에서 늘면 정정 불가의 전조다.",
+   "check": "XCC 이벤트 로그의 DIMM·CPU 항목, 같은 bank/DIMM 반복 여부, 펌웨어 버전",
+   "docs": "Machine Check Exception MCE ESXi hardware error",
+   "kb": [
+    "kb-372284"
+   ]
+  },
+  {
+   "id": "esxi.ha_isolation",
+   "component": "vSphere HA",
+   "severity": "critical",
+   "match": [
+    "(fdm|vSphere HA|\\bHA\\b).{0,80}\\bhost\\b.{0,40}\\b(is |was |became |now )?isolated\\b(?!\\s*[=:]\\s*(false|0))",
+    "[Hh]ost (is |was )?isolated\\b(?!\\s*[=:]\\s*(false|0))",
+    "fdm.{0,80}\\b(partitioned\\b(?!\\s*[=:]\\s*(false|0))|lost .{0,20}heartbeat)",
+    "host is partitioned"
+   ],
+   "hint": [
+    "isolated",
+    "partitioned",
+    "fdm"
+   ],
+   "title": "HA 격리·분할(isolation / partition)",
+   "meaning": "HA 에이전트가 관리망 하트비트를 잃었다. 격리 대응으로 VM 이 꺼지거나 다른 호스트에서 다시 켜질 수 있다.",
+   "check": "관리 vmk 의 링크·게이트웨이 ping, 같은 시각 스위치 로그, HA 이벤트",
+   "docs": "vSphere HA host isolation partition heartbeat",
+   "kb": [
+    "kb-318653"
+   ]
+  },
+  {
+   "id": "esxi.hostd",
+   "component": "ESXi agents",
+   "severity": "error",
+   "match": [
+    "hostd.{0,80}\\b(crash(ed)?|Panic|core dump|restart(ed|ing))\\b",
+    "vpxa.{0,80}\\b(crash(ed)?|core dump|exited|died|restart(ed|ing))\\b",
+    "hostd.{0,40}not responding"
+   ],
+   "hint": [
+    "hostd",
+    "vpxa"
+   ],
+   "title": "관리 에이전트(hostd/vpxa) 이상",
+   "meaning": "호스트 관리 서비스가 죽었거나 응답하지 않는다. vCenter 에서 호스트가 Not Responding 으로 보일 수 있다.",
+   "check": "hostd.log·vpxa.log, 메모리(ramdisk) 부족, 서비스 재시작 이력",
+   "docs": "hostd crash vpxa not responding host disconnected",
+   "kb": [
+    "kb-344682"
+   ]
+  },
+  {
+   "id": "esxi.disconnect",
+   "component": "vCenter-ESXi",
+   "severity": "error",
+   "match": [
+    "(lost connection|disconnected) (to|from) vCenter",
+    "Host .* (is )?not responding",
+    "heartbeat.*vpxd"
+   ],
+   "hint": [
+    "lost connection",
+    "not responding",
+    "disconnected"
+   ],
+   "title": "vCenter 와 연결 끊김(Not Responding)",
+   "meaning": "vCenter 가 호스트 하트비트(UDP 902)를 받지 못했다.",
+   "check": "관리망, 방화벽 902, hostd 상태, 호스트 재부팅 여부",
+   "docs": "ESXi host not responding disconnected vCenter heartbeat 902",
+   "kb": [
+    "kb-344682"
+   ]
+  },
+  {
+   "id": "esxi.ntp",
+   "component": "ESXi time",
+   "severity": "warning",
+   "match": [
+    "\\bntpd?\\b.*(no server suitable|unreachable|time reset|step)",
+    "time (drift|skew)",
+    "clock.*(unsynchron|drift)"
+   ],
+   "hint": [
+    "ntp",
+    "time drift",
+    "clock"
+   ],
+   "title": "시간 동기화 문제(NTP)",
+   "meaning": "시간 차이는 인증서·SSO·vSAN·로그 상관분석을 모두 틀어지게 한다.",
+   "check": "NTP 서버 도달성(UDP 123), 모든 호스트·vCenter·NSX 의 시간 비교",
+   "docs": "NTP time synchronization ESXi drift",
+   "kb": [
+    "kb-312204"
+   ]
+  },
+  {
+   "id": "esxi.memory",
+   "component": "ESXi memory",
+   "severity": "warning",
+   "match": [
+    "Admission check failed for memory",
+    "MemSched.*(admission|fail)",
+    "ran out of memory|Out of memory"
+   ],
+   "hint": [
+    "Admission check failed",
+    "MemSched",
+    "out of memory"
+   ],
+   "title": "메모리 부족·할당 실패",
+   "meaning": "VM 전원 켜기나 서비스가 메모리 예약을 못 받았다.",
+   "check": "호스트 메모리 사용률(Operations), 예약·리소스 풀 한도",
+   "docs": "admission check failed memory resource"
+  },
+  {
+   "id": "esxi.vsan_disk",
+   "component": "vSAN",
+   "severity": "critical",
+   "match": [
+    "(?<![/\\w])vSAN\\b(?!:[0-9a-f]{6}).{0,120}(?<!::)\\b(disk|device)\\b(?!::).{0,200}(failed(?! to run)|failure|unhealthy|permanent)",
+    "\\b(disk|device)\\b(?!::).{0,200}marked as unhealthy",
+    "\\bLSOM\\w*\\b.*(error|fail)",
+    "\\bPLOG\\w*\\b.*(error|fail)"
+   ],
+   "hint": [
+    "vSAN",
+    "LSOM",
+    "PLOG"
+   ],
+   "title": "vSAN 디스크 장애",
+   "meaning": "vSAN 이 디스크(또는 디스크 그룹)를 비정상으로 표시했다. 데이터는 다른 복제본으로 서비스된다.",
+   "check": "vSAN Health 의 Physical disk, 드라이브 펌웨어·컨트롤러 드라이버(HCL), XCC 드라이브 이벤트",
+   "docs": "vSAN disk failure unhealthy LSOM"
+  },
+  {
+   "id": "esxi.vsan_congestion",
+   "component": "vSAN",
+   "severity": "warning",
+   "match": [
+    "(\\bvSAN\\b|\\bLSOM\\b|\\bDOM\\b).{0,80}[Cc]ongestion(?!\\s+control)",
+    "vSAN.{0,60}\\b(high|excessive|exceed\\w*)\\b.{0,20}\\blatency\\b",
+    "vSAN.{0,60}\\bslow\\b",
+    "(vSAN|\\bDOM\\b).{0,80}\\bobject\\b.{0,60}\\b(inaccessible|reduced availability)\\b"
+   ],
+   "hint": [
+    "Congestion",
+    "inaccessible",
+    "reduced availability"
+   ],
+   "title": "vSAN 혼잡·객체 가용성 저하",
+   "meaning": "쓰기가 밀리거나 일부 객체가 접근 불가·가용성 저하 상태다.",
+   "check": "vSAN 성능(지연·혼잡), resync 진행, 네트워크(vSAN vmk) 오류",
+   "docs": "vSAN congestion object inaccessible reduced availability"
+  },
+  {
+   "id": "esxi.cert",
+   "component": "ESXi security",
+   "severity": "warning",
+   "match": [
+    "^(?!.*(?:MACHINE_SSL_CERT|TRUSTED_ROOTS|SOLUTION_USERS?|__MACHINE_CERT|\\bvmcad?\\b|\\bvmware-stsd?\\b|\\bcertificate-manager\\b)).*certificate\\w*.{0,160}?(expired|will expire|not yet valid)",
+    "certificate_?expired",
+    "SSL.{0,60}handshake.{0,40}fail"
+   ],
+   "hint": [
+    "certificate",
+    "handshake"
+   ],
+   "title": "인증서 만료·핸드셰이크 실패",
+   "meaning": "인증서가 만료되었거나 시간이 맞지 않아 TLS 연결이 실패했다.",
+   "check": "인증서 만료일(Operations 인증서 관리), NTP",
+   "docs": "certificate expired ESXi renew",
+   "docs_from": []
+  },
+  {
+   "id": "esxi.datastore_full",
+   "component": "ESXi storage",
+   "severity": "critical",
+   "match": [
+    "(?:\\bFil\\d|\\bFS3|VMFS|vmfs|datastore).{0,160}No space left on device",
+    "datastore .{0,80}(is full|out of space)"
+   ],
+   "hint": [
+    "No space left"
+   ],
+   "title": "데이터스토어 공간 부족",
+   "meaning": "호스트가 데이터스토어에 쓰지 못했다(공간 없음). 그 위의 VM 이 멈추거나 스냅샷·스왑을 만들지 못한다.",
+   "check": "데이터스토어 사용률·씬 프로비저닝 과할당(Operations), 오래된 스냅샷·스왑 파일, 같은 시각 그 데이터스토어의 VM",
+   "docs": "datastore full no space left on device VMFS",
+   "kb": [
+    "kb-318352"
+   ],
+   "asked_as": [
+    "데이터스토어 공간 부족",
+    "데이터스토어 공간이 부족",
+    "데이터스토어 공간 없",
+    "데이터스토어 공간이 없",
+    "데이터스토어 가득",
+    "데이터스토어가 가득",
+    "데이터스토어 꽉",
+    "데이터스토어가 꽉",
+    "datastore full",
+    "datastore is full",
+    "datastore out of space",
+    "no more space for virtual disk"
+   ],
+   "asked_with": "데이터\\s*스토어|datastore|virtual disk|가상\\s*디스크",
+   "not_asked_with": "(?<![a-z])vsan(?![a-z])|^(?!.*(?:데이터\\s*스토어|datastore)).*(?:/storage|/tmp|파티션|partition|ramdisk|램디스크|scratch|스크래치|(?<![a-z])vcsa(?![a-z])|v(?:center|센터)\\s*\\S*\\s*(?:디스크|disk)|nsx\\s*manager|sddc\\s*manager)",
+   "next": [
+    "There is no more space for virtual disk 오류 해결 방법"
+   ]
+  },
+  {
+   "id": "esxi.syslog_remote",
+   "component": "ESXi syslog",
+   "severity": "error",
+   "match": [
+    "vmsyslogd\\.remote\\.failure",
+    "Remote logging to this host has stopped"
+   ],
+   "hint": [
+    "vmsyslogd",
+    "Remote logging"
+   ],
+   "title": "원격 syslog 전송 끊김(Logs 로 못 보냄)",
+   "meaning": "호스트가 Logs 서버로의 syslog(TLS) 연결을 잃었다. 끊긴 동안의 로그는 빠졌을 수 있다.",
+   "check": "Logs 서버 도달성·인증서(줄에 찍힌 SSL://호스트:포트), 호스트 syslog 설정(esxcli system syslog), 같은 시각 Logs 서버 부하",
+   "docs": "ESXi remote syslog host unreachable vmsyslogd"
+  },
+  {
+   "id": "esxi.ha_vm_reset",
+   "component": "vSphere HA",
+   "severity": "warning",
+   "match": [
+    "Guest heartbeat is lost",
+    "Reset no \\d+ failed for VM",
+    "going to reset state because failure timer expired"
+   ],
+   "hint": [
+    "Guest heartbeat",
+    "failure timer expired"
+   ],
+   "title": "HA VM 모니터링: 게스트 하트비트 끊김·리셋",
+   "meaning": "VMware Tools 하트비트가 끊겨 HA 가 VM 을 리셋하려 했다(또는 실패).",
+   "check": "그 VM 의 VMware Tools 상태·게스트 OS 멈춤, HA VM 모니터링 민감도",
+   "docs": "vSphere HA VM monitoring guest heartbeat reset"
+  }
+ ]
+}

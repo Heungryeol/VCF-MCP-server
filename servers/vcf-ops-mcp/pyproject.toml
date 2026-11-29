@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "product-mcp"
+version = "0.1.0"
+description = "MCP server exposing the full product Server (vSphere Automation) REST API via meta tools"
+requires-python = ">=3.10"
+dependencies = [
+    "fastmcp>=2.11,<3",
+    "httpx>=0.27",
+    "PyYAML>=6.0",
+    "uvicorn>=0.30",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.23"]
+# REST 가 못 하는 전수 속성 질의(Tools, 스냅샷 등)를 쓸 때만 필요하다.
+#   pip install '.[vim]'   또는   pip install pyvmomi
+vim = ["pyvmomi>=8.0"]
+# 한국 공휴일(음력·대체공휴일)을 기준선 비교(baseline.py)에서 휴일로 다룰 때. 없으면 저장소의 정적 표(2026~27).
+# Korean public holidays for the baseline comparison; without it the shipped static table (2026-27) is used.
+holidays = ["holidays>=0.60"]
+
+[project.scripts]
+product-mcp = "product_mcp.server:main"
+product-mcp-conformance = "product_mcp.conformance:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

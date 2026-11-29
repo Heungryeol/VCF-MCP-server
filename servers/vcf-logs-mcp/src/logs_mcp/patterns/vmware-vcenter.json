@@ -1,0 +1,303 @@
+{
+ "pack": "vmware-vcenter",
+ "version": "2026-10-14",
+ "source": "Broadcom KB / VCF 9.1 docs",
+ "docs_from": [
+  "broadcom",
+  "vendor"
+ ],
+ "patterns": [
+  {
+   "id": "vc.service",
+   "component": "vCenter",
+   "severity": "error",
+   "match": [
+    "vmon.*(service .* (crash|exited|stopped|failed))",
+    "\\b(vpxd|vsphere-ui|vmware-stsd|vmdird)\\b.* (crash|exited|failed to start)"
+   ],
+   "hint": [
+    "vmon",
+    "vpxd",
+    "failed to start"
+   ],
+   "title": "vCenter 서비스 중단",
+   "meaning": "vCenter 어플라이언스의 서비스가 죽거나 시작하지 못했다.",
+   "check": "service-control --status, /storage/log 사용률, vpxd.log",
+   "docs": "vCenter service failed to start vmon",
+   "docs_from": []
+  },
+  {
+   "id": "vc.disk_full",
+   "component": "vCenter",
+   "severity": "critical",
+   "match": [
+    "/storage/\\w+.*(100%|full|no space)",
+    "^(?=.*(?:\\b(?:vpxd|vsphere-ui|vsphere-client|vmon|envoy|applmgmt|vmware-sps|sps|vpostgres|vcenter-server|vmware-vapi|lookupsvc|sts|vmdird|vmcad|cis-license|vmware-updatemgr|wcp|vmware-analytics|vmware-vmon|vmware-stsd)\\b|/storage/))(?!.*(?:vmkernel|\\bFil\\d|\\bFS3|VMFS|vmfs|datastore|\\.vmdk)).*No space left on device"
+   ],
+   "hint": [
+    "No space left",
+    "storage"
+   ],
+   "title": "vCenter 디스크 가득 참",
+   "meaning": "어플라이언스 파티션이 가득 차 서비스가 멈출 수 있다.",
+   "check": "df -h, /storage/log·/storage/db 정리 KB",
+   "docs": "vCenter storage log partition full no space left",
+   "kb": [
+    "kb-323922"
+   ]
+  },
+  {
+   "id": "vc.db",
+   "component": "vCenter",
+   "severity": "error",
+   "match": [
+    "(vpxd|vpostgres).*(database|DB).*(error|fail|connection)",
+    "(?:vpostgres|vmware-vpostgres|VCDB).*FATAL"
+   ],
+   "hint": [
+    "postgres",
+    "database"
+   ],
+   "title": "vCenter DB 오류",
+   "meaning": "vpxd 가 내장 DB(vPostgres)와 통신하지 못했다.",
+   "check": "vpostgres 서비스, /storage/db 용량",
+   "docs": "vCenter vPostgres database connection error"
+  },
+  {
+   "id": "vc.dvport_state",
+   "component": "vCenter 이벤트",
+   "severity": "info",
+   "match": [
+    "\\bdvPort\\b.{0,80}\\bwas (disconnected|blocked)\\b"
+   ],
+   "hint": [],
+   "title": "분산 스위치 포트 끊김·차단 (이벤트)",
+   "meaning": "VM 전원 끄기·vMotion·포트 그룹 변경 때도 남는 vCenter 이벤트다. 그 자체로는 장애가 아니다.",
+   "check": "같은 시각 그 VM 의 전원·vMotion 작업, 작업 없이 반복되면 업링크·포트 그룹 설정",
+   "docs": "vSphere Distributed Switch port blocked disconnected"
+  },
+  {
+   "id": "vc.dvport_link_down",
+   "component": "vCenter 이벤트",
+   "severity": "warning",
+   "match": [
+    "\\bdvPort\\b.{0,80}\\blink was down\\b"
+   ],
+   "hint": [
+    "link was down"
+   ],
+   "title": "분산 스위치 포트 링크 다운",
+   "meaning": "분산 스위치 포트의 링크가 내려갔다. 업링크면 그 호스트의 네트워크 이중화가 줄고, VM 포트면 그 VM 의 NIC 가 끊겼다.",
+   "check": "같은 시각 ESXi vmnic 링크 다운·업링크 이중화 손실 로그, 그 포트의 VM·업링크, 물리 스위치 포트",
+   "docs": "vSphere Distributed Switch dvPort link down"
+  },
+  {
+   "id": "vc.permission_changed",
+   "component": "vCenter 이벤트",
+   "severity": "info",
+   "match": [
+    "\\bPermission (changed|created|removed|deleted) for\\b"
+   ],
+   "hint": [],
+   "title": "권한 변경 (감사 이벤트)",
+   "meaning": "누군가(또는 서비스 계정)가 vCenter 권한을 바꿨다. 장애가 아니라 감사 기록이다.",
+   "check": "변경한 사용자·대상 객체, 예정된 작업인지",
+   "docs": "vCenter permission changed event"
+  },
+  {
+   "id": "vc.network_changed",
+   "component": "vCenter 이벤트",
+   "severity": "info",
+   "match": [
+    "\\bTask: (?:Update virtual NIC|Add virtual NIC|Remove virtual NIC|Update network configuration|Update virtual switch|Reconfigure vSphere Distributed Switch|Reconfigure dvPort group)\\b",
+    "^(?!.*\\bhaTask-)(?!.*\\bVpxLRO\\] -- FINISH\\b).*\\b(?:UpdateVirtualNic|AddVirtualNic|RemoveVirtualNic|UpdateNetworkConfig|UpdateVirtualSwitch|ReconfigureDvs_Task|ReconfigureDVPortgroup_Task)\\b",
+    "^(?=.*\\bTask Created\\s*:\\s*haTask-\\S*?NetworkSystem\\.(?P<op>updateVirtualNic|addVirtualNic|removeVirtualNic|commitTransaction|invokeHostTransactionCall|updateNetworkConfig|updateIpRouteConfig|updateVirtualSwitch|addVirtualSwitch|removeVirtualSwitch|updatePortGroup|addPortGroup|removePortGroup)-\\d).*\\[[^\\]]*?\\buser=(?P<user>\\\"(?:[^\\\"\\\\]|\\\\.)*\\\"|[^\\\"\\]]+)",
+    "\\bTask Created\\s*:\\s*haTask-\\S*?NetworkSystem\\.(?P<op>updateVirtualNic|addVirtualNic|removeVirtualNic|commitTransaction|invokeHostTransactionCall|updateNetworkConfig|updateIpRouteConfig|updateVirtualSwitch|addVirtualSwitch|removeVirtualSwitch|updatePortGroup|addPortGroup|removePortGroup)-\\d",
+    "\\[VpxLRO\\] -- BEGIN\\b.*?\\bhost\\.NetworkSystem\\.(?P<op>updateVirtualNic|addVirtualNic|removeVirtualNic|commitTransaction|invokeHostTransactionCall|updateNetworkConfig|updateIpRouteConfig|updateVirtualSwitch|addVirtualSwitch|removeVirtualSwitch|updatePortGroup|addPortGroup|removePortGroup)\\b"
+   ],
+   "hint": [],
+   "title": "네트워크 구성 변경 (감사 이벤트)",
+   "meaning": "누군가(또는 서비스 계정)가 호스트의 VMkernel 어댑터·vSwitch·분산 스위치 구성을 바꿨다. 그 자체로는 장애가 아니라 감사 기록이다.",
+   "check": "변경한 사용자·시각·호스트, 같은 시각 뒤의 vMotion·vSAN·연결 실패, VMkernel 어댑터 MTU·IP",
+   "docs": "vCenter host network configuration changed virtual NIC"
+  },
+  {
+   "id": "vc.sso_login_failed",
+   "component": "vCenter SSO",
+   "severity": "warning",
+   "match": [
+    "^(?=.*(?:\\bvcenter-server\\b|\\bin SSO\\b|@vsphere\\.local\\b|websso|vmware-identity|\\bvmware-stsd?\\b)).*\\bFailed login (?P<user>\\S+) from (?P<source>[0-9A-Fa-f.:\\[\\]]+)",
+    "^(?=.*(?:\\bvcenter-server\\b|\\bin SSO\\b|@vsphere\\.local\\b|websso|vmware-identity|\\bvmware-stsd?\\b))(?!.*\\bESXi local user account\\b).*\\bFailed login\\b(?!\\s+attempts\\b)"
+   ],
+   "hint": [
+    "Failed login"
+   ],
+   "title": "vCenter SSO 로그인 실패",
+   "meaning": "vCenter SSO 로그인이 틀린 비밀번호·없는 계정으로 실패했다. 짧은 시간에 반복되면 잠금 정책(Lockout Policy)에 따라 계정이 잠긴다.",
+   "check": "KB 326186(잠긴 SSO 계정 Unlock: 다른 SSO 관리자로 Administration > Single Sign-On > Users and Groups > Unlock, 없으면 vdcadmintool 로 재설정), 실패 줄의 출발지 IP 가 알려진 관리 단말·스크립트인지(저장된 옛 비밀번호), Lockout Policy 값",
+   "docs": "vCenter SSO failed login account locked unlock",
+   "kb": [
+    "kb-326186"
+   ],
+   "asked_as": [
+    "로그인 실패",
+    "로그인실패",
+    "failed login",
+    "login fail",
+    "잠금 해제",
+    "잠금해제",
+    "계정 잠",
+    "계정이 잠",
+    "계정 lock",
+    "account lock",
+    "계정 unlock",
+    "account unlock",
+    "user unlock",
+    "unlock account",
+    "unlock user",
+    "lockout"
+   ],
+   "asked_with": "(?<![a-z])sso(?![a-z])|vsphere\\.local|administrator@|vcenter|v센터|브이센터"
+  },
+  {
+   "id": "vc.sso_locked",
+   "component": "vCenter SSO",
+   "severity": "error",
+   "match": [
+    "\\bUser\\s*Account\\s*Locked\\w*\\b.{0,80}\\{Name:\\s*(?P<user>[^,}]+),\\s*Domain:\\s*(?P<domain>[^}]+)\\}",
+    "\\bUserAccountLockedException\\b",
+    "^(?=.*(?:\\bvcenter-server\\b|\\bSSO\\b|vsphere\\.local|websso|vmware-identity|\\bvmware-stsd?\\b|\\bidm\\b|\\bsts\\b)).*\\b(?:user\\s+)?account\\s+(?:is\\s+|was\\s+|has\\s+been\\s+)?locked\\b"
+   ],
+   "hint": [
+    "account is locked",
+    "UserAccountLockedException",
+    "account locked"
+   ],
+   "title": "vCenter SSO 계정 잠김",
+   "meaning": "로그인 실패가 잠금 정책 한도를 넘어 SSO 계정이 잠겼다. 잠금 해제 시간이 지나거나 관리자가 풀 때까지 그 계정으로 로그인할 수 없다.",
+   "check": "KB 326186(다른 SSO 관리자로 Administration > Single Sign-On > Users and Groups > Unlock, 없으면 vdcadmintool 로 재설정), 잠기기 전 실패 줄의 출발지 IP(옛 비밀번호를 쓰는 스크립트·서비스)",
+   "docs": "vCenter SSO account locked unlock password reset",
+   "kb": [
+    "kb-326186"
+   ],
+   "asked_as": [
+    "로그인 실패",
+    "로그인실패",
+    "failed login",
+    "login fail",
+    "잠금 해제",
+    "잠금해제",
+    "계정 잠",
+    "계정이 잠",
+    "계정 lock",
+    "account lock",
+    "계정 unlock",
+    "account unlock",
+    "user unlock",
+    "unlock account",
+    "unlock user",
+    "lockout"
+   ],
+   "asked_with": "(?<![a-z])sso(?![a-z])|vsphere\\.local|administrator@|vcenter|v센터|브이센터"
+  },
+  {
+   "id": "vc.cert_expired",
+   "component": "vCenter 인증서",
+   "severity": "error",
+   "match": [
+    "\\bCertificateExpiredException\\b",
+    "^(?=.*(?:\\bvcenter-server\\b|\\bvpxd\\b|\\bvmcad?\\b|\\bvmware-stsd?\\b|\\bvmdird?\\b|\\bsts\\b|\\bsso\\b|websso|vmware-identity|\\bcertificate-manager\\b|\\bcertmgr\\b|\\bvmon\\b|\\bapplmgmt\\b|\\blookupsvc\\b|\\brhttpproxy\\b|\\benvoy\\b|\\bvcsa\\b))(?!.*\\bHost certificate\\b)(?!.*\\bspherelet\\b).*\\bcertificate\\b.{0,80}\\b(?:has expired|is expired|expired on|not yet valid)\\b",
+    "\\b(?:MACHINE_SSL_CERT|TRUSTED_ROOTS|SOLUTION_USERS?|STS_INTERNAL_SSL_CERT|BACKUP_STORES?|vpxd-extension|vsphere-webclient)\\b.{0,80}\\bexpired\\b"
+   ],
+   "hint": [
+    "CertificateExpiredException",
+    "MACHINE_SSL_CERT",
+    "TRUSTED_ROOTS"
+   ],
+   "title": "vCenter 인증서 만료",
+   "meaning": "vCenter 서비스가 쓰는 인증서(Machine SSL, Solution User, STS, 루트)가 만료되었을 수 있다. 만료된 인증서는 로그인·서비스 시작·호스트 연결을 막는다.",
+   "check": "KB 390983(만료된 Solution User 인증서로 SSO 로그인 실패)·KB 318968(STS 인증서 확인·교체), vCert 로 만료일 확인(for store in $(/usr/lib/vmware-vmafd/bin/vecs-cli store list)), 어느 저장소(store)인지, 시간(NTP) 차이",
+   "docs": "vCenter certificate expired STS machine SSL solution user renew",
+   "source": "regex ideas after VCF AIops 2.1.0 (Apache-2.0), rewritten",
+   "kb": [
+    "kb-390983",
+    "kb-318968"
+   ]
+  },
+  {
+   "id": "vc.cert_expiring",
+   "component": "vCenter 인증서",
+   "severity": "warning",
+   "match": [
+    "\\bAlarm '?Certificate Status'?\\b.{0,80}\\bto (?:Yellow|Red)\\b",
+    "\\b(?:Cert|Certificate)Expir\\w*(?:Event|Alarm|Imminent)\\w*\\b",
+    "^(?=.*(?:\\bvcenter-server\\b|\\bvpxd\\b|\\bvmcad?\\b|\\bcertificate-manager\\b|\\bcertmgr\\b|\\bapplmgmt\\b|\\bvcsa\\b)).*\\bcertificate\\b.{0,80}\\b(?:expires in \\d+ days?|will expire|expiration is imminent|about to expire|expiring)\\b",
+    "\\b(?:MACHINE_SSL_CERT|TRUSTED_ROOTS|SOLUTION_USERS?|__MACHINE_CERT|STS_INTERNAL_SSL_CERT)\\b.{0,80}\\b(?:will expire|expires in \\d+ days?|expiring)\\b"
+   ],
+   "hint": [
+    "Certificate Status",
+    "expiration is imminent"
+   ],
+   "title": "vCenter 인증서 만료 임박(Certificate Status 알람)",
+   "meaning": "vCenter 가 인증서 만료가 다가온다고 알렸다(기본 30일 전). 아직 장애는 아니지만 기한 안에 갱신하지 않으면 로그인·호스트 연결이 끊긴다.",
+   "check": "Certificate Management(vSphere Client > Administration > Certificates)의 만료일, 어느 저장소(store)인지, VMCA 재발급 또는 사용자 CA 교체 계획",
+   "docs": "vCenter certificate status alarm expiration imminent renew",
+   "source": "regex ideas after VCF AIops 2.1.0 (Apache-2.0), rewritten",
+   "kb": [
+    "kb-326288"
+   ]
+  },
+  {
+   "id": "vc.backup_failed",
+   "component": "vCenter 백업",
+   "severity": "error",
+   "match": [
+    "\\bbackup\\.job\\.failed\\b",
+    "\\bBackup job (?:has )?failed\\b",
+    "\\bBack ?up of Native Key Provider has failed\\b",
+    "^(?=.*(?:\\bapplmgmt\\b|\\bBackupManager\\b|\\bbackup_restore\\b|\\bvcenter-server\\b|\\bVAMI\\b|[Ff]ile-based backup)).*\\b[Bb]ackup\\b.{0,80}\\b(?:failed|error|timed out)\\b"
+   ],
+   "hint": [
+    "Backup job failed",
+    "Native Key Provider",
+    "BackupManager"
+   ],
+   "title": "vCenter 파일 기반 백업 실패",
+   "meaning": "VAMI 의 파일 기반 백업(file-based backup)이 실패했을 수 있다. 백업 대상(SFTP/NFS/SMB) 접근, 멈춘 서비스, 진행 중인 스냅샷이 흔한 원인이다.",
+   "check": "KB 316609(VAMI 백업 트러블슈팅), /var/log/vmware/applmgmt/backup.log 의 오류 줄, 백업 대상 경로·계정, 서비스 상태(service-control --status), VM 스냅샷 유무",
+   "docs": "vCenter VAMI file-based backup failed",
+   "source": "regex ideas after VCF AIops 2.1.0 (Apache-2.0), rewritten",
+   "kb": [
+    "kb-316609"
+   ]
+  },
+  {
+   "id": "vc.upgrade_failed",
+   "component": "vCenter 업그레이드",
+   "severity": "error",
+   "match": [
+    "\\b[Pp]re-?[Cc]heck\\b.{0,40}\\b(?:result error|failed|error)\\b",
+    "\\b[Pp]re-?upgrade check\\b.{0,40}\\b(?:failed|error)\\b",
+    "Exception occurred in (?:[Pp]ost|[Pp]re)[Ii]nstallHook",
+    "^(?=.*(?:\\bapplmgmt\\b|\\bsoftware-packages\\b|\\bPatchRunner\\b|\\bvcsa\\b|\\besxupdate\\b|\\bvLCM\\b)).*\\bInstallation failed\\b",
+    "\\bsoftware-packages\\b.{0,80}\\b(?:failed|error)\\b",
+    "^(?=.*(?:\\bvCenter\\b|\\bVCSA\\b|\\bvLCM\\b|\\bhost\\b|\\bapplmgmt\\b|\\besxupdate\\b)).*\\b(?:patch|patching|upgrade)\\b (?:task |stage )?(?:has )?failed\\b",
+    "\\bvLCM\\b.{0,60}\\b(?:failed|error)\\b",
+    "\\b[Rr]emediation\\b.{0,40}\\bfailed\\b",
+    "\\b[Ii]mage compliance\\b.{0,40}\\bfail"
+   ],
+   "hint": [
+    "InstallHook",
+    "software-packages",
+    "PatchRunner",
+    "esxupdate",
+    "Pre-check result"
+   ],
+   "title": "업그레이드·패치 실패(vCenter / vLCM)",
+   "meaning": "vCenter 패치(VAMI/software-packages)나 vLCM 호스트 수정(remediation)이 사전 점검이나 설치 단계에서 실패했을 수 있다.",
+   "check": "실패 단계의 로그(/var/log/vmware/applmgmt/software-packages.log, PatchRunner.log; vLCM 은 lifecycle.log), 사전 점검 메시지의 KB 검색, 스냅샷으로 되돌릴지 여부",
+   "docs": "vCenter upgrade patch precheck failed vLCM remediation",
+   "source": "regex ideas after VCF AIops 2.1.0 (Apache-2.0), rewritten"
+  }
+ ]
+}

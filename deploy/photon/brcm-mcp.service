@@ -1,0 +1,60 @@
+[Unit]
+Description=BRCM MCP gateway (vCenter, NSX, VCF Operations on one endpoint)
+Documentation=file://@APP_DIR@/docs/MANUAL.md
+# brcm-firstboot only exists on the OVA; elsewhere this ordering is a no-op.
+After=network-online.target brcm-firstboot.service
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=brcm-mcp
+Group=brcm-mcp
+EnvironmentFile=@CONF_DIR@/brcm-mcp.env
+ExecStart=@APP_DIR@/.venv/bin/brcm-mcp
+Restart=on-failure
+RestartSec=5s
+# Exit 2 = no product configured / bad settings. Restarting cannot fix that,
+# and a 5-second crash loop buries the one useful log line.
+RestartPreventExitStatus=2
+TimeoutStopSec=20s
+
+# --- sandboxing: the products' own units, unchanged (systemd 253, Photon 5) --
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @obsolete
+CapabilityBoundingSet=
+# The clone is code; the service reads it and never writes it.
+ReadOnlyPaths=@APP_DIR@ @CONF_DIR@ @DATA_DIR@
+# The only writable places: KB index caches and the "나머지 보여줘" hand-off notes.
+StateDirectory=brcm-mcp brcm-mcp/handoff
+StateDirectoryMode=0750
+UMask=0077
+
+# --- resource limits ------------------------------------------------------------
+# One product with its documents measured 512 MB RSS; three share this process.
+# MemoryHigh throttles first so a slow start shows in the logs before a kill.
+# Measured 2026-10-14 with all four products and every KB bundle loaded
+# (Logs keeps its own index of the Broadcom KB): ~1.2 GB. The VM has 4 GB.
+MemoryHigh=2560M
+MemoryMax=3G
+CPUQuota=200%
+LimitNOFILE=8192
+
+[Install]
+WantedBy=multi-user.target

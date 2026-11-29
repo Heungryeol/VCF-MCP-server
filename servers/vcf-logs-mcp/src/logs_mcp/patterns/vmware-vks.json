@@ -1,0 +1,310 @@
+{
+ "pack": "vmware-vks",
+ "version": "2026-10-14",
+ "source": "Kubernetes event reasons and kubelet/etcd/apiserver messages (kubernetes.io, etcd.io), vSphere Supervisor troubleshooting (techdocs.broadcom.com); regex ideas after VCF AIops 2.1.0 (Apache-2.0), rewritten",
+ "docs_from": [
+  "broadcom",
+  "vendor"
+ ],
+ "patterns": [
+  {
+   "id": "vks.crashloop",
+   "component": "Supervisor/VKS 파드",
+   "severity": "error",
+   "match": [
+    "\\bCrashLoopBackOff\\b",
+    "Back-off restarting failed container"
+   ],
+   "hint": [
+    "CrashLoopBackOff",
+    "Back-off restarting"
+   ],
+   "title": "파드 컨테이너 반복 재시작(CrashLoopBackOff)",
+   "meaning": "컨테이너가 시작하자마자 죽기를 반복해 kubelet 이 재시작 간격을 늘리고 있다. 애플리케이션 오류·설정(ConfigMap/Secret)·의존 서비스 미기동이 흔한 원인이다.",
+   "check": "kubectl describe pod 의 Last State(Exit Code)·kubectl logs --previous, 같은 네임스페이스의 ConfigMap/Secret 변경, 의존 서비스(DB·API) 상태",
+   "docs": "Kubernetes CrashLoopBackOff pod restarting"
+  },
+  {
+   "id": "vks.image_pull",
+   "component": "Supervisor/VKS 파드",
+   "severity": "error",
+   "match": [
+    "\\bImagePullBackOff\\b",
+    "\\bErrImagePull\\b",
+    "Failed to pull image",
+    "Back-off pulling image",
+    "\\bmanifest unknown\\b",
+    "\\bpull access denied\\b"
+   ],
+   "hint": [
+    "ImagePullBackOff",
+    "ErrImagePull",
+    "Failed to pull image"
+   ],
+   "title": "컨테이너 이미지 받기 실패(ImagePullBackOff / ErrImagePull)",
+   "meaning": "노드가 레지스트리에서 이미지를 받지 못했다. 레지스트리 도달성(프록시·DNS), 인증(imagePullSecret), 없는 태그, 레지스트리 인증서가 흔한 원인이다.",
+   "check": "오류 문구(manifest unknown 은 태그 없음, pull access denied 는 인증, x509 는 인증서), 노드에서 레지스트리 접근(프록시·DNS), Supervisor 서비스면 Harbor/콘텐츠 라이브러리 상태",
+   "docs": "Kubernetes ImagePullBackOff ErrImagePull registry",
+   "kb": [
+    "vcf91-troubleshooting-failures-in-supervisor-services-pod-image-pu"
+   ]
+  },
+  {
+   "id": "vks.oom",
+   "component": "Supervisor/VKS 파드",
+   "severity": "error",
+   "match": [
+    "\\bOOMKill(?:ed|ing)\\b",
+    "\\bSystemOOM\\b"
+   ],
+   "hint": [
+    "OOMKilled",
+    "SystemOOM"
+   ],
+   "title": "컨테이너 메모리 한도 초과 종료(OOMKilled)",
+   "meaning": "컨테이너가 메모리 limit 을 넘어 커널이 죽였다(또는 노드 전체 OOM). 반복되면 limit 이 작거나 메모리 누수다.",
+   "check": "그 파드의 memory limit·실제 사용량, 노드 메모리 압박(NodeHasMemoryPressure), 같은 시각 VM 메모리(Operations)",
+   "docs": "Kubernetes OOMKilled container memory limit"
+  },
+  {
+   "id": "vks.evicted",
+   "component": "Supervisor/VKS 노드",
+   "severity": "error",
+   "match": [
+    "\\bEvicted\\b(?!\\s*[=:]\\s*(?:false|0))",
+    "eviction manager: (?:must evict|attempting to reclaim)",
+    "\\bEvictionThresholdMet\\b",
+    "\\bNodeHas(?:Disk|Memory|PID)Pressure\\b",
+    "The node (?:was low on resource|had condition):"
+   ],
+   "hint": [
+    "EvictionThresholdMet",
+    "NodeHasDiskPressure",
+    "NodeHasMemoryPressure",
+    "eviction manager"
+   ],
+   "title": "파드 축출·노드 자원 압박(Evicted / DiskPressure)",
+   "meaning": "노드의 디스크(ephemeral-storage)·메모리·PID 가 임계를 넘어 kubelet 이 파드를 내보냈다. 컨테이너 로그·이미지가 노드 디스크를 채운 경우가 흔하다.",
+   "check": "kubectl describe node 의 Conditions·Allocated resources, 노드 디스크 사용률(이미지·로그), 축출된 파드의 ephemeral-storage 요청",
+   "docs": "Kubernetes pod evicted DiskPressure ephemeral storage node"
+  },
+  {
+   "id": "vks.node_not_ready",
+   "component": "Supervisor/VKS 노드",
+   "severity": "critical",
+   "match": [
+    "\\bNode \\S+ (?:status is now: NodeNotReady|is NotReady)\\b",
+    "\\bNodeNotReady\\b",
+    "PLEG is not healthy",
+    "\\bContainer runtime is down\\b",
+    "\\bnode \\\\?\\\"[^\\\"]+\\\\?\\\" not found\\b",
+    "kubelet stopped posting node status"
+   ],
+   "hint": [
+    "NodeNotReady",
+    "stopped posting node status",
+    "PLEG is not healthy",
+    "Container runtime is down"
+   ],
+   "title": "노드 NotReady",
+   "meaning": "노드의 kubelet 이 상태를 보고하지 않거나 컨테이너 런타임(PLEG)이 응답하지 않는다. 노드 VM 이 멈췄거나(호스트 장애·vMotion 지연), 네트워크가 끊겼거나, 런타임이 과부하다.",
+   "check": "그 노드 VM 의 전원·호스트·같은 시각 ESXi 패턴(HA 리셋·APD), 노드의 containerd 상태, 노드 CPU·메모리 압박, Supervisor 면 vSphere Client 의 Supervisor 상태",
+   "docs": "Kubernetes node NotReady kubelet stopped posting node status PLEG"
+  },
+  {
+   "id": "vks.etcd",
+   "component": "Supervisor/VKS 컨트롤 플레인",
+   "severity": "critical",
+   "match": [
+    "etcdserver: request timed out",
+    "etcdserver: (?:no leader|leader changed)",
+    "\\blost leader\\b",
+    "\\betcd cluster is unavailable\\b",
+    "\\b(?:mvcc: )?database space exceeded\\b"
+   ],
+   "hint": [
+    "etcdserver",
+    "lost leader",
+    "database space exceeded"
+   ],
+   "title": "etcd 응답 없음·리더 상실·공간 부족",
+   "meaning": "컨트롤 플레인의 etcd 가 요청 시간 초과·리더 상실(또는 교체)을 냈거나 DB 크기 한도(database space exceeded)에 닿았다. 그동안 API 서버 쓰기가 실패한다. 직전의 느린 디스크 경고(vks.etcd_slow)가 전조인 경우가 많다.",
+   "check": "같은 시각 느린 디스크 경고와 컨트롤 플레인 VM 의 데이터스토어 지연(ESXi 스토리지 패턴), etcd 멤버 상태(etcdctl endpoint status), DB 크기와 compaction/defrag, 노드 간 시간 동기화",
+   "docs": "etcd request timed out lost leader database space exceeded"
+  },
+  {
+   "id": "vks.etcd_slow",
+   "component": "Supervisor/VKS 컨트롤 플레인",
+   "severity": "warning",
+   "match": [
+    "\\bslow fdatasync\\b",
+    "\\bapply request took too long\\b",
+    "\\bwal: sync duration of\\b",
+    "\\bwaiting for ReadIndex response took too long\\b",
+    "etcdserver: too many requests"
+   ],
+   "hint": [
+    "slow fdatasync",
+    "apply request took too long",
+    "sync duration of",
+    "ReadIndex response"
+   ],
+   "title": "etcd 디스크 쓰기 지연(slow fdatasync)",
+   "meaning": "etcd 의 WAL 쓰기(fdatasync)나 요청 적용이 기대 시간(기본 1초/100ms)을 넘겼다. 컨트롤 플레인 VM 의 디스크 지연이 흔한 원인이고, 계속되면 리더 상실·요청 시간 초과로 이어진다.",
+   "check": "컨트롤 플레인 VM 의 데이터스토어 지연(같은 시각 ESXi 스토리지 패턴·데이터스토어 사용률), 같은 데이터스토어의 다른 I/O 부하, etcd 와 같은 디스크를 쓰는 다른 프로세스",
+   "docs": "etcd slow fdatasync apply request took too long disk latency"
+  },
+  {
+   "id": "vks.apiserver",
+   "component": "Supervisor/VKS 컨트롤 플레인",
+   "severity": "error",
+   "match": [
+    "(?:dial tcp \\S+:6443|kube-apiserver|apiserver)\\b.{0,80}\\b(?:connection refused|i/o timeout|no route to host)\\b",
+    "the server is currently unable to handle the request",
+    "request did not complete within requested timeout",
+    "\\bUnable to connect to the server\\b",
+    "the server has received too many requests"
+   ],
+   "hint": [
+    "kube-apiserver",
+    "6443",
+    "unable to handle the request",
+    "Unable to connect to the server"
+   ],
+   "title": "kube-apiserver 응답 없음·시간 초과",
+   "meaning": "API 서버가 연결을 거부하거나 요청을 제때 끝내지 못했다. etcd 지연, 컨트롤 플레인 VM 자원 부족, 로드밸런서(VIP) 경로 문제가 흔한 원인이다.",
+   "check": "같은 시각 etcd 패턴, 컨트롤 플레인 VM 의 CPU·메모리, Supervisor VIP·로드밸런서(Avi/Foundation LB) 상태, kubectl get --raw /readyz?verbose",
+   "docs": "kube-apiserver connection refused timeout readyz"
+  },
+  {
+   "id": "vks.cni",
+   "component": "Supervisor/VKS 네트워크",
+   "severity": "error",
+   "match": [
+    "failed to set ?up network for sandbox",
+    "\\bNetworkReady=false\\b",
+    "\\bcni plugin not initialized\\b",
+    "\\bNetworkPluginNotReady\\b",
+    "\\b(?:antrea-agent|antrea-controller|calico-node|nsx-ncp|nsx-node-agent)\\b.{0,100}\\b(?:fatal|panic|crash\\w*|exited)\\b",
+    "\\b(?:antrea-agent|antrea-controller|calico-node|nsx-ncp|nsx-node-agent)\\b(?: pod| container)? (?:is )?not ready\\b"
+   ],
+   "hint": [
+    "NetworkReady=false",
+    "network for sandbox",
+    "cni plugin not initialized",
+    "antrea-agent",
+    "nsx-ncp"
+   ],
+   "title": "CNI(antrea/calico/NCP) 오류·파드 네트워크 준비 안 됨",
+   "meaning": "노드의 CNI 플러그인이 준비되지 않아 파드 샌드박스에 네트워크를 붙이지 못했다. CNI 에이전트 파드가 죽었거나(그 자체가 CrashLoopBackOff), NSX 쪽(NCP) 구성이 반영되지 않았을 수 있다.",
+   "check": "kube-system 의 antrea/calico/ncp 파드 상태, 노드 /etc/cni/net.d, NSX 면 세그먼트·IP 블록 소진(NCP 로그), 같은 시각 NSX 패턴",
+   "docs": "Kubernetes CNI failed to setup network for sandbox antrea NCP"
+  },
+  {
+   "id": "vks.volume",
+   "component": "Supervisor/VKS 스토리지",
+   "severity": "error",
+   "match": [
+    "\\bFailedMount\\b",
+    "\\bFailedAttachVolume\\b",
+    "MountVolume\\.\\w+ failed",
+    "AttachVolume\\.Attach failed",
+    "\\bCnsFault\\b",
+    "\\bProvisioningFailed\\b"
+   ],
+   "hint": [
+    "FailedMount",
+    "FailedAttachVolume",
+    "CnsFault",
+    "ProvisioningFailed"
+   ],
+   "title": "퍼시스턴트 볼륨 연결·마운트·프로비저닝 실패",
+   "meaning": "vSphere CSI 가 볼륨(FCD)을 만들거나 노드 VM 에 붙이지 못했다. 스토리지 정책 불일치, 데이터스토어 공간, 이전 노드에서 떼지 못한 볼륨, CNS 쪽 오류(CnsFault)가 흔한 원인이다.",
+   "check": "오류 문구의 PVC·노드, vSphere Client 의 Container Volumes(CNS) 상태, 스토리지 정책과 데이터스토어 호환, 같은 시각 ESXi 스토리지 패턴",
+   "docs": "vSphere CSI FailedMount FailedAttachVolume CnsFault persistent volume"
+  },
+  {
+   "id": "vks.sched",
+   "component": "Supervisor/VKS 스케줄링",
+   "severity": "warning",
+   "match": [
+    "\\bFailedScheduling\\b",
+    "\\d+/\\d+ nodes are available:.{0,120}\\bInsufficient (?:cpu|memory|nvidia\\.com/gpu)\\b",
+    "\\buntolerated taint\\b"
+   ],
+   "hint": [
+    "FailedScheduling",
+    "Insufficient cpu",
+    "Insufficient memory",
+    "untolerated taint"
+   ],
+   "title": "파드 스케줄 불가(자원 부족·taint)",
+   "meaning": "요청한 CPU·메모리·GPU 를 줄 노드가 없거나 taint/affinity 가 맞지 않아 파드가 Pending 이다.",
+   "check": "노드별 할당 가능 자원(kubectl describe nodes), 파드 requests, GPU 면 노드의 nvidia.com/gpu 수와 vGPU 프로파일, 노드 수 늘리기(VKS 클러스터 스케일)",
+   "docs": "Kubernetes FailedScheduling Insufficient cpu memory gpu"
+  },
+  {
+   "id": "vks.capi",
+   "component": "VKS 클러스터(CAPI)",
+   "severity": "error",
+   "match": [
+    "Reconciler error.{0,200}\\bcontroller(?:Kind)?=\\\"?(?:machine|vspheremachine|vspherevm|vspherecluster|kubeadmcontrolplane|machinedeployment|machineset|machinehealthcheck)\\\"?\\b",
+    "\\bMachineHealthCheck\\b.{0,120}\\bunhealthy\\b",
+    "\\bRemediating unhealthy machine\\b",
+    "\\b(?:VSphereMachine|VSphereVM|Machine)\\b \\S+ .{0,80}\\b(?:phase\\b.{0,10}\\bFailed|failed to (?:create|power on|get IP|bootstrap))\\b"
+   ],
+   "hint": [
+    "MachineHealthCheck",
+    "Remediating unhealthy machine",
+    "VSphereMachine"
+   ],
+   "title": "VKS 노드 머신 생성·복구 실패(CAPI/CAPV)",
+   "meaning": "Cluster API 가 노드 VM(Machine)을 만들거나 부트스트랩하지 못했거나, MachineHealthCheck 가 노드를 비정상으로 보고 교체(remediation)를 시작했다. VM 전원·IP(DHCP/IPAM)·콘텐츠 라이브러리 이미지·클래스(VM Class) 문제가 흔하다.",
+   "check": "kubectl -n <ns> get machines,vspheremachines,vspherevms 의 상태, 그 노드 VM 의 vCenter 작업·이벤트, 네임스페이스의 VM Class·콘텐츠 라이브러리, IP 풀 소진",
+   "docs": "VKS Cluster API machine failed MachineHealthCheck remediation"
+  },
+  {
+   "id": "vks.reconcile",
+   "component": "Supervisor 서비스",
+   "severity": "error",
+   "match": [
+    "\\bReconcileFailed\\b",
+    "\\bReconcile failed:",
+    "\\bReconciler error\\b",
+    "\\bSupervisor [Ss]ervice\\b.{0,120}\\b(?:install(?:ation)? failed|failed to (?:install|reconcile|deploy|upgrade))\\b"
+   ],
+   "hint": [
+    "ReconcileFailed",
+    "Reconciler error"
+   ],
+   "title": "Supervisor 서비스·컨트롤러 조정 실패(ReconcileFailed)",
+   "meaning": "Supervisor 의 컨트롤러(Supervisor Service 패키지, VM Operator, 네임스페이스)가 원하는 상태로 맞추지 못하고 재시도 중이다. 한두 번은 일시적이고, 같은 객체로 계속되면 그 객체의 상태 메시지에 이유가 있다.",
+   "check": "같은 줄의 객체(namespace/name)·err= 문구, kubectl describe 의 Conditions 메시지, Supervisor Service 면 vSphere Client > Workload Management > Services 의 상태, 반복 횟수",
+   "docs": "vSphere Supervisor service ReconcileFailed reconciler error",
+   "source": "controller-runtime / kapp-controller wording; regex ideas after VCF AIops 2.1.0 (Apache-2.0), rewritten"
+  },
+  {
+   "id": "vks.cert",
+   "component": "Supervisor/VKS 인증서",
+   "severity": "error",
+   "match": [
+    "x509: certificate (?:has expired|is not yet valid|signed by unknown authority|is valid for)",
+    "\\btls: (?:bad certificate|failed to verify certificate|certificate required)\\b",
+    "\\b(?:spherelet|kubelet|etcd|kube-apiserver|admin\\.conf)\\b.{0,120}\\bcertificate\\b.{0,60}\\bexpir"
+   ],
+   "hint": [
+    "x509",
+    "bad certificate",
+    "spherelet"
+   ],
+   "title": "Kubernetes 인증서 만료·검증 실패(x509)",
+   "meaning": "컨트롤 플레인·spherelet·서비스 간 TLS 인증서가 만료되었거나 신뢰 체인이 맞지 않는다. Supervisor 인증서는 기본 1년 만료라 만료 뒤 kubectl·spherelet·이미지 받기가 함께 실패한다.",
+   "check": "KB 322994(Supervisor 인증서 확인·교체 certmgr), 만료된 것이 어느 인증서인지(x509 문구의 주체·NotAfter), 시간(NTP) 차이, 레지스트리 인증서면 노드의 신뢰 저장소",
+   "docs": "vSphere Supervisor certificate expired x509 spherelet",
+   "kb": [
+    "kb-322994",
+    "vcf91-troubleshooting-supervisor-certificate-issues"
+   ]
+  }
+ ]
+}

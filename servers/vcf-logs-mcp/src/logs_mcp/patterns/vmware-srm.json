@@ -1,0 +1,102 @@
+{
+ "pack": "vmware-srm",
+ "version": "2026-10-14",
+ "source": "vSphere Replication events (hbr.primary.*) and VMware Live Site Recovery messages (techdocs.broadcom.com); regex ideas after VCF AIops 2.1.0 (Apache-2.0), rewritten",
+ "docs_from": [
+  "broadcom",
+  "vendor"
+ ],
+ "patterns": [
+  {
+   "id": "srm.rpo",
+   "component": "vSphere Replication",
+   "severity": "error",
+   "match": [
+    "\\bhbr\\.primary\\.RpoTooLow\\w*",
+    "\\bRPO\\b.{0,20}\\b(?:is )?(?:violat\\w*|too low|exceeded|not met)\\b",
+    "\\bRPO violation\\b"
+   ],
+   "hint": [
+    "RpoTooLow",
+    "RPO violation"
+   ],
+   "title": "복제 RPO 위반",
+   "meaning": "VM 의 복제가 설정한 RPO 안에 끝나지 못했다. 변경량이 대역폭을 넘었거나, 대상 사이트의 VR 서버·데이터스토어가 느리거나, 네트워크가 끊겼을 수 있다.",
+   "check": "그 VM 의 복제 상태(Site Recovery > Replications: 마지막 동기화·전송량), 사이트 간 대역폭·지연, 대상 데이터스토어 지연, 같은 시각 'No connection to VR server' 줄",
+   "docs": "vSphere Replication RPO violation"
+  },
+  {
+   "id": "srm.replication_error",
+   "component": "vSphere Replication",
+   "severity": "error",
+   "match": [
+    "\\bhbr\\.primary\\.(?:NoConnectionToHbrServer|FailedToStart\\w*|\\w*Aborted|Invalid\\w*|\\w*LicenseFailed|\\w*QuiescingFailed)\\w*",
+    "\\bvSphere Replication\\b.{0,80}\\b(?:failed|error|paused|not active|stalled|lost connection)\\b",
+    "\\bhbrsrv\\b.{0,80}\\b(?:error|failed)\\b"
+   ],
+   "hint": [
+    "hbr.primary",
+    "hbrsrv",
+    "vSphere Replication"
+   ],
+   "title": "복제 오류·VR 서버 연결 끊김",
+   "meaning": "vSphere Replication 이 동기화를 시작하지 못했거나 중단했다(VR 서버 연결 없음, 디스크 구성 변경, 정지(quiesce) 실패, 라이선스).",
+   "check": "VR 어플라이언스 상태·서비스(hms/hbrsrv), 소스 호스트에서 VR 서버(TCP 31031/44046) 도달성, VM 의 디스크 변경(추가·크기), VMware Tools(정지 실패)",
+   "docs": "vSphere Replication failed no connection to VR server"
+  },
+  {
+   "id": "srm.recovery_plan",
+   "component": "Live Site Recovery",
+   "severity": "error",
+   "match": [
+    "\\b[Rr]ecovery [Pp]lan\\b.{0,100}\\b(?:failed|has failed|completed with errors|incomplete|cancell?ed|error)\\b",
+    "\\b[Pp]rotection [Gg]roup\\b.{0,80}\\b(?:not configured|error|failed)\\b",
+    "\\b(?:[Tt]est [Rr]ecovery|[Rr]eprotect|[Pp]lanned [Mm]igration)\\b.{0,80}\\b(?:failed|error|incomplete)\\b"
+   ],
+   "hint": [
+    "Reprotect",
+    "completed with errors"
+   ],
+   "title": "리커버리 플랜·보호 그룹 실패",
+   "meaning": "리커버리 플랜(테스트·복구·재보호)이 오류로 끝났거나 보호 그룹의 VM 이 보호되지 않는다. 자리표시자(placeholder) VM, 네트워크 매핑, 복제 상태, IP 사용자 지정 스크립트가 흔한 원인이다.",
+   "check": "플랜 실행 이력의 실패 단계·VM, 보호 그룹의 VM 상태(복제·placeholder), 사이트 간 매핑(네트워크·폴더·리소스), 대상 사이트 vCenter 작업",
+   "docs": "Site Recovery Manager recovery plan failed protection group"
+  },
+  {
+   "id": "srm.site_pairing",
+   "component": "Live Site Recovery",
+   "severity": "error",
+   "match": [
+    "\\b(?:site pairing|paired site|remote site|peer site|recovery site|protected site)\\b.{0,80}\\b(?:disconnected|not connected|lost|unreachable|connection (?:lost|failed)|failed(?! over))\\b"
+   ],
+   "hint": [
+    "site pairing",
+    "paired site"
+   ],
+   "title": "사이트 페어링 끊김",
+   "meaning": "두 사이트의 SRM/VR 서버가 서로 닿지 못한다. 상대 사이트 어플라이언스 중단, 사이트 간 네트워크(TCP 443/8043/9086), 인증서 교체, SSO 자격증명 만료가 흔한 원인이다.",
+   "check": "상대 사이트 어플라이언스 서비스 상태, 사이트 간 포트 도달성, 최근 인증서·비밀번호 변경, Site Recovery > Site Pair 의 다시 연결(reconnect)",
+   "docs": "Site Recovery Manager site pairing not connected"
+  },
+  {
+   "id": "srm.sra",
+   "component": "Live Site Recovery 어레이 관리자",
+   "severity": "error",
+   "match": [
+    "\\bSRA\\b.{0,80}\\b(?:error|failed|timed out|not responding)\\b",
+    "\\bSRA command '[^']+' failed\\b",
+    "\\b[Aa]rray (?:manager|pair)\\b.{0,80}\\b(?:error|failed|not found|unreachable)\\b",
+    "\\b[Ss]torage [Rr]eplication [Aa]dapter\\b.{0,80}\\b(?:error|failed)\\b"
+   ],
+   "hint": [
+    "SRA",
+    "Array manager",
+    "Storage Replication Adapter"
+   ],
+   "title": "어레이 관리자·SRA 오류",
+   "meaning": "어레이 기반 복제의 SRA(Storage Replication Adapter) 명령(장치 검색·동기화·페일오버)이 실패했다. 어레이 관리 주소·자격증명, SRA 버전·어레이 펌웨어 호환, 어레이 쪽 복제 세션 상태를 본다.",
+   "check": "Array Managers 의 상태·마지막 검색 시각, SRA 로그(/var/log/vmware/srm/SRAs), 어레이 관리 인터페이스 도달성, 어레이의 복제 그룹 상태",
+   "docs": "Site Recovery Manager SRA array manager failed"
+  }
+ ]
+}

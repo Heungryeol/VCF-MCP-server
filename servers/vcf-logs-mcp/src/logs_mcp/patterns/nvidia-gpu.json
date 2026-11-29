@@ -1,0 +1,149 @@
+{
+ "pack": "nvidia-gpu",
+ "version": "2026-10-14",
+ "source": "https://docs.nvidia.com/deploy/xid-errors/ (NVIDIA Xid errors)",
+ "docs_from": [
+  "vendor"
+ ],
+ "patterns": [
+  {
+   "id": "nvidia.xid79",
+   "component": "NVIDIA GPU",
+   "severity": "critical",
+   "match": [
+    "Xid \\(.*?\\): 79\\b",
+    "fallen off the bus"
+   ],
+   "hint": [
+    "Xid",
+    "fallen off the bus"
+   ],
+   "title": "GPU 가 PCIe 버스에서 떨어짐(Xid 79)",
+   "meaning": "GPU 가 응답하지 않아 시스템에서 사라졌다. 전원·과열·PCIe 링크·하드웨어 결함이 흔한 원인이다.",
+   "check": "같은 시각 XCC 의 PCIe·온도·전원 이벤트, GPU 온도(Operations), 호스트 재부팅 필요 여부",
+   "docs": "GPU fallen off the bus Xid 79"
+  },
+  {
+   "id": "nvidia.xid_ecc_dbe",
+   "component": "NVIDIA GPU",
+   "severity": "critical",
+   "match": [
+    "Xid \\(.*?\\): (48|95)\\b",
+    "[Dd]ouble [Bb]it ECC",
+    "[Uu]ncontained ECC"
+   ],
+   "hint": [
+    "Xid",
+    "ECC"
+   ],
+   "title": "GPU 메모리 정정 불가 ECC(Xid 48/95)",
+   "meaning": "GPU 메모리에서 정정할 수 없는 ECC 오류가 났다. 해당 GPU 의 작업은 다시 시작해야 한다.",
+   "check": "nvidia-smi -q -d ECC, 페이지 리타이어/행 재매핑 상태, 반복되면 교체",
+   "docs": "GPU double bit ECC uncontained Xid 48 95"
+  },
+  {
+   "id": "nvidia.xid_ecc_contained",
+   "component": "NVIDIA GPU",
+   "severity": "error",
+   "match": [
+    "Xid \\(.*?\\): (63|64|92|94)\\b",
+    "(row remap|page retire)"
+   ],
+   "hint": [
+    "Xid",
+    "remap",
+    "retire"
+   ],
+   "title": "GPU 메모리 오류 격리·재매핑(Xid 63/64/92/94)",
+   "meaning": "GPU 가 메모리 오류를 격리하거나 행 재매핑을 기록했다. 64 는 재매핑 실패, 92 는 정정 오류율 높음.",
+   "check": "nvidia-smi -q -d ROW_REMAPPER, 재매핑 대기(pending) 면 GPU 리셋 필요",
+   "docs": "GPU row remapping page retirement Xid 63 64 92 94"
+  },
+  {
+   "id": "nvidia.xid_gsp",
+   "component": "NVIDIA GPU",
+   "severity": "error",
+   "match": [
+    "Xid \\(.*?\\): (119|120)\\b",
+    "GSP.*(timeout|error)"
+   ],
+   "hint": [
+    "Xid",
+    "GSP"
+   ],
+   "title": "GPU 펌웨어(GSP) 오류(Xid 119/120)",
+   "meaning": "GPU 내장 펌웨어(GSP) 호출이 시간 초과되었거나 오류를 냈다. 드라이버·펌웨어 버전 조합 문제가 흔하다.",
+   "check": "vGPU 호스트 드라이버와 게스트 드라이버 버전, NVIDIA 릴리스 노트의 알려진 문제",
+   "docs": "GSP RPC timeout Xid 119 120"
+  },
+  {
+   "id": "nvidia.xid_app",
+   "component": "NVIDIA GPU",
+   "severity": "warning",
+   "match": [
+    "Xid \\(.*?\\): (13|31|43|45)\\b"
+   ],
+   "hint": [
+    "Xid"
+   ],
+   "title": "GPU 작업 오류(Xid 13/31/43/45)",
+   "meaning": "대개 애플리케이션(커널 실행·메모리 접근) 오류다. 하드웨어보다 워크로드·드라이버를 먼저 본다.",
+   "check": "어느 VM/컨테이너의 작업인지, 같은 GPU 에서 반복되는지",
+   "docs": "Xid 13 31 43 GPU application error"
+  },
+  {
+   "id": "nvidia.xid_other",
+   "component": "NVIDIA GPU",
+   "severity": "warning",
+   "match": [
+    "NVRM: Xid \\(.*?\\): \\d+"
+   ],
+   "hint": [
+    "NVRM",
+    "Xid"
+   ],
+   "title": "GPU 드라이버 오류(Xid, 기타 코드)",
+   "meaning": "NVIDIA 드라이버가 Xid 코드를 기록했다. 코드별 뜻은 NVIDIA Xid 문서에 있다.",
+   "check": "Xid 번호를 NVIDIA 문서에서 조회",
+   "docs": "NVIDIA Xid error",
+   "generic": true
+  },
+  {
+   "id": "nvidia.vgpu_mgr",
+   "component": "NVIDIA vGPU",
+   "severity": "error",
+   "match": [
+    "nvidia-vgpu-mgr.*(error|fail)",
+    "vmiop.*(error|fail)",
+    "NVRM:.*(vGPU|GRID).*(fail|error)"
+   ],
+   "hint": [
+    "vgpu-mgr",
+    "vmiop",
+    "GRID"
+   ],
+   "title": "vGPU 관리자 오류",
+   "meaning": "호스트의 vGPU 관리자가 VM 의 vGPU 를 만들거나 유지하지 못했다(라이선스·프로파일·메모리).",
+   "check": "vGPU 라이선스 서버(DLS), 프로파일 혼용 규칙, 호스트 드라이버 버전",
+   "docs": "NVIDIA vGPU manager vmiop error"
+  },
+  {
+   "id": "nvidia.thermal",
+   "component": "NVIDIA GPU",
+   "severity": "warning",
+   "match": [
+    "(GPU|nvidia).*(thermal|temperature).*(slowdown|throttl|shutdown)",
+    "HW Slowdown"
+   ],
+   "hint": [
+    "Slowdown",
+    "throttl",
+    "thermal"
+   ],
+   "title": "GPU 과열 감속(thermal slowdown)",
+   "meaning": "GPU 가 온도 때문에 클럭을 낮췄다. L40S 는 패시브 쿨링이라 서버 팬·공기 흐름에 좌우된다.",
+   "check": "GPU 온도(Operations), 서버 팬 속도·흡기 온도(XCC)",
+   "docs": "GPU thermal slowdown throttling"
+  }
+ ]
+}

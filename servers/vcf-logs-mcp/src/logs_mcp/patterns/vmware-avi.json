@@ -1,0 +1,131 @@
+{
+ "pack": "vmware-avi",
+ "version": "2026-10-14",
+ "source": "Avi Load Balancer controller event ids and descriptions (techdocs.broadcom.com); regex ideas after VCF AIops 2.1.0 (Apache-2.0), rewritten",
+ "docs_from": [
+  "broadcom",
+  "vendor"
+ ],
+ "patterns": [
+  {
+   "id": "avi.se_down",
+   "component": "Avi 서비스 엔진",
+   "severity": "critical",
+   "match": [
+    "\\bSE_(?:DOWN|HB_FAILED|HEARTBEAT_FAILURE|DISCONNECTED)\\b",
+    "\\bService ?Engine\\b.{0,80}\\b(?:is down|went down|disconnected|not reachable|heartbeat (?:failed|missed|failure))\\b"
+   ],
+   "hint": [
+    "SE_DOWN",
+    "SE_HB_FAILED"
+   ],
+   "title": "서비스 엔진(SE) 다운·연결 끊김",
+   "meaning": "컨트롤러가 SE 의 하트비트를 받지 못했다. SE VM 이 꺼졌거나(호스트 장애·vMotion), 관리망이 끊겼거나, SE 가 자원 부족으로 멈췄을 수 있다. 그 SE 의 가상 서비스는 다른 SE 로 넘어가거나 내려간다.",
+   "check": "그 SE VM 의 전원·호스트·같은 시각 ESXi 패턴, SE 관리망(컨트롤러 ↔ SE), SE CPU·메모리, SE 그룹의 HA 모드와 남은 SE 수",
+   "docs": "Avi service engine down heartbeat failed"
+  },
+  {
+   "id": "avi.se_create_failed",
+   "component": "Avi 서비스 엔진",
+   "severity": "error",
+   "match": [
+    "\\bSE_CREATE_FAIL\\w*\\b",
+    "\\bFailed to create (?:Service ?Engine|SE)\\b",
+    "\\bSE_VNIC_\\w*(?:FAIL|ERROR)\\w*\\b"
+   ],
+   "hint": [
+    "SE_CREATE_FAIL"
+   ],
+   "title": "서비스 엔진 생성 실패",
+   "meaning": "컨트롤러가 vCenter 에 SE VM 을 만들거나 vNIC 를 붙이지 못했다. vCenter 권한·클라우드 자격증명, 호스트 자원, 세그먼트/포트그룹 접근, IP 풀 소진이 흔한 원인이다.",
+   "check": "컨트롤러의 Infrastructure > Clouds 상태, vCenter 작업·이벤트의 실패 이유, SE 그룹의 호스트·데이터스토어 범위, 관리망 IP 풀",
+   "docs": "Avi service engine creation failed vCenter cloud"
+  },
+  {
+   "id": "avi.vs_down",
+   "component": "Avi 가상 서비스",
+   "severity": "error",
+   "match": [
+    "\\bVS_DOWN\\b",
+    "\\bVirtual ?Service\\b.{0,80}\\b(?:is down|went down|OPER_DOWN|OPER_PARTITIONED|not operational)\\b"
+   ],
+   "hint": [
+    "VS_DOWN",
+    "OPER_DOWN"
+   ],
+   "title": "가상 서비스(VS) 다운",
+   "meaning": "가상 서비스가 서비스 상태가 아니다. 풀의 서버가 모두 내려갔거나(헬스 모니터), SE 가 없거나, VIP 를 광고하지 못한 경우다.",
+   "check": "그 VS 의 풀·서버 상태(SERVER_DOWN 이 같은 시각인지), 배치된 SE 상태, VIP 광고(BGP/ARP)·NSX T1 연결",
+   "docs": "Avi virtual service down OPER_DOWN"
+  },
+  {
+   "id": "avi.server_down",
+   "component": "Avi 풀",
+   "severity": "warning",
+   "match": [
+    "\\b(?:SERVER|POOL)_DOWN\\b",
+    "^(?=.*(?:\\bavi\\b|\\bSE_|Service ?Engine|virtualservice|\\bpool\\b(?! member))).*\\b(?:[Hh]ealth ?[Mm]onitor\\b.{0,80}\\b(?:failed|failure|down)|all servers (?:are )?down)\\b"
+   ],
+   "hint": [
+    "SERVER_DOWN",
+    "POOL_DOWN"
+   ],
+   "title": "풀 서버 다운·헬스 모니터 실패",
+   "meaning": "헬스 모니터가 백엔드 서버에서 기대한 응답을 받지 못했다. 서버 애플리케이션·방화벽(DFW)·SE 에서 서버로 가는 경로를 본다. 풀 전체면 VS 가 내려간다.",
+   "check": "그 서버 VM 의 서비스 상태, 헬스 모니터 종류·기대 응답, SE 에서 서버 포트 도달성(DFW 규칙), 같은 시각 그 VM 의 게스트 로그",
+   "docs": "Avi pool server down health monitor failed"
+  },
+  {
+   "id": "avi.controller_cluster",
+   "component": "Avi 컨트롤러",
+   "severity": "critical",
+   "match": [
+    "\\bCONTROLLER_(?:NODE_LEFT|LEADER_FAILOVER|SERVICE_FAILURE|NODE_DOWN|NODE_NOT_READY)\\b",
+    "\\b[Cc]ontroller\\b.{0,60}\\bcluster\\b.{0,60}\\b(?:not ready|degraded|lost quorum|quorum lost)\\b"
+   ],
+   "hint": [
+    "CONTROLLER_NODE_LEFT",
+    "CONTROLLER_LEADER_FAILOVER",
+    "CONTROLLER_SERVICE_FAILURE"
+   ],
+   "title": "컨트롤러 클러스터 노드 이탈·리더 교체·서비스 실패",
+   "meaning": "3노드 컨트롤러 클러스터의 노드가 빠졌거나 리더가 바뀌었다. 데이터플레인(SE)은 계속 돌지만 구성 변경·분석이 멈출 수 있다. 노드 VM 중단, 노드 간 네트워크, 디스크 가득 참이 흔한 원인이다.",
+   "check": "컨트롤러 VM 3대의 전원·호스트, 노드 간 도달성, 컨트롤러 디스크(/var/lib/avi), Administration > Controller > Nodes 상태",
+   "docs": "Avi controller cluster node left leader failover"
+  },
+  {
+   "id": "avi.cert",
+   "component": "Avi 인증서",
+   "severity": "warning",
+   "match": [
+    "\\bSSL_CERT\\w*EXPIR\\w*\\b",
+    "\\b(?:SSL|TLS)\\b.{0,40}\\bcertificate\\b.{0,60}\\b(?:expired|expiring|will expire|about to expire)\\b.{0,80}\\b(?:virtual ?service|VS|SE|controller)\\b"
+   ],
+   "hint": [
+    "SSL_CERT_EXPIRE",
+    "SSL_CERT_EXPIRY"
+   ],
+   "title": "SSL 인증서 만료·임박(Avi)",
+   "meaning": "가상 서비스나 컨트롤러가 쓰는 인증서가 만료되었거나 만료가 가깝다. 만료되면 클라이언트 TLS 연결이 실패한다.",
+   "check": "Templates > Security > SSL/TLS Certificates 의 만료일, 그 인증서를 쓰는 VS 목록, 갱신(CSR·자동 갱신) 계획",
+   "docs": "Avi SSL certificate expired virtual service"
+  },
+  {
+   "id": "avi.license",
+   "component": "Avi 라이선스",
+   "severity": "warning",
+   "match": [
+    "\\bLICENSE_\\w*(?:EXPIR|EXHAUST|EXCEED|VIOLAT|INVALID)\\w*\\b",
+    "\\blicense\\b.{0,60}\\b(?:expired|has expired|exceeded|insufficient)\\b.{0,80}\\b(?:service ?engine|SE|controller|Avi)\\b"
+   ],
+   "hint": [
+    "LICENSE_EXPIRED",
+    "LICENSE_EXPIRY"
+   ],
+   "title": "라이선스 만료·초과(Avi)",
+   "meaning": "컨트롤러 라이선스가 만료되었거나 SE 코어 수가 라이선스를 넘었다. 새 SE 를 만들거나 VS 를 늘리는 작업이 막힐 수 있다.",
+   "check": "Administration > Licensing 의 상태·사용량, VCF Operations 라이선스 서버와의 연결",
+   "docs": "Avi license expired exceeded"
+  }
+ ]
+}

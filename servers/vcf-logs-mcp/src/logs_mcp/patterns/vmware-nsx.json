@@ -1,0 +1,112 @@
+{
+ "pack": "vmware-nsx",
+ "version": "2026-10-14",
+ "source": "NSX docs + Broadcom KB",
+ "docs_from": [
+  "broadcom",
+  "vendor"
+ ],
+ "patterns": [
+  {
+   "id": "nsx.bfd_down",
+   "component": "NSX Edge/TEP",
+   "severity": "critical",
+   "match": [
+    "BFD.{0,80}\\b(session|state)\\b.{0,40}\\b(to|is|:|=)\\s*['\\\"]?(down|DOWN)\\b",
+    "(geneve|GENEVE|TEP|overlay).{0,60}\\btunnel\\b.{0,40}\\b(to|is|:|=)\\s*['\\\"]?(down|DOWN)\\b"
+   ],
+   "hint": [
+    "BFD",
+    "geneve",
+    "TEP"
+   ],
+   "title": "BFD·터널 다운",
+   "meaning": "엣지·호스트 TEP 사이 BFD 세션(오버레이 터널)이 내려갔다. 오버레이 통신이 끊긴다.",
+   "check": "TEP VLAN·MTU(최소 1600, 권장 9000), 상단 스위치 포트, 엣지 vNIC",
+   "docs": "NSX tunnel down BFD TEP MTU",
+   "kb": [
+    "vcf91-nsx-edge-status-down-or-degraded-as-bfd-tunnel-s-are-down"
+   ]
+  },
+  {
+   "id": "nsx.bgp",
+   "component": "NSX Tier-0",
+   "severity": "critical",
+   "match": [
+    "BGP.*(neighbor|peer).*(\\bdown\\b|new state Idle|\\breset\\b)",
+    "bgpd.*(NOTIFICATION|hold time expired)"
+   ],
+   "hint": [
+    "BGP",
+    "bgpd"
+   ],
+   "title": "BGP 피어 다운",
+   "meaning": "Tier-0 의 BGP 이웃이 끊겼다. 외부와의 라우팅이 영향을 받는다.",
+   "check": "상단 스위치(Arista) BGP 로그, hold time, 업링크 VLAN·IP",
+   "docs": "NSX Tier-0 BGP neighbor down",
+   "kb": [
+    "kb-322408"
+   ]
+  },
+  {
+   "id": "nsx.datapath",
+   "component": "NSX Edge",
+   "severity": "critical",
+   "match": [
+    "datapathd.*(crash|core dump|restart)",
+    "dpdk.*(fail|error)",
+    "\\b[Ee]dge\\b.{0,80}\\bHA\\b.{0,60}(state change|state changed|failover)",
+    "\\b[Ee]dge\\b.{0,60}\\bfailover\\b"
+   ],
+   "hint": [
+    "datapathd",
+    "dpdk",
+    "failover"
+   ],
+   "title": "엣지 데이터패스 장애·페일오버",
+   "meaning": "엣지 데이터패스 프로세스가 재시작했거나 HA 상태가 바뀌었다.",
+   "check": "엣지 CPU·메모리(Operations), 코어 덤프, 같은 시각 호스트 자원 경합",
+   "docs": "NSX Edge datapathd crash failover",
+   "kb": [
+    "kb-434080"
+   ]
+  },
+  {
+   "id": "nsx.controller",
+   "component": "NSX Manager",
+   "severity": "error",
+   "match": [
+    "(controller|CCP|nsx-proxy).*(connection|channel).*(lost|down|disconnect)",
+    "nsx-proxy.*(error|fail)"
+   ],
+   "hint": [
+    "nsx-proxy",
+    "controller"
+   ],
+   "title": "호스트-매니저 제어 채널 끊김",
+   "meaning": "전송 노드가 NSX Manager/컨트롤러와의 연결을 잃었다. 새 구성이 반영되지 않는다.",
+   "check": "관리망, 1234/1235 포트, 매니저 클러스터 상태, 인증서",
+   "docs": "NSX controller connectivity down nsx-proxy",
+   "docs_from": []
+  },
+  {
+   "id": "nsx.dfw_mem",
+   "component": "NSX DFW",
+   "severity": "warning",
+   "match": [
+    "(DFW|vsip).*(memory|heap).*(high|exceed|threshold)"
+   ],
+   "hint": [
+    "vsip",
+    "DFW"
+   ],
+   "title": "분산 방화벽 메모리 높음",
+   "meaning": "호스트의 DFW 모듈 메모리가 임계치에 다가간다.",
+   "check": "규칙·그룹 수, 호스트별 DFW 메모리 알람",
+   "docs": "DFW memory usage high vsip heap",
+   "kb": [
+    "kb-395492"
+   ]
+  }
+ ]
+}

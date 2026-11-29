@@ -1,0 +1,227 @@
+{
+ "pack": "windows-events",
+ "version": "2026-10-14",
+ "source": "Microsoft Windows event IDs (learn.microsoft.com)",
+ "docs_from": [
+  "vendor"
+ ],
+ "patterns": [
+  {
+   "id": "win.41",
+   "component": "Windows",
+   "severity": "critical",
+   "match": [
+    "(Event ?ID|EventCode|EventID)[=:\\s]+41\\b",
+    "Kernel-Power\\W{1,3}41\\b"
+   ],
+   "hint": [
+    "Kernel-Power",
+    "41"
+   ],
+   "title": "예기치 않은 재부팅(Kernel-Power 41)",
+   "meaning": "정상 종료 없이 재시작되었다(전원 끊김·블루스크린·강제 리셋).",
+   "check": "직전 BugCheck(1001)·호스트 HA 재시작·VM 리셋 이벤트",
+   "docs": "Kernel-Power 41 unexpected restart virtual machine"
+  },
+  {
+   "id": "win.6008",
+   "component": "Windows",
+   "severity": "error",
+   "match": [
+    "(Event ?ID|EventCode|EventID)[=:\\s]+6008\\b",
+    "previous system shutdown .* was unexpected"
+   ],
+   "hint": [
+    "6008",
+    "unexpected"
+   ],
+   "title": "예기치 않은 종료(6008)",
+   "meaning": "이전 종료가 비정상이었다.",
+   "check": "같은 시각 호스트·VM 이벤트",
+   "docs": "event 6008 unexpected shutdown"
+  },
+  {
+   "id": "win.1001",
+   "component": "Windows",
+   "severity": "critical",
+   "match": [
+    "(Event ?ID|EventCode|EventID)[=:\\s]+1001\\b.*(BugCheck|bugcheck)",
+    "BugCheck"
+   ],
+   "hint": [
+    "BugCheck"
+   ],
+   "title": "블루스크린(BugCheck 1001)",
+   "meaning": "Windows 가 버그체크(블루스크린)로 멈췄다. 코드로 드라이버·메모리 원인을 가른다.",
+   "check": "덤프 파일, BugCheck 코드, 최근 드라이버 변경",
+   "docs": "Windows BugCheck blue screen virtual machine"
+  },
+  {
+   "id": "win.service",
+   "component": "Windows",
+   "severity": "warning",
+   "match": [
+    "(Event ?ID|EventCode|EventID)[=:\\s]+(7031|7034)\\b",
+    "service terminated unexpectedly"
+   ],
+   "hint": [
+    "7031",
+    "7034",
+    "terminated unexpectedly"
+   ],
+   "title": "서비스 비정상 종료(7031/7034)",
+   "meaning": "Windows 서비스가 예기치 않게 종료되었다.",
+   "check": "어느 서비스인지, 응용 프로그램 로그",
+   "docs": "Windows service terminated unexpectedly 7031"
+  },
+  {
+   "id": "win.storport",
+   "component": "Windows",
+   "severity": "error",
+   "match": [
+    "(Event ?ID|EventCode|EventID)[=:\\s]+(129|153)\\b",
+    "[Rr]eset to device"
+   ],
+   "hint": [
+    "129",
+    "153",
+    "Reset to device"
+   ],
+   "title": "디스크 I/O 리셋·재시도(129/153)",
+   "meaning": "디스크 요청이 시간 안에 끝나지 않아 리셋·재시도했다. 스토리지 지연 신호다.",
+   "check": "같은 시각 ESXi 스토리지 패턴, 데이터스토어 지연(Operations)",
+   "docs": "storport reset to device 129 153 storage latency"
+  },
+  {
+   "id": "win.disk",
+   "component": "Windows",
+   "severity": "error",
+   "match": [
+    "(Event ?ID|EventCode|EventID)[=:\\s]+(7|11|51)\\b.*(disk|Disk)",
+    "has a bad block",
+    "error was detected on device"
+   ],
+   "hint": [
+    "bad block",
+    "error was detected"
+   ],
+   "title": "디스크 오류(7/11/51)",
+   "meaning": "디스크 불량 블록·컨트롤러 오류·페이징 오류가 기록되었다.",
+   "check": "가상 디스크·데이터스토어",
+   "docs": "Windows disk error event 7 11 51"
+  },
+  {
+   "id": "win.resource",
+   "component": "Windows",
+   "severity": "warning",
+   "match": [
+    "(Event ?ID|EventCode|EventID)[=:\\s]+2004\\b",
+    "Resource-Exhaustion"
+   ],
+   "hint": [
+    "2004",
+    "Resource-Exhaustion"
+   ],
+   "title": "메모리 고갈(2004)",
+   "meaning": "가상 메모리가 부족해졌다.",
+   "check": "메모리 많이 쓰는 프로세스, VM 메모리 할당",
+   "docs": "Windows resource exhaustion 2004"
+  },
+  {
+   "id": "win.netlogon",
+   "component": "Windows",
+   "severity": "warning",
+   "match": [
+    "(Event ?ID|EventCode|EventID)[=:\\s]+(5719|1014)\\b"
+   ],
+   "hint": [
+    "5719",
+    "1014"
+   ],
+   "title": "도메인 컨트롤러·DNS 응답 없음(5719/1014)",
+   "meaning": "DC 나 DNS 에 닿지 못했다. 네트워크 단절의 결과인 경우가 많다.",
+   "check": "같은 시각 vNIC·스위치 링크",
+   "docs": "netlogon 5719 DNS 1014"
+  },
+  {
+   "id": "win.4625",
+   "component": "Windows 보안",
+   "severity": "warning",
+   "match": [
+    "\\bAn account failed to log on\\b",
+    "\\bKerberos pre-authentication failed\\b",
+    "(Event ?ID|EventCode|EventID)[=:\\s]+(?:4625|4771)\\b"
+   ],
+   "hint": [
+    "4625",
+    "4771",
+    "failed to log on",
+    "pre-authentication failed"
+   ],
+   "title": "로그온 실패(4625 / Kerberos 4771)",
+   "meaning": "계정 로그온이 실패했다(틀린 비밀번호·없는 계정·만료). 짧은 시간에 같은 출발지에서 반복되면 잠금(4740)이나 무차별 대입 시도로 이어진다.",
+   "check": "Account Name·Source Network Address·Logon Type·Status 코드(0xC000006A 비밀번호 오류, 0xC0000234 잠김), 같은 출발지의 반복 여부",
+   "docs": "Windows event 4625 account failed to log on",
+   "source": "regex ideas after VCF AIops 2.1.0 (Apache-2.0), rewritten"
+  },
+  {
+   "id": "win.4740",
+   "component": "Windows 보안",
+   "severity": "error",
+   "match": [
+    "(Event ?ID|EventCode|EventID)[=:\\s]+4740\\b",
+    "\\bA user account was locked out\\b"
+   ],
+   "hint": [
+    "4740",
+    "locked out"
+   ],
+   "title": "계정 잠김(4740)",
+   "meaning": "로그온 실패가 잠금 정책 한도를 넘어 도메인·로컬 계정이 잠겼다. 저장된 옛 비밀번호(서비스·예약 작업·매핑된 드라이브)가 흔한 원인이다.",
+   "check": "잠기기 전 4625 의 출발지(Caller Computer Name), 그 계정을 쓰는 서비스·예약 작업, 잠금 정책 값",
+   "docs": "Windows event 4740 user account was locked out",
+   "source": "regex ideas after VCF AIops 2.1.0 (Apache-2.0), rewritten"
+  },
+  {
+   "id": "win.cluster",
+   "component": "Windows 장애 조치 클러스터",
+   "severity": "critical",
+   "match": [
+    "(Event ?ID|EventCode|EventID)[=:\\s]+(1135|1177|1069|1205)\\b",
+    "\\bCluster node\\b.{0,80}\\bwas removed from the active failover cluster membership\\b",
+    "\\bCluster resource '[^']+' (?:of type|in clustered role)\\b.{0,120}\\bfailed\\b",
+    "\\bCluster service is shutting down because quorum was lost\\b"
+   ],
+   "hint": [
+    "1135",
+    "1177",
+    "failover cluster membership",
+    "FailoverClustering"
+   ],
+   "title": "장애 조치 클러스터 노드 제거·리소스 실패(1135/1177/1069/1205)",
+   "meaning": "클러스터가 노드를 멤버십에서 뺐거나(1135, 하트비트 손실) 쿼럼을 잃었거나(1177) 리소스·역할이 실패했다(1069/1205). VM 이면 호스트·네트워크 끊김과 같은 시각인지가 먼저다.",
+   "check": "같은 시각 그 VM 의 호스트 ESXi 네트워크·스토리지 패턴, vMotion·스냅샷 작업, 클러스터 하트비트 네트워크(vNIC) 상태, Get-ClusterLog",
+   "docs": "Windows failover cluster event 1135 node removed from active cluster membership",
+   "source": "regex ideas after VCF AIops 2.1.0 (Apache-2.0), rewritten"
+  },
+  {
+   "id": "win.mssql",
+   "component": "Microsoft SQL Server",
+   "severity": "critical",
+   "match": [
+    "(Event ?ID|EventCode|EventID)[=:\\s]+(9002|823|824|825|833|17883)\\b.{0,80}\\bMSSQL",
+    "\\bMSSQL\\S*\\b.{0,80}\\bError: (?:9002|823|824|825|833|17883)\\b"
+   ],
+   "hint": [
+    "MSSQL",
+    "9002",
+    "17883"
+   ],
+   "title": "SQL Server 오류 이벤트(823/824/825 I/O · 9002 로그 가득 참 · 17883 스케줄러 · 833 I/O 지연)",
+   "meaning": "SQL Server 가 디스크 I/O 오류·논리 손상(823/824/825)이나 트랜잭션 로그 가득 참(9002), 스케줄러 멈춤(17883), 15초 넘는 I/O(833)를 기록했다. 스토리지 지연과 같은 시각인 경우가 많다.",
+   "check": "ERRORLOG 의 같은 시각 줄, 같은 시각 ESXi 스토리지 패턴(sense·APD)·데이터스토어 지연, DBCC CHECKDB, 로그 백업·파일 증가 설정",
+   "docs": "SQL Server error 823 824 9002 17883 833 I/O",
+   "source": "regex ideas after VCF AIops 2.1.0 (Apache-2.0), rewritten"
+  }
+ ]
+}

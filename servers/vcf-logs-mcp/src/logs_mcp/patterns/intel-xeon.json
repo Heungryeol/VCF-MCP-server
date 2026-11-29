@@ -1,0 +1,87 @@
+{
+ "pack": "intel-xeon",
+ "version": "2026-10-14",
+ "source": "https://www.kernel.org/doc/html/latest/admin-guide/ras.html (RAS, mcelog/rasdaemon)",
+ "docs_from": [
+  "broadcom",
+  "vendor"
+ ],
+ "patterns": [
+  {
+   "id": "intel.mce_linux",
+   "component": "Intel Xeon 6",
+   "severity": "warning",
+   "match": [
+    "mce: \\[Hardware Error\\]",
+    "Machine check events logged",
+    "MCE \\d+.*(CPU|BANK)"
+   ],
+   "hint": [
+    "Hardware Error",
+    "Machine check"
+   ],
+   "title": "CPU/메모리 하드웨어 오류 기록(MCE, Linux)",
+   "meaning": "커널이 머신 체크를 기록했다. 대개 정정된 오류이며, bank·주소로 CPU 캐시·메모리 컨트롤러·DIMM 을 가른다. 정정 불가면 커널 패닉이 따른다.",
+   "check": "rasdaemon/mcelog 로 해석, XCC DIMM·CPU 이벤트",
+   "docs": "machine check exception hardware error",
+   "kb": [
+    "kb-372284"
+   ]
+  },
+  {
+   "id": "intel.cmci",
+   "component": "Intel Xeon 6",
+   "severity": "warning",
+   "match": [
+    "CMCI storm",
+    "Corrected error.*(threshold|storm)"
+   ],
+   "hint": [
+    "CMCI"
+   ],
+   "title": "정정 오류 폭주(CMCI storm)",
+   "meaning": "정정된 하드웨어 오류가 짧은 시간에 많이 났다. 해당 DIMM/CPU 가 나빠지는 중일 수 있다.",
+   "check": "같은 DIMM 반복 여부, 펌웨어",
+   "docs": "CMCI storm corrected error",
+   "kb": [
+    "kb-373203"
+   ]
+  },
+  {
+   "id": "intel.edac_ue",
+   "component": "Intel Xeon 6 memory",
+   "severity": "critical",
+   "match": [
+    "EDAC.*\\b(UE|uncorrectable|Uncorrected)\\b"
+   ],
+   "hint": [
+    "EDAC"
+   ],
+   "title": "메모리 정정 불가 오류(EDAC UE)",
+   "meaning": "EDAC 드라이버가 정정할 수 없는 메모리 오류를 보고했다.",
+   "check": "DIMM 위치(채널·슬롯), XCC 와 대조, 교체",
+   "docs": "EDAC uncorrectable memory error",
+   "docs_from": [
+    "vendor"
+   ]
+  },
+  {
+   "id": "intel.edac",
+   "component": "Intel Xeon 6 memory",
+   "severity": "warning",
+   "match": [
+    "EDAC.*\\b(CE|corrected)\\b"
+   ],
+   "hint": [
+    "EDAC"
+   ],
+   "title": "메모리 정정 오류(EDAC CE)",
+   "meaning": "EDAC 드라이버가 정정된 메모리 오류를 보고했다. 같은 DIMM 에서 늘면 교체 대상이다.",
+   "check": "DIMM 위치(채널·슬롯), 증가 추세",
+   "docs": "EDAC corrected memory error",
+   "docs_from": [
+    "vendor"
+   ]
+  }
+ ]
+}

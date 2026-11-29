@@ -1,0 +1,236 @@
+"""Turn one operation into an English usage example.
+
+`describe_api` already returns an `example_call` -- a skeleton with `<value>`
+placeholders. That tells a model the SHAPE of the call and nothing about when
+to make it. A small model reading `{"query": {"power_states": "<value>"}}` still
+has to invent a value, and inventing values is where this project has lost most
+of its afternoons.
+
+So: derive a sentence a person would say, and the call that answers it, filled
+in with values taken from the spec rather than made up. Both are built on
+demand from the operation itself. Nothing is stored per operation, because
+storing 1,367 examples is exactly the token bill the meta-tool design exists to
+avoid -- the example is paid for only by the handful of operations a model
+actually looks at.
+"""
+import json
+from typing import Any, Dict, Optional
+
+from .invoker import _enum_values
+
+# Segments that name the API rather than the thing, and read as noise in a
+# sentence: "list vcenter vm" is worse English than "list vm".
+_PREFIXES = ("api", "rest", "com", "vmware", "cis")
+
+# Fields worth asking for by name, in the order they are worth having. Used to
+# suggest a `select` so the example does not model an unbounded request.
+_USEFUL = ("name", "power_state", "cpu_count", "memory_size_MiB",
+           "capacity", "free_space", "connection_state", "type")
+
+# What the spec calls things, and what a person calls them. Without this the
+# example reads "list vm", which is the phrasing a model then copies.
+_SPOKEN = {
+    "vm": "virtual machines",
+    "vms": "virtual machines",
+    "host": "hosts",
+    "datastore": "datastores",
+    "cluster": "clusters",
+    "datacenter": "datacenters",
+    "network": "networks",
+    "folder": "folders",
+    "resource pool": "resource pools",
+    "ethernet": "network adapters",
+    "nic": "network adapters",
+    "disk": "disks",
+    "library": "content libraries",
+    "policies": "storage policies",
+}
+
+# The same nouns in the singular, for "details of one <thing>".
+_ONE = {"vm": "virtual machine", "vms": "virtual machine",
+        "host": "host", "datastore": "datastore", "cluster": "cluster",
+        "network": "network", "folder": "folder", "ethernet": "network adapter"}
+
+# A path ending in one of these returns a single object, not a collection, so
+# "list ..." is the wrong sentence for it.
+_SINGLETON = {"version", "uptime", "health", "status", "state", "summary",
+              "info", "identity", "policy", "config", "configuration", "time",
+              "timezone", "system", "tools", "cpu", "memory", "boot", "power",
+              "ssh", "shell", "dcui"}
+
+
+def resource_phrase(op) -> str:
+    """The thing an operation is about, as words.
+
+    /api/vcenter/vm/{vm}/hardware/cpu -> "vm hardware cpu"
+    """
+    parts = [s for s in op.full_path.split("?")[0].split("/")
+             if s and not s.startswith("{")]
+    while parts and parts[0].lower() in _PREFIXES:
+        parts = parts[1:]
+    if parts and parts[0].lower() == "vcenter" and len(parts) > 1:
+        parts = parts[1:]
+    return " ".join(p.replace("-", " ").replace("_", " ") for p in parts)
+
+
+def _spoken(phrase: str) -> str:
+    """The phrase as a person would say it, pluralised for a collection."""
+    if not phrase:
+        return "resources"
+    if phrase in _SPOKEN:
+        return _SPOKEN[phrase]
+    head, _, last = phrase.rpartition(" ")
+    if last in _SPOKEN:
+        return f"{head} {_SPOKEN[last]}".strip()
+    if last.endswith(("s", "x", "ch", "sh")):
+        return phrase
+    return phrase + "s"
+
+
+def _one(phrase: str) -> str:
+    """The phrase naming a single item."""
+    head, _, last = phrase.rpartition(" ")
+    if last in _ONE:
+        return f"{head} {_ONE[last]}".strip()
+    return phrase
+
+
+def is_collection(op) -> bool:
+    """True when the operation answers with a list worth pluralising."""
+    if op.path_params() or "{" in op.full_path:
+        return False
+    last = (resource_phrase(op).rsplit(" ", 1) or [""])[-1]
+    return last not in _SINGLETON
+
+
+def _first_enum_filter(op, document: Optional[dict]) -> Optional[tuple]:
+    """A query parameter with real accepted values, and one of those values.
+
+    Args:
+        op: The operation whose query parameters are inspected, in order.
+        document: The spec document used to follow a $ref while looking for
+            the enum; None when no resolution is possible.
+
+    Returns:
+        A (parameter name, first accepted value) pair, or None when no query
+        parameter offers an enum.
+    """
+    for param in op.query_params():
+        values = _enum_values(param, document)
+        if values:
+            return param["name"], values[0]
+    return None
+
+
+def _quote(value: Any) -> str:
+    """Render one argument value the way a caller would have to write it.
+
+    Args:
+        value: Any argument value. Strings come back double-quoted, dicts
+            and lists as JSON rather than Python repr, bools as true/false,
+            and anything else through str().
+
+    Returns:
+        The value as source text for an example call.
+    """
+    if isinstance(value, str):
+        return f'"{value}"'
+    if isinstance(value, (dict, list)):
+        return json.dumps(value)          # JSON, not Python repr
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def _call(tool: str, **kwargs) -> str:
+    """Render one example tool call as a single line of source.
+
+    Args:
+        tool: Name of the tool to show, e.g. "vcenter_query".
+        **kwargs: Arguments to render, in the order given. Empty strings,
+            None, {} and [] are dropped, so the example shows only what
+            actually has to be passed.
+
+    Returns:
+        A line such as vcenter_query(request="list virtual machines", top=10).
+    """
+    inner = ", ".join(f"{k}={_quote(v)}" for k, v in kwargs.items()
+                      if v not in ("", None, {}, []))
+    return f"{tool}({inner})"
+
+
+def usage_example(op, document: Optional[dict] = None,
+                  read_only: bool = True) -> Dict[str, str]:
+    """One English question, and the call that answers it.
+
+    Returns {"ask": ..., "call": ...}; either may be absent when the operation
+    is one no sentence describes usefully.
+
+    Args:
+        op: The operation to derive a sentence and a call for.
+        document: The spec document, used to find an enum value for a filter
+            suggestion; None means no enum-based example is offered.
+        read_only: Whether this server refuses mutations. It only changes
+            the warning attached to a mutating operation, never the call.
+    """
+    phrase = resource_phrase(op) or "resource"
+    needs_id = bool(op.path_params()) or "{" in op.full_path
+
+    if op.is_mutating:
+        # Say what it costs before saying how to call it. A model that reads
+        # only the first clause should still not fire this blind.
+        guard = ("this server is read-only and will refuse it"
+                 if read_only else "confirm=true is required")
+        return {
+            "ask": f'A person asks for a change to {_one(phrase)}. '
+                   f'Say what will change before calling — {guard}.',
+            "call": _call("vcenter_invoke_api", op_id=op.op_id, confirm=True),
+        }
+
+    if needs_id:
+        return {
+            "ask": f'Ask: "show me the details of <name>" for one {_one(phrase)}.',
+            "call": _call("vcenter_query", request=f"{_one(phrase)} details",
+                          name="<name>"),
+        }
+
+    if not is_collection(op):
+        # A singleton: one object, no filtering, nothing to pluralise.
+        return {
+            "ask": f'Ask: "what is the {phrase}?"',
+            "call": _call("vcenter_query", request=phrase),
+        }
+
+    spoken = _spoken(phrase)
+    enum = _first_enum_filter(op, document)
+    if enum:
+        param, value = enum
+        readable = str(value).replace("_", " ").lower()
+        return {
+            "ask": f'Ask: "list {spoken} that are {readable}".',
+            "call": _call("vcenter_query", request=f"list {spoken}",
+                          query={param: [value]}, select="name", top=10),
+        }
+
+    return {
+        "ask": f'Ask: "list {spoken}" — add "top 10" or name the columns, or the '
+               f"answer may exceed the platform's size limit.",
+        "call": _call("vcenter_query", request=f"list {spoken}",
+                      select="name", top=10),
+    }
+
+
+def useful_select(sample: Any) -> str:
+    """A `select` worth suggesting, given a row that came back.
+
+    Args:
+        sample: A result row, or a list of rows whose first row is read.
+
+    Returns:
+        The fields of `_USEFUL` present in that row, comma-separated and in
+        `_USEFUL` order; "" when the sample is not a dict.
+    """
+    row = sample[0] if isinstance(sample, list) and sample else sample
+    if not isinstance(row, dict):
+        return ""
+    return ",".join(f for f in _USEFUL if f in row)

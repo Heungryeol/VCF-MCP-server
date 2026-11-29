@@ -1,0 +1,33 @@
+# Copy to brcm-mcp.auto.pkrvars.hcl (git ignores it) and fill in.
+# vCenter password: read -rs PKR_VAR_vcenter_password && export PKR_VAR_vcenter_password
+
+# ---- the vCenter that runs the build VM ----
+vcenter_server   = "vcenter.example.lab"
+vcenter_username = "administrator@vsphere.local"
+vcenter_insecure = true        # false when the vCenter certificate is trusted on this machine
+
+datacenter    = "dc01"
+cluster       = "cluster01"
+datastore     = "datastore01"
+network       = "vm-network"   # port group the build VM joins (needs the Photon package repository)
+folder        = ""
+resource_pool = ""
+
+# Photon OS 5.0 ISO, uploaded to a datastore beforehand: "[datastore] folder/file.iso"
+iso_path = "[datastore01] iso/photon-5.0-dde71ec57.x86_64.iso"
+
+vm_name    = "brcm-mcp-photon5-build"
+cpus       = 2
+memory_mb  = 4096
+os_disk_gb = 40
+
+build_password = "Change-This-Build-Passw0rd!"   # build only; locked in the OVA
+
+# Build VM network: a free static address for the duration of the build.
+# Delete the build VM afterwards (deploy-ova.sh refuses while this IP still answers
+# if you give the appliance the same address).
+build_ip      = "10.0.0.50"
+build_prefix  = 24
+build_gateway = "10.0.0.1"
+build_dns     = ["10.0.0.10"]
+build_domain  = "example.lab"

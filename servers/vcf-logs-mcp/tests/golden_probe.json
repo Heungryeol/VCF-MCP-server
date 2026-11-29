@@ -1,0 +1,379 @@
+{
+ "out": "\nfield names the tools use (LOGS_*_FIELD):\n  senders in the newest 3 lines: esx08 2, ks-vsp 1\n  time  'timestamp' last 1h: 3 lines\n  text  'text' prefix 'err': 3 lines\n  host  'hostname' = esx08.rainbow.lab: 3 lines\n  nsx        ks-nsx9-mgr.rainbow.lab (or ks-nsx9-mgr): 3 lines\n  vcenter    ks-vcs9-mgmt.rainbow.lab (or ks-vcs9-mgmt): 3 lines\n  host       esx08.rainbow.lab (or esx08): 3 lines\n  host       esx09 (or esx09): 0 lines   <- 0: this host sends no syslog to this log service\n\nKubernetes audit records (LOGS_AUDIT_EXCLUDE):\n  fields of one audit line: hostname=ks-vsp\n  its text starts: {\"kind\":\"Event\",\"apiVersion\":\"audit.k8s.io/v1\",\"level\":\"Metadata\",\"auditID\":\"0b1c\",\"stage\"\n  {\"match_phrase\": {\"text\": \"audit.k8s.io\"}}: 7 lines, newest 50: 1/1 audit\n  {\"match_phrase\": {\"text\": \"audit k8s io\"}}: 7 lines, newest 50: 1/1 audit\n  {\"match_phrase\": {\"text\": \"apiVersion\"}}: refused -- HTTP 400 bad field\n  {\"prefix\": {\"text\": \"audit\"}}: 7 lines, newest 50: 1/1 audit\n  -> set LOGS_AUDIT_EXCLUDE='[{\"match_phrase\": {\"text\": \"audit.k8s.io\"}}]' (brcm-setup config)\n",
+ "searches": [
+  {
+   "query": {
+    "match_all": {}
+   },
+   "size": 1
+  },
+  {
+   "query": {
+    "bool": {
+     "filter": [
+      {
+       "range": {
+        "timestamp": {
+         "gte": "1792022400000",
+         "lte": "1792026000000"
+        }
+       }
+      }
+     ]
+    }
+   },
+   "size": 2000,
+   "sort": [
+    {
+     "timestamp": {
+      "order": "desc"
+     }
+    }
+   ]
+  },
+  {
+   "query": {
+    "bool": {
+     "filter": [
+      {
+       "range": {
+        "timestamp": {
+         "gte": "1792022400000",
+         "lte": "1792026000000"
+        }
+       }
+      }
+     ]
+    }
+   },
+   "size": 1,
+   "trackTotalHits": true
+  },
+  {
+   "query": {
+    "bool": {
+     "filter": [
+      {
+       "range": {
+        "timestamp": {
+         "gte": "1792022400000",
+         "lte": "1792026000000"
+        }
+       }
+      },
+      {
+       "prefix": {
+        "text": "err"
+       }
+      }
+     ]
+    }
+   },
+   "size": 1,
+   "trackTotalHits": true
+  },
+  {
+   "query": {
+    "bool": {
+     "filter": [
+      {
+       "range": {
+        "timestamp": {
+         "gte": "1792022400000",
+         "lte": "1792026000000"
+        }
+       }
+      },
+      {
+       "match_phrase": {
+        "hostname": "esx08.rainbow.lab"
+       }
+      }
+     ]
+    }
+   },
+   "size": 1,
+   "trackTotalHits": true
+  },
+  {
+   "query": {
+    "bool": {
+     "filter": [
+      {
+       "range": {
+        "timestamp": {
+         "gte": "1792022400000",
+         "lte": "1792026000000"
+        }
+       }
+      },
+      {
+       "bool": {
+        "should": [
+         {
+          "match_phrase": {
+           "hostname": "ks-nsx9-mgr.rainbow.lab"
+          }
+         },
+         {
+          "prefix": {
+           "hostname": "ks-nsx9-mgr"
+          }
+         }
+        ]
+       }
+      }
+     ]
+    }
+   },
+   "size": 1,
+   "trackTotalHits": true
+  },
+  {
+   "query": {
+    "bool": {
+     "filter": [
+      {
+       "range": {
+        "timestamp": {
+         "gte": "1792022400000",
+         "lte": "1792026000000"
+        }
+       }
+      },
+      {
+       "bool": {
+        "should": [
+         {
+          "match_phrase": {
+           "hostname": "ks-vcs9-mgmt.rainbow.lab"
+          }
+         },
+         {
+          "prefix": {
+           "hostname": "ks-vcs9-mgmt"
+          }
+         }
+        ]
+       }
+      }
+     ]
+    }
+   },
+   "size": 1,
+   "trackTotalHits": true
+  },
+  {
+   "query": {
+    "bool": {
+     "filter": [
+      {
+       "range": {
+        "timestamp": {
+         "gte": "1792022400000",
+         "lte": "1792026000000"
+        }
+       }
+      },
+      {
+       "bool": {
+        "should": [
+         {
+          "match_phrase": {
+           "hostname": "esx08.rainbow.lab"
+          }
+         },
+         {
+          "prefix": {
+           "hostname": "esx08"
+          }
+         }
+        ]
+       }
+      }
+     ]
+    }
+   },
+   "size": 1,
+   "trackTotalHits": true
+  },
+  {
+   "query": {
+    "bool": {
+     "filter": [
+      {
+       "range": {
+        "timestamp": {
+         "gte": "1792022400000",
+         "lte": "1792026000000"
+        }
+       }
+      },
+      {
+       "bool": {
+        "should": [
+         {
+          "match_phrase": {
+           "hostname": "esx09"
+          }
+         },
+         {
+          "prefix": {
+           "hostname": "esx09"
+          }
+         }
+        ]
+       }
+      }
+     ]
+    }
+   },
+   "size": 1,
+   "trackTotalHits": true
+  },
+  {
+   "query": {
+    "bool": {
+     "filter": [
+      {
+       "range": {
+        "timestamp": {
+         "gte": "1792022400000",
+         "lte": "1792026000000"
+        }
+       }
+      }
+     ]
+    }
+   },
+   "size": 2000,
+   "sort": [
+    {
+     "timestamp": {
+      "order": "desc"
+     }
+    }
+   ]
+  },
+  {
+   "query": {
+    "bool": {
+     "filter": [
+      {
+       "range": {
+        "timestamp": {
+         "gte": "1792022400000",
+         "lte": "1792026000000"
+        }
+       }
+      },
+      {
+       "match_phrase": {
+        "text": "audit.k8s.io"
+       }
+      }
+     ]
+    }
+   },
+   "size": 50,
+   "sort": [
+    {
+     "timestamp": {
+      "order": "desc"
+     }
+    }
+   ],
+   "trackTotalHits": true
+  },
+  {
+   "query": {
+    "bool": {
+     "filter": [
+      {
+       "range": {
+        "timestamp": {
+         "gte": "1792022400000",
+         "lte": "1792026000000"
+        }
+       }
+      },
+      {
+       "match_phrase": {
+        "text": "audit k8s io"
+       }
+      }
+     ]
+    }
+   },
+   "size": 50,
+   "sort": [
+    {
+     "timestamp": {
+      "order": "desc"
+     }
+    }
+   ],
+   "trackTotalHits": true
+  },
+  {
+   "query": {
+    "bool": {
+     "filter": [
+      {
+       "range": {
+        "timestamp": {
+         "gte": "1792022400000",
+         "lte": "1792026000000"
+        }
+       }
+      },
+      {
+       "match_phrase": {
+        "text": "apiVersion"
+       }
+      }
+     ]
+    }
+   },
+   "size": 50,
+   "sort": [
+    {
+     "timestamp": {
+      "order": "desc"
+     }
+    }
+   ],
+   "trackTotalHits": true
+  },
+  {
+   "query": {
+    "bool": {
+     "filter": [
+      {
+       "range": {
+        "timestamp": {
+         "gte": "1792022400000",
+         "lte": "1792026000000"
+        }
+       }
+      },
+      {
+       "prefix": {
+        "text": "audit"
+       }
+      }
+     ]
+    }
+   },
+   "size": 50,
+   "sort": [
+    {
+     "timestamp": {
+      "order": "desc"
+     }
+    }
+   ],
+   "trackTotalHits": true
+  }
+ ]
+}

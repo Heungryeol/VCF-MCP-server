@@ -1,0 +1,22 @@
+{
+  "_about": "Operations alert name -> Broadcom KB numbers whose title contains the alert name (2026-10-13 web search of knowledge.broadcom.com, 'exact' tier only; review list in ../KB-후보.md). Numbers only, no article text.",
+  "Objects are not receiving data from adapter instance": ["399614", "336310", "373087", "370167", "381362"],
+  "NTP Servers are not reachable": ["373140", "415188", "397570"],
+  "Faulty TEP": ["418506", "405174", "425308"],
+  "VM network has dropped transmit packets": ["415941", "393915"],
+  "IP Pool Usage Very High": ["367161", "454110", "417520"],
+  "BGP Down": ["318318", "415127"],
+  "Datastore is running out of disk space": ["424678"],
+  "Log Management availability issues detected": ["447071", "455270"],
+  "Adapter instance Object is down": ["325764", "421830", "409015"],
+  "Tier0 Gateway Failover": ["330541"],
+  "Edge Tunnels Down": ["368269"],
+  "Edge HA Member Status Down": ["373590"],
+  "Control Channel To Transport Node Down": ["317680"],
+  "Host has lost connection to vCenter Server": ["382132"],
+  "vCenter app health is affected": ["393525", "384500", "404113"],
+  "Remote Logging Not Configured": ["345834", "422914", "385309", "419135"],
+  "Minimum Capacity Threshold": ["345799"],
+  "vSAN Host Maintenance Mode is not in sync with vSAN Node Decommission State.": ["318411"],
+  "LB Status Degraded": ["380197", "417411"]
+}

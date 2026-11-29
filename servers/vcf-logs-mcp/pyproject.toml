@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vcf-logs-mcp"
+version = "0.1.0"
+description = "MCP server for VCF Operations for Logs: alert-to-log analysis and related-object log correlation"
+requires-python = ">=3.10"
+dependencies = [
+    "fastmcp>=2.11,<3",
+    "httpx>=0.27",
+    "uvicorn>=0.30",
+]
+
+[project.scripts]
+vcf-logs-mcp = "logs_mcp.server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+logs_mcp = ["patterns/*.json"]

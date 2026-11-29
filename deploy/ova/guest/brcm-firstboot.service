@@ -1,0 +1,17 @@
+[Unit]
+Description=brcm-mcp first boot configuration (OVF properties)
+After=local-fs.target
+# `vmtoolsd --cmd` reads the OVF environment without the daemon, so this can
+# run before the network comes up and set the static address it will use.
+Before=network-pre.target brcm-mcp.service
+Wants=network-pre.target
+ConditionPathExists=!/etc/brcm-mcp/.firstboot-done
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/brcm-firstboot
+RemainAfterExit=yes
+StandardOutput=journal+console
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,12 @@
+# Static analysis, stage 1 (approved 2026-10-15): pyflakes rules only.
+#
+# CI only. Ruff is not installed on the VM, is not part of run_tests and is
+# not in the air-gap kit, so update.sh and the field are unaffected.
+#
+# Blocking for gateway/ and servers/vcf-logs-mcp/; report-only for the three
+# servers other developers own (see .github/workflows/ci.yml). This file is
+# at the root so no product's pyproject.toml is touched.
+target-version = "py311"   # Photon OS 5.0's Python; the code also runs on 3.14
+
+[lint]
+select = ["F"]

@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# brcm-setup -- day-to-day admin on the brcm-mcp VM (root).
+# A symlink into the clone, so it updates together with the code.
+set -euo pipefail
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+source "$(dirname "$SELF")/../../photon/lib.sh"
+require_root
+# Whatever this command ran as root (ask, crosscheck, the probes run the products in-process)
+# leaves the service's state directory the service's (G-46, #672).
+trap 'own_state >&2' EXIT
+
+usage() {
+  cat <<'EOF'
+brcm-setup <command>
+
+  status              what runs, which commit, which products, health
+  selftest            an MCP session like Private AI Services opens (token, tool list)
+  infra add [--dry-run]   register an infrastructure: 1 VCF 9.x, 2 VCF 5.x, 3 vSphere 8.0, 4 vSphere 7.0
+                          (asks; passwords hidden -- see infra_setup.py -h for the non-interactive flags)
+                          a VCF newer than the primary VCF takes its place once shown and confirmed
+                          (--swap-primary; --ops-host moves Operations too); it never moves a primary vCenter
+                          to the legacy list -- it says how. VVF is not supported: a vSphere primary where
+                          Operations is turns it off (commented out) only with --disable-ops or a typed yes
+  infra list              registered infrastructures, their hosts, which account keys are set (no values)
+  infra remove NAME       take one out: shows the keys, then asks (--yes, --dry-run); a primary that
+                          legacy vCenters or additional VCFs lean on is not removed -- it says what to change
+  check               log in to vCenter / NSX / Operations with the configured accounts
+  logs-probe [host..] which port/path/header the log service accepts (when check says 403)
+  vsan-probe          vSAN API reachability from vCenter, node UUIDs, last pre-check per cluster (read only)
+  fleet-probe         VCF fleet: each SDDC Manager's domains, vCenter/NSX and accounts found (passwords masked)
+  ops-probe           VCF Operations: Kubernetes/VKS kinds, metrics, alerts; NSX node kinds (read only)
+  crosscheck          the tools' VKS and Logs numbers against Operations/Logs APIs read directly (PASS/FAIL)
+  ask TOOL "질문" | ask -f FILE   call the gateway's tools and save the answers to ~/test (see ask.py -h)
+  flow CHAT_EXPORT | flow --webui URL --key K --chat ID   each turn of an agent chat with the tool calls behind it
+  calls [SINCE]       the tool calls the gateway received (default: the last 10 minutes; e.g. "04:23", "30 min ago")
+  profile 16k|4k      answer sizes for the model's context (16K Gemma 4 = 16k)
+  kb                  install kb/ from the clone (+ files copied into /opt/brcm-mcp-data/kb/*) and reload
+  token               the MCP token to paste into Private AI Services
+  token rotate        new token (update Private AI Services afterwards)
+  deploy-key          the GitHub deploy key to register (once per VM)
+  update [branch]     fetch from GitHub, test, restart  (= update.sh)
+  rollback            back to the previous good deploy
+  config              edit the settings file, then restart
+  restart | logs      restart the service | follow its log
+  ssh on|off          allow / block root SSH login
+EOF
+}
+
+case "${1:-help}" in
+  status)   "$APP_DIR/deploy/photon/status.sh" ;;
+  selftest) "$VENV/bin/python" "$APP_DIR/deploy/photon/selftest.py" --env "$ENV_FILE" ;;
+  # -W ignore: library deprecation notices (authlib, asyncio) are not what this answers.
+  check)    "$VENV/bin/python" -W ignore -m brcm_mcp.check --env-file "$ENV_FILE" ;;
+  logs-probe) shift; "$VENV/bin/python" -W ignore -m logs_mcp.probe --env-file "$ENV_FILE" "$@" ;;
+  vsan-probe) "$VENV/bin/python" -W ignore -m vcenter_mcp.vsan.probe --env-file "$ENV_FILE" ;;
+  fleet-probe) "$VENV/bin/python" -W ignore -m brcm_mcp.fleet --env-file "$ENV_FILE" ;;
+  ops-probe) shift; "$VENV/bin/python" -W ignore -m brcm_mcp.opsprobe --env-file "$ENV_FILE" "$@" ;;
+  crosscheck) shift; "$VENV/bin/python" -W ignore -m brcm_mcp.crosscheck --env-file "$ENV_FILE" "$@" ;;
+  ask)      shift; "$VENV/bin/python" -W ignore "$APP_DIR/deploy/photon/ask.py" --env "$ENV_FILE" "$@" ;;
+  flow)     shift; "$VENV/bin/python" -W ignore "$APP_DIR/deploy/photon/flow.py" "$@" ;;
+  # The wizard writes the env file itself (atomically, mode kept) and asks for passwords with a
+  # hidden prompt; nothing secret passes through this shell. Exit 10 = it changed the file and the
+  # admin chose to apply it now: restart_healthy re-owns the state directory before the restart.
+  infra)    shift; rc=0
+            "$VENV/bin/python" -W ignore "$APP_DIR/deploy/photon/infra_setup.py" --env "$ENV_FILE" "$@" || rc=$?
+            if (( rc == 10 )); then restart_healthy || exit 1; rc=0; fi
+            exit "$rc" ;;
+  # Whether each chat question made a call at all: on 159 (2026-10-22) two showcase questions
+  # were answered with no call -- the journal showed only the agent's ListTools -- and the
+  # screen looked like a KB answer. CALL lines are the calls; handover lines say where they went.
+  # A journal that could not be read (a mistyped SINCE, no permission) is not "no calls": the
+  # pipeline used to end in the same "(no tool call ...)" line (QA L9, 10-22).
+  calls)    shift
+            if ! journal=$(journalctl -u "$SERVICE" --since "${1:-10 min ago}" -o short-iso --no-pager 2>&1); then
+              echo "journalctl failed -- the calls were not read: $journal" >&2; exit 1
+            fi
+            grep -E "CALL |handover|no paging" <<<"$journal" || echo "(no tool call in that window)" ;;
+  profile)
+    # The developers tuned two pairings of answer size and KB layout, one
+    # per model context; the agent instructions assume the matching one.
+    case "${2:-}" in
+      # Operations stays at the template's 1500 for 16k: Private AI Services
+      # refused its 2,435-char answers and passed ~1,750 (env template), so
+      # it does not follow VC/NSX up to 2800. 4k is 1000 like the others
+      # (servers/vcf-ops-mcp/docs/LEAN-PATCH-4K.md).
+      # TOPOLOGY_CHART: the vSphere / NSX pictures need room (2,000+); off on 4k.
+      16k) vals="MAX_RESPONSE_CHARS=2800 KB_RESPONSE_CHARS=2400 KB_TRANSLATE=all KB_TRANSLATE_CHARS=2000 KB_SHAPE=prose TOPOLOGY_CHART=mermaid"
+           logs_chars=2800 ops_chars=1500 ;;
+      4k)  vals="MAX_RESPONSE_CHARS=1000 KB_RESPONSE_CHARS=800 KB_TRANSLATE=none KB_TRANSLATE_CHARS=500 KB_SHAPE=flat TOPOLOGY_CHART=off"
+           logs_chars=1000 ops_chars=1000 ;;
+      *)   usage; exit 1 ;;
+    esac
+    for prefix in VC NSX; do
+      for kv in $vals; do set_env "${prefix}_${kv%%=*}" "${kv#*=}"; done
+    done
+    # Log answers follow the same budget; 4k had left them at 2800.
+    set_env LOGS_MAX_RESPONSE_CHARS "$logs_chars"
+    # Operations too; 4k had left it at 1500. The gateway maps OPS_* onto the
+    # product's API_MAX_RESPONSE_CHARS (gateway backends.py env_aliases).
+    set_env OPS_MAX_RESPONSE_CHARS "$ops_chars"
+    grep -E '^((VC|NSX)_(MAX_RESPONSE|KB_RESPONSE|KB_TRANSLATE|KB_SHAPE|TOPOLOGY_CHART)|(LOGS|OPS)_MAX_RESPONSE)' "$ENV_FILE"
+    restart_healthy || exit 1 ;;
+  kb)
+    # Builtin KB mode answers documentation questions from tars on this VM.
+    # A fresh VM has none, and every "절차/원인/해결 방법" question then
+    # returns "문서에서 해당 내용을 찾지 못했습니다" without saying why.
+    # The repo's kb/ first (update does this too), then anything copied by hand.
+    sync_kb
+    for prod in vcenter nsx; do
+      dir="$KB_ROOT/$prod"; key="KB_ENV_$prod"; key=${!key}
+      # Dot files are not documents (an old sync_kb kept .from-repo here; counting it
+      # made "no files" unreachable and the chmod below failed on an empty glob).
+      n=$(find "$dir" -maxdepth 1 -type f ! -name '.*' | wc -l)
+      if (( n == 0 )); then echo "  $prod: no files in $dir -- documentation questions get 'not found'"; continue; fi
+      # The service user reads them through ReadOnlyPaths; root-only files are skipped silently.
+      find "$dir" -maxdepth 1 -type f ! -name '.*' -exec chown root:"$SERVICE_USER" {} + -exec chmod 0640 {} +
+      # Same rule as sync_kb: a source the admin set on purpose is kept.
+      [[ -z $(env_value "$key") ]] && set_env "$key" "$dir"
+      echo "  $prod: $n file(s), $key=$(env_value "$key")"
+    done
+    own_state >&2
+    systemctl restart "$SERVICE"
+    if wait_healthy; then
+      journalctl -u "$SERVICE" --since "-5 min" --no-pager -o cat | grep -E "knowledge base:|korean sidecars|skipping .*pypdf" | tail -6
+    else
+      echo "not healthy -- brcm-setup logs"; exit 1
+    fi ;;
+  token)
+    if [[ "${2:-}" == rotate ]]; then
+      set_env MCP_API_TOKEN "$(new_token)"
+      own_state >&2; systemctl restart "$SERVICE"; echo "rotated -- update the Private AI Services header"
+    fi
+    # The gateway checks the scheme it is configured with (MCP_API_TOKEN_SCHEME,
+    # default Apikey); printing a fixed "Apikey" gave a header it then refused.
+    scheme=$(env_value MCP_API_TOKEN_SCHEME)
+    echo "Authorization: ${scheme:-Apikey} $(env_value MCP_API_TOKEN)" ;;
+  deploy-key)
+    cat /root/.ssh/brcm-mcp.pub
+    cat <<'EOF'
+
+Register the line above once:
+  GitHub -> Heungryeol/VCF-MCP-server -> Settings -> Deploy keys -> Add deploy key
+  (leave "Allow write access" unchecked)
+Then test:  ssh -T git@github.com     and deploy: brcm-setup update
+EOF
+    ;;
+  update)   shift; "$APP_DIR/deploy/photon/update.sh" "$@" ;;
+  rollback) "$APP_DIR/deploy/photon/update.sh" --rollback ;;
+  # status ran right after the restart and said NOT ANSWERING while the
+  # products were still indexing (~1 min with the KB bundles, before the
+  # index cache exists). Wait for /healthz first.
+  config)   "${EDITOR:-vi}" "$ENV_FILE" && { own_state >&2; systemctl restart "$SERVICE"; } \
+              && { echo "waiting for the service (indexing documents can take a minute)..."; wait_healthy || true; } \
+              && "$APP_DIR/deploy/photon/status.sh" ;;
+  restart)  restart_healthy || true ;;
+  logs)     journalctl -u "$SERVICE" -f ;;
+  ssh)
+    case "${2:-}" in
+      on)  sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config; systemctl enable --now sshd; systemctl restart sshd ;;
+      off) sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin no/' /etc/ssh/sshd_config; systemctl disable --now sshd ;;
+      *)   usage; exit 1 ;;
+    esac ;;
+  help|-h|--help) usage ;;
+  *) usage; exit 1 ;;
+esac

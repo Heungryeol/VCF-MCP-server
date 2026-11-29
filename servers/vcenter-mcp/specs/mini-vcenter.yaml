@@ -1,0 +1,209 @@
+openapi: 3.0.0
+info:
+  title: vSphere Automation API (test subset)
+  version: "9.0.0"
+paths:
+  /api/vcenter/vm:
+    get:
+      operationId: list
+      tags: [vm]
+      summary: Returns information about at most 4000 visible virtual machines.
+      description: List the virtual machines matching the given filter.
+      parameters:
+        - name: names
+          in: query
+          required: false
+          description: Names that virtual machines must have to match the filter.
+          schema: {type: array, items: {type: string}}
+        - name: power_states
+          in: query
+          required: false
+          schema:
+            type: array
+            items: {$ref: '#/components/schemas/VmPowerState'}
+      responses:
+        '200':
+          description: Matching virtual machines.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/VmSummary'}
+        '401': {description: Unauthenticated}
+    post:
+      operationId: create
+      tags: [vm]
+      summary: Creates a virtual machine.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/VmCreateSpec'}
+      responses:
+        '201':
+          description: Identifier of the newly created virtual machine.
+          content:
+            application/json:
+              schema: {type: string}
+  /api/vcenter/vm/{vm}:
+    get:
+      operationId: get
+      tags: [vm]
+      summary: Returns information about a virtual machine.
+      parameters:
+        - name: vm
+          in: path
+          required: true
+          description: Virtual machine identifier, e.g. vm-1234.
+          schema: {type: string}
+      responses:
+        '200':
+          description: Information about the virtual machine.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/VmInfo'}
+    delete:
+      operationId: delete
+      tags: [vm]
+      summary: Deletes a virtual machine.
+      parameters:
+        - name: vm
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        '204': {description: Deleted}
+  /api/vcenter/vm/{vm}/power/stop:
+    post:
+      operationId: stop
+      tags: [vm, power]
+      summary: Powers off a powered-on or suspended virtual machine.
+      parameters:
+        - name: vm
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        '204': {description: Powered off}
+  /api/vcenter/vm/{vm}/power/start:
+    post:
+      operationId: start
+      tags: [vm, power]
+      summary: Powers on a powered-off or suspended virtual machine.
+      parameters:
+        - name: vm
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        '204': {description: Powered on}
+  /api/vcenter/host:
+    get:
+      operationId: listHosts
+      tags: [host]
+      summary: Returns information about at most 2500 visible ESXi hosts.
+      parameters:
+        - name: clusters
+          in: query
+          schema: {type: array, items: {type: string}}
+      responses:
+        '200':
+          description: Matching hosts.
+          content:
+            application/json:
+              schema: {type: array, items: {$ref: '#/components/schemas/HostSummary'}}
+  /api/vcenter/datastore:
+    get:
+      operationId: listDatastores
+      tags: [datastore]
+      summary: Returns information about the datastores available in vCenter.
+      responses:
+        '200': {description: Matching datastores}
+  /api/vcenter/storage/policies:
+    get:
+      operationId: listStoragePolicies
+      tags: [storage_policies]
+      summary: Returns information about the VM storage policies (name, description) defined in vCenter.
+      responses:
+        '200': {description: Matching storage policies}
+  /api/vcenter/cluster:
+    get:
+      operationId: listClusters
+      tags: [cluster]
+      summary: Returns information about the clusters in vCenter.
+      responses:
+        '200': {description: Matching clusters}
+  /api/appliance/system/version:
+    get:
+      operationId: version
+      tags: [appliance]
+      summary: Get the version of the vCenter Server appliance.
+      responses:
+        '200': {description: Version information}
+components:
+  schemas:
+    VmPowerState:
+      type: string
+      enum: [POWERED_OFF, POWERED_ON, SUSPENDED]
+    VmSummary:
+      type: object
+      required: [vm, name, power_state]
+      properties:
+        vm: {type: string, description: Virtual machine identifier.}
+        name: {type: string}
+        power_state: {$ref: '#/components/schemas/VmPowerState'}
+        cpu_count: {type: integer, format: int64}
+        memory_size_MiB: {type: integer, format: int64}
+    HostSummary:
+      type: object
+      required: [host, name]
+      properties:
+        host: {type: string}
+        name: {type: string}
+        connection_state:
+          type: string
+          enum: [CONNECTED, DISCONNECTED, NOT_RESPONDING]
+    VmInfo:
+      type: object
+      required: [name, power_state]
+      properties:
+        name: {type: string}
+        power_state: {$ref: '#/components/schemas/VmPowerState'}
+        disks:
+          type: object
+          additionalProperties: {$ref: '#/components/schemas/DiskInfo'}
+        parent: {$ref: '#/components/schemas/VmInfo'}
+    DiskInfo:
+      type: object
+      properties:
+        label: {type: string}
+        capacity: {type: integer, format: int64}
+        backing: {$ref: '#/components/schemas/DiskBacking'}
+    DiskBacking:
+      type: object
+      properties:
+        type: {type: string, enum: [VMDK_FILE]}
+        vmdk_file: {type: string}
+    VmCreateSpec:
+      type: object
+      required: [name, guest_OS, placement]
+      properties:
+        name: {type: string, description: Virtual machine name.}
+        guest_OS: {type: string, enum: [RHEL_9_64, WINDOWS_SERVER_2022, UBUNTU_64]}
+        placement: {$ref: '#/components/schemas/VmPlacementSpec'}
+        cpu:
+          type: object
+          properties:
+            count: {type: integer, format: int64, default: 1}
+            cores_per_socket: {type: integer, format: int64}
+        disks:
+          type: array
+          items: {$ref: '#/components/schemas/DiskInfo'}
+    VmPlacementSpec:
+      type: object
+      required: [folder, resource_pool]
+      properties:
+        folder: {type: string}
+        resource_pool: {type: string}
+        datastore: {type: string}
+        cluster: {type: string}

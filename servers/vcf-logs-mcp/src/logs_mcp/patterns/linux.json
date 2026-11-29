@@ -1,0 +1,190 @@
+{
+ "pack": "linux",
+ "version": "2026-10-14",
+ "source": "Ubuntu / RHEL / Rocky / SUSE / CentOS kernel and systemd messages",
+ "docs_from": [
+  "vendor"
+ ],
+ "patterns": [
+  {
+   "id": "linux.oom",
+   "component": "Linux",
+   "severity": "error",
+   "match": [
+    "Out of memory: Kill(ed)? process",
+    "oom-kill",
+    "invoked oom-killer"
+   ],
+   "hint": [
+    "Out of memory",
+    "oom"
+   ],
+   "title": "메모리 부족으로 프로세스 강제 종료(OOM)",
+   "meaning": "커널이 메모리를 확보하려고 프로세스를 죽였다.",
+   "check": "어느 프로세스인지, VM 메모리 할당·벌룬(ballooning)",
+   "docs": "Linux OOM killer guest memory"
+  },
+  {
+   "id": "linux.hung",
+   "component": "Linux",
+   "severity": "error",
+   "match": [
+    "blocked for more than \\d+ seconds",
+    "hung_task"
+   ],
+   "hint": [
+    "blocked for more than",
+    "hung_task"
+   ],
+   "title": "I/O 대기 정지(hung task)",
+   "meaning": "프로세스가 오래 디스크·네트워크 I/O 를 기다렸다. 스토리지 지연·APD 와 같은 시각인 경우가 많다.",
+   "check": "같은 시각 ESXi 스토리지 패턴(APD·sense), 데이터스토어 지연",
+   "docs": "Linux guest hung task blocked for more than 120 seconds storage latency"
+  },
+  {
+   "id": "linux.fs",
+   "component": "Linux",
+   "severity": "critical",
+   "match": [
+    "EXT4-fs error",
+    "XFS \\(\\w+\\).{0,80}(metadata I/O error|Corruption|shutdown)",
+    "Remounting filesystem read-only"
+   ],
+   "hint": [
+    "EXT4-fs",
+    "XFS",
+    "read-only"
+   ],
+   "title": "파일시스템 오류·읽기 전용 전환",
+   "meaning": "디스크 오류로 파일시스템이 손상을 감지하고 읽기 전용이 되었다.",
+   "check": "가상 디스크·데이터스토어 상태, fsck 필요 여부",
+   "docs": "guest filesystem read-only EXT4 XFS error"
+  },
+  {
+   "id": "linux.io",
+   "component": "Linux",
+   "severity": "error",
+   "match": [
+    "I/O error, dev \\w+",
+    "Buffer I/O error",
+    "blk_update_request: I/O error",
+    "SCSI error: return code"
+   ],
+   "hint": [
+    "I/O error"
+   ],
+   "title": "디스크 I/O 오류",
+   "meaning": "블록 장치 읽기·쓰기가 실패했다.",
+   "check": "가상 디스크 위치(데이터스토어), ESXi 스토리지 패턴",
+   "docs": "Linux I/O error virtual disk"
+  },
+  {
+   "id": "linux.multipath",
+   "component": "Linux",
+   "severity": "error",
+   "match": [
+    "multipathd.*(failing path|remaining active paths: 0|path down)"
+   ],
+   "hint": [
+    "multipathd"
+   ],
+   "title": "멀티패스 경로 장애",
+   "meaning": "다중 경로 장치의 경로가 실패했다(베어메탈·iSCSI).",
+   "check": "SAN 스위치·스토리지 포트",
+   "docs": "multipath failing path"
+  },
+  {
+   "id": "linux.nfs",
+   "component": "Linux",
+   "severity": "warning",
+   "match": [
+    "nfs: server .* not responding"
+   ],
+   "hint": [
+    "nfs: server"
+   ],
+   "title": "NFS 서버 응답 없음",
+   "meaning": "NFS 서버가 응답하지 않아 마운트된 경로가 멈췄다.",
+   "check": "NFS 서버·네트워크",
+   "docs": "NFS server not responding"
+  },
+  {
+   "id": "linux.kernel_bug",
+   "component": "Linux",
+   "severity": "critical",
+   "match": [
+    "kernel BUG at",
+    "\\bOops: \\d",
+    "kernel:.*\\bOops\\b",
+    "Kernel panic",
+    "soft lockup",
+    "hard LOCKUP",
+    "watchdog: BUG"
+   ],
+   "hint": [
+    "kernel BUG",
+    "Oops",
+    "Kernel panic",
+    "lockup"
+   ],
+   "title": "커널 오류·정지(Oops/panic/lockup)",
+   "meaning": "커널이 오류를 내거나 CPU 가 멈췄다. VM 이면 호스트 CPU 경합·스톨과 같은 시각인지 본다.",
+   "check": "Call Trace 의 모듈 이름, 같은 시각 호스트 CPU ready(Operations)",
+   "docs": "Linux kernel panic soft lockup virtual machine"
+  },
+  {
+   "id": "linux.link",
+   "component": "Linux",
+   "severity": "warning",
+   "match": [
+    "NETDEV WATCHDOG",
+    "(eth|ens|eno)\\w*: (Link is Down|link down)",
+    "NIC Link is Down"
+   ],
+   "hint": [
+    "NETDEV WATCHDOG",
+    "Link is Down"
+   ],
+   "title": "NIC 링크 다운·전송 정지",
+   "meaning": "네트워크 인터페이스 링크가 내려갔거나 송신 큐가 멈췄다.",
+   "check": "vNIC 연결 상태, 포트그룹, 상단 스위치",
+   "docs": "Linux NIC link down NETDEV WATCHDOG"
+  },
+  {
+   "id": "linux.systemd",
+   "component": "Linux",
+   "severity": "warning",
+   "match": [
+    "systemd\\[\\d+\\]: .*Failed to start",
+    "systemd\\[\\d+\\]: .*(Main process exited, code=killed|Failed with result)"
+   ],
+   "hint": [
+    "Failed to start",
+    "Failed with result"
+   ],
+   "title": "서비스 시작 실패(systemd)",
+   "meaning": "systemd 서비스가 시작하지 못했거나 비정상 종료했다.",
+   "check": "journalctl -u <서비스>",
+   "docs": "systemd service failed"
+  },
+  {
+   "id": "linux.time",
+   "component": "Linux",
+   "severity": "warning",
+   "match": [
+    "chronyd.*(no selectable sources|Can't synchronise)",
+    "ntpd.*(no servers can be used|unsynchronized)",
+    "System clock wrong"
+   ],
+   "hint": [
+    "chronyd",
+    "ntpd",
+    "clock"
+   ],
+   "title": "시간 동기화 실패",
+   "meaning": "게스트 시간이 맞지 않는다. 인증·로그 상관분석이 틀어진다.",
+   "check": "NTP 서버 도달성, VMware Tools 시간 동기화 설정",
+   "docs": "guest time synchronization chrony ntp"
+  }
+ ]
+}

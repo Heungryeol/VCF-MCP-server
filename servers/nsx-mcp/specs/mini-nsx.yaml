@@ -1,0 +1,261 @@
+openapi: 3.0.0
+info:
+  title: NSX Policy API (test subset)
+  version: "9.1.0"
+# Shaped like the real policy API on purpose: the servers block carries the
+# prefix, ids live IN the path rather than in a body, and updates are PATCH on
+# the object's own path. A spec that flattens any of those would let tests pass
+# on requests the real manager refuses.
+servers:
+  - url: https://nsx-manager/policy/api/v1
+paths:
+  /infra/segments:
+    get:
+      operationId: list_segments
+      tags: [segments]
+      summary: List all segments.
+      description: Returns the segments configured under infra.
+      parameters:
+        - name: cursor
+          in: query
+          required: false
+          description: Opaque cursor from a previous page.
+          schema: {type: string}
+        - name: page_size
+          in: query
+          required: false
+          schema: {type: integer, maximum: 1000}
+        - name: transport_zone_path
+          in: query
+          required: false
+          description: Only segments attached to this transport zone.
+          schema: {type: string}
+      responses:
+        '200':
+          description: Matching segments.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SegmentListResult'}
+  /infra/segments/{segment-id}:
+    get:
+      operationId: get_segment
+      tags: [segments]
+      summary: Read one segment.
+      parameters:
+        - name: segment-id
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        '200':
+          description: The segment.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Segment'}
+    patch:
+      operationId: patch_segment
+      tags: [segments]
+      summary: Create or update a segment.
+      description: |
+        The policy API has no separate create call: PATCH on the path creates
+        the object when it does not exist and updates it when it does.
+      parameters:
+        - name: segment-id
+          in: path
+          required: true
+          schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/Segment'}
+      responses:
+        '200': {description: Accepted.}
+    delete:
+      operationId: delete_segment
+      tags: [segments]
+      summary: Delete a segment.
+      parameters:
+        - name: segment-id
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        '200': {description: Deleted.}
+  /infra/segments/{segment-id}/ports:
+    get:
+      operationId: list_segment_ports
+      tags: [segments]
+      summary: List the ports on a segment.
+      parameters:
+        - name: segment-id
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        '200':
+          description: Ports.
+          content:
+            application/json:
+              schema: {type: object}
+  /infra/tier-1s:
+    get:
+      operationId: list_tier1s
+      tags: [tier-1s]
+      summary: List all tier-1 gateways.
+      responses:
+        '200':
+          description: Gateways.
+          content:
+            application/json:
+              schema: {type: object}
+  /infra/tier-0s:
+    get:
+      operationId: list_tier0s
+      tags: [tier-0s]
+      summary: List all tier-0 gateways.
+      responses:
+        '200':
+          description: Gateways.
+          content:
+            application/json:
+              schema: {type: object}
+  /infra/domains/{domain-id}/groups:
+    get:
+      operationId: list_groups
+      tags: [groups]
+      summary: List security groups in a domain.
+      parameters:
+        - name: domain-id
+          in: path
+          required: true
+          description: Usually "default".
+          schema: {type: string}
+      responses:
+        '200':
+          description: Groups.
+          content:
+            application/json:
+              schema: {type: object}
+  /infra/domains/{domain-id}/security-policies:
+    get:
+      operationId: list_security_policies
+      tags: [security-policies]
+      summary: List distributed firewall policies in a domain.
+      parameters:
+        - name: domain-id
+          in: path
+          required: true
+          schema: {type: string}
+        - name: include_rule_count
+          in: query
+          required: false
+          schema: {type: boolean}
+      responses:
+        '200':
+          description: Policies.
+          content:
+            application/json:
+              schema: {type: object}
+  /infra/domains/{domain-id}/security-policies/{security-policy-id}/rules:
+    get:
+      operationId: list_rules
+      tags: [security-policies]
+      summary: List the rules of one firewall policy.
+      parameters:
+        - name: domain-id
+          in: path
+          required: true
+          schema: {type: string}
+        - name: security-policy-id
+          in: path
+          required: true
+          schema: {type: string}
+      responses:
+        '200':
+          description: Rules.
+          content:
+            application/json:
+              schema: {type: object}
+  /infra/realized-state/status:
+    get:
+      operationId: get_realization_status
+      tags: [realized-state]
+      summary: Realization status of an intent path.
+      description: |
+        Whether the configuration was actually pushed to the enforcement
+        points. An intent can be accepted by the API and never realized.
+      parameters:
+        - name: intent_path
+          in: query
+          required: true
+          schema: {type: string}
+      responses:
+        '200':
+          description: Status.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RealizationStatus'}
+  /search/query:
+    get:
+      operationId: search_query
+      tags: [search]
+      summary: Search the policy inventory.
+      description: |
+        One call instead of one call per object -- the only way to answer
+        "every segment with no ports" inside a single turn.
+      parameters:
+        - name: query
+          in: query
+          required: true
+          description: 'e.g. resource_type:Segment AND tags.tag:prod'
+          schema: {type: string}
+      responses:
+        '200':
+          description: Results.
+          content:
+            application/json:
+              schema: {type: object}
+components:
+  schemas:
+    SegmentListResult:
+      type: object
+      properties:
+        results:
+          type: array
+          items: {$ref: '#/components/schemas/Segment'}
+        result_count: {type: integer}
+        cursor: {type: string}
+    Segment:
+      type: object
+      properties:
+        id: {type: string}
+        display_name: {type: string}
+        path: {type: string}
+        connectivity_path:
+          type: string
+          description: Path of the tier-0 or tier-1 this segment is attached to.
+        transport_zone_path: {type: string}
+        vlan_ids:
+          type: array
+          items: {type: string}
+        admin_state: {$ref: '#/components/schemas/AdminState'}
+        subnets:
+          type: array
+          items:
+            type: object
+            properties:
+              gateway_address: {type: string}
+              network: {type: string}
+    AdminState:
+      type: string
+      enum: [UP, DOWN]
+    RealizationStatus:
+      type: object
+      properties:
+        intent_path: {type: string}
+        publish_status: {type: string, enum: [REALIZED, IN_PROGRESS, ERROR, UNAVAILABLE]}
+        consolidated_status:
+          type: object
+          properties:
+            consolidated_status: {type: string}

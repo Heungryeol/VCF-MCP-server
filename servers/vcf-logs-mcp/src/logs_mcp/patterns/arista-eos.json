@@ -1,0 +1,131 @@
+{
+ "pack": "arista-eos",
+ "version": "2026-10-14",
+ "source": "Arista EOS System Message Guide (arista.com, product documentation)",
+ "docs_from": [
+  "vendor"
+ ],
+ "patterns": [
+  {
+   "id": "arista.link_down",
+   "component": "Arista EOS",
+   "severity": "warning",
+   "match": [
+    "%LINEPROTO-\\d-UPDOWN.*changed state to down",
+    "%LINK-\\d-UPDOWN.*down"
+   ],
+   "hint": [
+    "LINEPROTO",
+    "UPDOWN"
+   ],
+   "title": "스위치 포트 다운",
+   "meaning": "스위치 인터페이스가 내려갔다. 서버 쪽 vmnic 다운과 같은 시각인지 보면 어느 쪽이 먼저인지 갈린다.",
+   "check": "인터페이스 카운터(오류·CRC), 트랜시버, 반대편 호스트 vmnic",
+   "docs": "switch interface down"
+  },
+  {
+   "id": "arista.errdisable",
+   "component": "Arista EOS",
+   "severity": "error",
+   "match": [
+    "%ETH-\\d-ERRDISABLE",
+    "err-?disabled"
+   ],
+   "hint": [
+    "ERRDISABLE",
+    "errdisabled"
+   ],
+   "title": "포트 차단(errdisable)",
+   "meaning": "스위치가 보호 기능(BPDU guard, 링크 플랩 등)으로 포트를 꺼 버렸다.",
+   "check": "errdisable 원인, 링크 플랩 횟수",
+   "docs": "errdisable port"
+  },
+  {
+   "id": "arista.bgp",
+   "component": "Arista EOS",
+   "severity": "critical",
+   "match": [
+    "%BGP-\\d-ADJCHANGE.*(old state Established|new state Idle)",
+    "%BGP-\\d-NOTIFICATION"
+   ],
+   "hint": [
+    "%BGP"
+   ],
+   "title": "스위치 BGP 이웃 변경·끊김",
+   "meaning": "스위치와 이웃(NSX Tier-0 엣지 포함) 사이 BGP 세션이 끊기거나 리셋됐다.",
+   "check": "같은 시각 NSX 엣지 BGP 로그, hold time, 업링크 링크 상태",
+   "docs": "BGP neighbor down NSX Tier-0 physical router"
+  },
+  {
+   "id": "arista.mlag",
+   "component": "Arista EOS",
+   "severity": "critical",
+   "match": [
+    "%MLAG-[0-4]-",
+    "MLAG.*(inactive|disabled|peer.*(down|lost))"
+   ],
+   "hint": [
+    "%MLAG",
+    "MLAG"
+   ],
+   "title": "MLAG 상태 변화",
+   "meaning": "스위치 쌍의 MLAG 피어 링크나 상태가 바뀌었다. 양쪽에 붙은 호스트 업링크가 함께 흔들린다.",
+   "check": "MLAG peer-link, 두 스위치 동시 로그",
+   "docs": "MLAG peer link"
+  },
+  {
+   "id": "arista.stp",
+   "component": "Arista EOS",
+   "severity": "warning",
+   "match": [
+    "%STP-\\d-.*(TOPOLOGY|ROOT|BLOCK)",
+    "spanning-tree.*(topology change|new root)"
+   ],
+   "hint": [
+    "%STP",
+    "spanning-tree"
+   ],
+   "title": "STP 토폴로지 변경",
+   "meaning": "스패닝 트리 토폴로지가 바뀌어 잠시 MAC 테이블이 비워졌다.",
+   "check": "변경 원인 포트, 호스트 쪽 포트는 portfast/edge 인지",
+   "docs": "spanning tree topology change"
+  },
+  {
+   "id": "arista.xcvr",
+   "component": "Arista EOS",
+   "severity": "warning",
+   "match": [
+    "%(TRANSCEIVER|XCVR)-\\d-",
+    "(transceiver|optic).*(removed|unsupported|rx power|tx power)"
+   ],
+   "hint": [
+    "TRANSCEIVER",
+    "XCVR",
+    "transceiver"
+   ],
+   "title": "트랜시버 경고·탈착",
+   "meaning": "광모듈이 빠졌거나 수광·발광 세기가 범위를 벗어났다.",
+   "check": "show interfaces transceiver, 케이블 청소·교체",
+   "docs": "transceiver rx power low"
+  },
+  {
+   "id": "arista.env",
+   "component": "Arista EOS",
+   "severity": "error",
+   "match": [
+    "%(ENVMON|FAN|POWER|PSU|TEMP)-\\d-"
+   ],
+   "hint": [
+    "%ENVMON",
+    "%FAN",
+    "%POWER",
+    "%PSU",
+    "%TEMP"
+   ],
+   "title": "스위치 환경(전원·팬·온도) 경고",
+   "meaning": "스위치 하드웨어 환경 경고다.",
+   "check": "show environment all",
+   "docs": "switch power fan temperature"
+  }
+ ]
+}

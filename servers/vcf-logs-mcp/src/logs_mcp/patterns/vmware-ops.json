@@ -1,0 +1,101 @@
+{
+ "pack": "vmware-ops",
+ "version": "2026-10-14",
+ "source": "VCF Operations node and adapter messages (techdocs.broadcom.com); regex ideas after VCF AIops 2.1.0 (Apache-2.0), rewritten",
+ "docs_from": [
+  "broadcom",
+  "vendor"
+ ],
+ "patterns": [
+  {
+   "id": "ops.adapter_collect",
+   "component": "VCF Operations 어댑터",
+   "severity": "warning",
+   "match": [
+    "\\bnot receiving data\\b",
+    "\\b[Aa]dapter [Ii]nstance\\b.{0,100}\\b(?:failed|error|stopped|cannot connect|connection refused|unauthorized|certificate|timed out)\\b",
+    "\\bCollection failed\\b",
+    "\\bCollectionFailed\\b",
+    "\\bData receiving\\b.{0,40}\\b(?:failed|stopped)\\b",
+    "\\bFailed to (?:start|load|describe) adapter\\b",
+    "\\bAdapterInstance\\b.{0,100}\\b(?:failed|error)\\b"
+   ],
+   "hint": [
+    "Collection failed",
+    "not receiving data",
+    "AdapterInstance"
+   ],
+   "title": "어댑터 수집 실패·데이터 미수신",
+   "meaning": "Operations 의 어댑터 인스턴스(vCenter·NSX·Logs 등)가 대상에서 데이터를 가져오지 못했다. 대상 쪽 자격증명·인증서 교체, 대상 서비스 중단, 수집기(Cloud Proxy)와 대상 사이 네트워크가 흔한 원인이다.",
+   "check": "Administration > Integrations 의 어댑터 상태·마지막 수집 시각, 대상 제품의 같은 시각 로그(인증 실패·인증서), 수집기(Cloud Proxy) 상태, 어댑터의 Test Connection",
+   "docs": "VCF Operations adapter instance not receiving data collection failed",
+   "kb": [
+    "vcf91-cloud-proxy-troubleshooting"
+   ]
+  },
+  {
+   "id": "ops.collector_down",
+   "component": "VCF Operations 수집기",
+   "severity": "error",
+   "match": [
+    "\\b(?:[Cc]ollector|[Cc]ollector [Gg]roup|Cloud Proxy)\\b.{0,60}\\b(?:is down|went down|offline|not running|unreachable|disconnected)\\b"
+   ],
+   "hint": [],
+   "title": "수집기(Collector / Cloud Proxy) 다운",
+   "meaning": "Operations 노드나 Cloud Proxy 의 수집기 프로세스가 내려가 그 수집기에 배정된 어댑터가 모두 멈춘다. 수집기 VM 중단, 메모리 부족, 노드 ↔ 수집기 네트워크(TCP 443/4505/4506)를 본다.",
+   "check": "Cloud Proxy VM 의 전원·호스트, Administration > Collector Groups 의 상태, 수집기의 collector.log, 노드와 수집기 사이 포트 도달성",
+   "docs": "VCF Operations collector down cloud proxy offline"
+  },
+  {
+   "id": "ops.node_offline",
+   "component": "VCF Operations 클러스터",
+   "severity": "critical",
+   "match": [
+    "^(?=.*(?:\\bcasa\\b|\\bvmware-casa\\b|\\bgemfire\\b|\\bcassandra\\b|\\banalytics\\b|\\bvcops\\w*\\b|\\bvcf-ops\\b|\\bOperations\\b)).*\\b(?:[Nn]ode|[Cc]luster)\\b.{0,60}\\b(?:state|status)\\b.{0,20}\\b(?:OFFLINE|offline|DEGRADED|degraded|NOT_RUNNING|not running)\\b",
+    "\\b(?:[Aa]nalytics|[Dd]ata) node\\b.{0,60}\\b(?:is )?(?:offline|down|unreachable|not running)\\b"
+   ],
+   "hint": [
+    "analytics node",
+    "data node"
+   ],
+   "title": "Operations 클러스터 노드 오프라인·저하",
+   "meaning": "Operations 클러스터의 노드(Primary/Replica/Data)가 오프라인이거나 클러스터 상태가 저하되었다. 노드 VM 중단, 디스크 가득 참, 노드 간 네트워크(TCP 6061/10000-10010), 시간 차이가 흔한 원인이다.",
+   "check": "Admin UI(https://<ops>/admin) 의 클러스터 상태, 그 노드 VM 의 전원·호스트·디스크(/storage/db), 노드 간 도달성, 노드 간 시간(NTP) 차이, 오프라인 노드의 casa.log",
+   "docs": "VCF Operations cluster node offline degraded"
+  },
+  {
+   "id": "ops.db_gemfire",
+   "component": "VCF Operations 내부 DB",
+   "severity": "error",
+   "match": [
+    "\\b(?:[Gg]em[Ff]ire|[Cc]assandra)\\b.{0,100}\\b(?:ForcedDisconnect\\w*|unreachable|timed out|out of sync|is down|failed to connect|connection refused|not running|CRASHED)\\b"
+   ],
+   "hint": [
+    "GemFire",
+    "Cassandra",
+    "ForcedDisconnect"
+   ],
+   "title": "내부 데이터 저장소(GemFire/Cassandra) 오류",
+   "meaning": "노드 간 분산 저장소가 멤버를 잃었거나 응답하지 않는다. 노드 간 네트워크 지연·단절, 노드 메모리 부족(GC 정지), 디스크 지연이 흔한 원인이다. 수집·분석이 멈추거나 노드가 오프라인으로 바뀐다.",
+   "check": "같은 시각 노드 오프라인 줄, 노드 간 지연·패킷 손실, 노드 메모리·GC(analytics.log), 노드 데이터스토어 지연",
+   "docs": "VCF Operations gemfire cassandra forced disconnect"
+  },
+  {
+   "id": "ops.collection_delayed",
+   "component": "VCF Operations 수집",
+   "severity": "warning",
+   "match": [
+    "^(?=.*(?:\\bcollector\\b|\\badapter\\b|\\banalytics\\b|\\bvcops\\w*|\\bcasa\\b)).*\\b[Cc]ollection\\b.{0,60}\\b(?:delayed|is late|behind schedule|skipped|took too long|took longer than|exceeded (?:the )?(?:collection )?interval)\\b",
+    "^(?=.*(?:\\bcollector\\b|\\badapter\\b|\\banalytics\\b|\\bvcops\\w*|\\bcasa\\b)).*\\b[Cc]ollection cycle\\b.{0,40}\\b(?:exceed\\w*|longer than)\\b"
+   ],
+   "hint": [
+    "behind schedule",
+    "collection interval"
+   ],
+   "title": "데이터 수집 지연",
+   "meaning": "어댑터의 수집이 수집 주기(기본 5분) 안에 끝나지 못해 다음 주기가 밀리거나 건너뛰었다. 대상이 크거나(객체 수) 느리거나, 수집기 CPU·메모리가 부족하거나, 노드 분석 처리가 밀린 경우다.",
+   "check": "그 어댑터의 객체·메트릭 수와 수집 주기, 수집기 CPU·메모리, 대상 제품의 응답 지연(vCenter 라면 vpxd 부하), 같은 시각 내부 DB 오류 줄",
+   "docs": "VCF Operations collection interval exceeded delayed"
+  }
+ ]
+}
