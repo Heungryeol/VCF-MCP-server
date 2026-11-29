@@ -4,7 +4,7 @@ VMware Cloud Foundation(VCF)과 vSphere 환경을 자연어로 조회하는 **MC
 vCenter, NSX, VCF Operations, VCF Operations for Logs를 하나의 MCP 엔드포인트로 묶고,
 제품 문서와 KB 검색도 함께 제공합니다. 모든 호출은 **읽기 전용**입니다.
 
-- 버전: **0.9.3** (`VERSION` 파일)
+- 버전: **1.0** (`VERSION` 파일)
 - 이 저장소만 있으면 OVA를 직접 만들어 vCenter에 배포할 수 있습니다. KB 묶음(`kb/`)도 함께 들어 있어 따로 받을 것이 없습니다.
 
 ```
@@ -14,6 +14,7 @@ git clone  ──▶  build-ova.sh (Packer)  ──▶  dist/brcm-mcp-<버전>-<
 ## 빠른 시작
 
 준비할 것과 단계별 설명은 [docs/MANUAL.md](docs/MANUAL.md)에 있습니다.
+고객에게 건넬 슬라이드 런북(화면 캡처 포함)은 [docs/VCF-MCP-Server-Runbook-v1.0.pptx](docs/VCF-MCP-Server-Runbook-v1.0.pptx)입니다. 명령과 값의 기준은 매뉴얼입니다.
 
 ```bash
 git clone https://github.com/Heungryeol/VCF-MCP-server.git && cd VCF-MCP-server
