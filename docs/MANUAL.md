@@ -1,4 +1,4 @@
-# VCF MCP Server 매뉴얼 (v0.9)
+# VCF MCP Server 매뉴얼 (v0.9.1)
 
 1. [무엇인가](#1-무엇인가)
 2. [준비물](#2-준비물)
@@ -68,9 +68,16 @@ flowchart LR
 |---|---|
 | `git`, `python3` | |
 | `packer` 1.10 이상 | vSphere 플러그인은 `build-ova.sh` 가 `packer init` 으로 받습니다 |
-| `ovftool` | Broadcom 지원 포털에서 받습니다 |
+| `ovftool` | Broadcom 지원 포털에서 받습니다(아래 "미리 받아 둘 것") |
 | 인터넷 | `packer init` 이 vSphere 플러그인을 받습니다 |
 | `xorriso` | 무인 설치 ISO 를 만드는 데 씁니다 |
+
+**미리 받아 둘 것**
+
+| 파일 | 받는 곳 |
+|---|---|
+| Photon OS 5.0 ISO(x86_64) | [Downloading Photon OS](https://github.com/vmware/photon/wiki/Downloading-Photon-OS) 의 **5.0 GA** 항목. 빌드용 vCenter 에 올릴 것은 **Full ISO**(약 4.4GB), 작업 PC 를 만들 때는 Full 또는 Minimal ISO(약 540MB) |
+| OVF Tool(Linux) | Broadcom 지원 포털: ① [support.broadcom.com](https://support.broadcom.com) 접속 → ② Broadcom 계정으로 로그인 → ③ **My Downloads** → ④ 검색창에 **OVF Tool** → ⑤ Linux x86_64 판 다운로드. 판에 따라 `VMware-ovftool-<버전>-lin.x86_64.bundle` 또는 `.zip` 입니다 — 아래 4) 에 두 꼴의 설치가 다 있습니다 |
 
 #### 작업 PC 를 Photon OS 5.0 VM 으로 만들 때
 
@@ -82,11 +89,31 @@ flowchart LR
 | vCPU / 메모리 / 디스크 | 2 / 4GB / 40GB |
 | 네트워크 | 고정 IP 1개. 인터넷(Photon 저장소·HashiCorp·GitHub)과 빌드용 vCenter·ESXi 의 443, 빌드 VM 의 22 로 나갈 수 있어야 합니다. DNS 로 vCenter·ESXi 호스트 이름을 풀 수 있어야 합니다(내보내기가 ESXi 이름으로 갑니다) |
 
+**VM 만들기와 Photon 설치 화면**
+
+1. 빌드용 vCenter 에서 새 VM 을 만듭니다: 게스트 OS 는 **Linux → VMware Photon OS (64-bit)**, 위 표의 vCPU·메모리·디스크, 네트워크는 인터넷과 vCenter 에 닿는 포트그룹, CD/DVD 에 Photon 5.0 ISO 를 연결(전원 켤 때 연결)합니다.
+2. 전원을 켜고 콘솔에서 설치 화면을 따라갑니다(화살표로 고르고 Enter, 다음은 `<Next>`).
+
+   | 화면 | 고를 것 |
+   |---|---|
+   | 부트 메뉴 | **Install** |
+   | 라이선스(EULA) | **Accept** |
+   | 디스크·파티션 | 표시된 디스크 하나 그대로(자동 파티션) |
+   | Select Installation | **Photon Minimal** |
+   | Select Linux kernel to install | **Generic** — 빌드 PC 가 하는 일에는 커널 종류가 상관없습니다. 다만 **VMware hypervisor optimized 는 고르지 마세요**: Photon Minimal 과 함께 고르면 설치 중 `Exception: … Attempting to install more than one linux flavor` 로 멈춥니다(실제 설치에서 겪음). 멈췄으면 쉘에서 `reboot` 하고 처음부터 다시 설치합니다 |
+   | 네트워크 | **Configure network manually** 로 고정 IP·넷마스크·게이트웨이·DNS 를 넣습니다(DHCP 를 쓰는 네트워크면 DHCP 를 골라도 됩니다) |
+   | Hostname | 예: `mcp-workpc` |
+   | Root password | 두 번 입력합니다(이 VM 의 root 비밀번호). 너무 단순한 비밀번호는 설치 프로그램이 받지 않습니다 |
+   | 확인 | **Yes** 로 설치 시작 → 끝나면 Enter 로 재부팅 |
+
+3. 재부팅할 때 vSphere 가 "CD-ROM door is locked … disconnect anyway?" 같은 VM 질문을 띄우면 **Yes** 를 고릅니다. 그 뒤 VM 설정에서 CD/DVD 의 ISO 연결이 끊겼는지 확인합니다(다음 부팅에 다시 설치 화면이 뜨지 않게).
+
 설치가 끝나면 콘솔에서 root 로 로그인해 아래 명령을 차례로 실행합니다.
 
 ```bash
 # 1) OS 패키지 (Photon 5 저장소)
-tdnf -y install git python3 xorriso tar procps-ng curl
+tdnf -y install git python3 xorriso tar procps-ng curl open-vm-tools
+systemctl enable --now vmtoolsd   # vCenter 에 IP 가 보이게
 install -d -m 0755 /usr/local/bin /etc/profile.d   # Minimal 에는 없을 수 있습니다
 echo "$PATH" | tr ':' '\n' | grep -qx /usr/local/bin || echo 'export PATH=/usr/local/bin:$PATH' > /etc/profile.d/local-bin.sh
 export PATH=/usr/local/bin:$PATH
@@ -133,32 +160,34 @@ unzip_keep packer_${PACKER_VER}_linux_amd64.zip /tmp/packer-${PACKER_VER}
 install -m 0755 /tmp/packer-${PACKER_VER}/packer /usr/local/bin/packer
 packer version
 
-# 4) ovftool — Broadcom 지원 포털에서 "OVF Tool" 의 Linux 64-bit zip 을 받아
-#    작업 PC 의 /tmp 에 하나만 둡니다(넣는 방법은 아래). 파일 이름은 받은 그대로 적습니다
-OVFTOOL_ZIP=/tmp/VMware-ovftool-<버전>-lin.x86_64.zip
-unzip_keep "$OVFTOOL_ZIP" /opt
-chmod 0755 /opt/ovftool/ovftool /opt/ovftool/ovftool.bin   # zip 에 실행 권한이 없어도 실행되게
-ln -sf /opt/ovftool/ovftool /usr/local/bin/ovftool
+# 4) ovftool — "미리 받아 둘 것" 의 OVF Tool 파일을 작업 PC 의 /tmp 에 하나만 둡니다(넣는 방법은 아래).
+#    파일 이름은 받은 그대로 적습니다.
+#    .bundle 이면(보통): 설치 프로그램을 실행합니다 — /usr/bin/ovftool 로 설치됩니다
+sh /tmp/VMware-ovftool-<버전>-lin.x86_64.bundle --eulas-agreed --required --console
+#    .zip 이면: 풀어서 링크를 겁니다
+#      unzip_keep /tmp/VMware-ovftool-<버전>-lin.x86_64.zip /opt
+#      chmod 0755 /opt/ovftool/ovftool /opt/ovftool/ovftool.bin
+#      ln -sf /opt/ovftool/ovftool /usr/local/bin/ovftool
 ovftool --version
 
 # 5) 확인 — 다섯 줄 모두 경로가 나와야 합니다
 for c in packer ovftool python3 xorriso git; do command -v "$c" || echo "없음: $c"; done
 ```
 
-- **ovftool zip 넣기**: 새로 설치한 Photon 은 root 의 SSH 로그인을 받지 않습니다. 잠깐 열어 `scp` 로 넣고 다시 닫습니다.
+- **ovftool 파일 넣기**: 새로 설치한 Photon 은 root 의 SSH 로그인을 받지 않습니다. 잠깐 열어 `scp` 로 넣고 다시 닫습니다.
   ```bash
   sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config && systemctl restart sshd   # 열기
-  # (다른 PC 에서) scp VMware-ovftool-<버전>-lin.x86_64.zip root@<작업 PC IP>:/tmp/
+  # (다른 PC 에서) scp VMware-ovftool-<버전>-lin.x86_64.bundle root@<작업 PC IP>:/tmp/
   sed -i 's/^PermitRootLogin.*/PermitRootLogin no/' /etc/ssh/sshd_config && systemctl restart sshd      # 닫기
   ```
 - `tdnf` 가 저장소에 닿지 못하면 `/etc/yum.repos.d/` 의 `baseurl` 과 프록시 설정을 확인합니다.
-- `ovftool --version` 이 라이브러리를 찾지 못한다고 하면, 그 메시지에 나온 라이브러리를 `tdnf` 로 설치합니다.
+- `.bundle` 설치가 끝나지 않거나 `ovftool --version` 이 라이브러리를 찾지 못한다고 하면, 메시지에 나온 패키지·라이브러리를 `tdnf` 로 설치한 뒤 다시 실행합니다.
 - root 비밀번호가 만료됐다며 바꾸라고 하면 새 비밀번호로 바꾼 뒤 이어 갑니다.
 - `packer` 의 vSphere 플러그인은 따로 설치하지 않습니다. `build-ova.sh` 가 `packer init` 으로 받습니다.
 
 **빌드용 vCenter**(빌드 VM 을 잠깐 띄우는 곳 — 테스트 랩의 vCenter)
 
-- 데이터스토어에 **Photon OS 5.0 ISO** 를 올려 둡니다(Photon OS 다운로드 페이지의 5.0 Full ISO, x86_64).
+- 데이터스토어에 **Photon OS 5.0 Full ISO**(x86_64)를 올려 둡니다(받는 곳은 위 "미리 받아 둘 것").
 - 작업 PC 에서 이 vCenter 와 ESXi 호스트의 443 으로 닿아야 합니다(Packer·ovftool 이 씁니다).
 - 빌드 VM 이 쓸 **고정 IP 하나**와, 그 네트워크에서 **Photon 패키지 저장소·PyPI·GitHub 로 나가는 길**(빌드 중 OS 패키지, 파이썬 패키지, vSphere API 스펙을 받습니다).
 - 작업 PC 에서 빌드 VM 으로 SSH(22) 가 닿아야 합니다.
@@ -205,7 +234,7 @@ read -rs PKR_VAR_vcenter_password && export PKR_VAR_vcenter_password   # 화면�
 1. 지금 체크아웃된 커밋을 git bundle 로 묶습니다(커밋되지 않은 수정이 있으면 멈춥니다).
 2. Packer 가 Photon 5 VM 을 무인 설치하고, 코드를 `/opt/brcm-mcp` 에 clone 한 뒤 `install.sh` 를 돌립니다.
 3. VM 안에서 **오프라인 시험**(게이트웨이, 네 제품 서버, 설치 도구)과 서비스 기동 확인이 돕니다. 하나라도 실패하면 OVA 가 만들어지지 않습니다.
-4. 배포 화면의 입력 칸(vApp 속성)을 더해 `dist/brcm-mcp-<버전>-<커밋>.ova`(예: `brcm-mcp-0.9-1a2b3c4.ova`)와 `.sha256` 을 만듭니다.
+4. 배포 화면의 입력 칸(vApp 속성)을 더해 `dist/brcm-mcp-<버전>-<커밋>.ova`(예: `brcm-mcp-0.9.1-1a2b3c4.ova`)와 `.sha256` 을 만듭니다.
 
 끝나면 빌드용 vCenter 에 남은 **빌드 VM(`brcm-mcp-photon5-build`)을 지웁니다**(빌드 IP 를 쥐고 있습니다).
 
@@ -315,16 +344,25 @@ PAIS 가 돌고 있는 곳(Supervisor 네임스페이스)에서 VM 의 8080 으�
 
 ### 6.2 PAIS 에 MCP 서버 등록
 
-1. VCF Automation 에 로그인해 조직을 고르고 **Build & Deploy** → 네임스페이스 → **Services** → **Private AI** → **Agent Builder** 로 들어갑니다.
-2. **MCP** → **MCP Servers** → **Add server**.
-3. 값을 넣고 **Add** 합니다.
+1. VCF Automation 에 로그인해 조직을 고르고 **Build & Deploy** → 네임스페이스 → **Services** → **Private AI** 로 들어갑니다(Private AI Services 화면).
+2. 왼쪽 메뉴 **MCP** → **MCP Servers** 에서 오른쪽 위 **ADD SERVER** 를 누릅니다.
 
-   | 필드 | 값 |
+   ![MCP Servers 화면 — 오른쪽 위 ADD SERVER](images/pais-mcp-servers.png)
+
+3. **Add MCP Server** 창에 값을 넣고 **ADD** 를 누릅니다.
+
+   ![Add MCP Server 창](images/pais-add-mcp-server.png)
+
+   | 칸 | 값 |
    |---|---|
    | Name | 예: `vcf-mcp` |
-   | Transport type | `Streamable HTTP` |
-   | Endpoint URL | `http://<VM 주소>:8080/mcp` |
-   | Custom header | `Authorization` = `brcm-setup token` 출력의 콜론 뒤 전부(보통 `Apikey <토큰>`) |
+   | URL | `http://<VM 주소>:8080/mcp` |
+   | Transport | `Streamable HTTP` |
+   | TLS verification mode | URL 이 `http://` 이면 TLS 를 쓰지 않으므로 기본값(Full Verification) 그대로 둡니다. MCP 서버는 기본으로 `http` 만 엽니다. 리버스 프록시 등으로 `https://` 로 노출하고 사설 CA 를 쓰면 None(insecure)을 고르거나 PAIS 쪽에 그 CA 를 신뢰시킵니다 |
+   | Description | 자유롭게(비워도 됨) |
+   | Headers | **ADD HEADER** → 이름 `Authorization`, 값은 `brcm-setup token` 출력의 콜론 뒤 전부(보통 `Apikey <토큰>`) |
+
+   토큰 헤더는 **꼭 넣어야 합니다.** OVA 는 설치 때 토큰을 만들어 켜 두므로(`MCP_API_TOKEN`), 헤더 없이 등록하면 서버가 401 을 돌려주고 도구 목록이 나오지 않습니다.
 
 4. 도구 목록이 나오면 **APPROVE ALL TOOLS** 를 누릅니다. 네 제품(vCenter·NSX·Operations·Logs)이 모두 연결된 기본 설정에서는 도구 10개가 보입니다: `vcenter_query` · `vcenter_server_info` · `nsx_query` · `nsx_server_info` · `ops_query` · `ops_top_n` · `ops_get_metric` · `logs_query` · `logs_incident` · `logs_correlate`. 연결된 제품의 도구만 보입니다(vSphere 만 등록하면 `vcenter_*` 둘). 지금 어떤 도구가 있는지는 `brcm-setup selftest` 가 보여 줍니다.
 
@@ -459,7 +497,7 @@ PAIS 가 아닌 MCP 클라이언트도 6.1 의 URL·헤더로 붙일 수 있습�
 | 에이전트가 401 을 받음 | `brcm-setup token` 의 헤더(스킴 포함)를 그대로 넣었는지 |
 | 답이 중간에 잘림 | `brcm-setup profile` 로 모델 컨텍스트에 맞는 크기를 고름 |
 
-## 10. 알려진 한계 (v0.9)
+## 10. 알려진 한계 (v0.9.1)
 
 이 판에서 알고 있지만 고치지 않은 동작입니다. 문장을 바꿔 물으면 닿는 항목은 그 방법을 함께 적었습니다. 우회가 없는 항목도 있습니다. 다음 판에서 줄여 갑니다.
 

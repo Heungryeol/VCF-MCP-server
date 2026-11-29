@@ -56,8 +56,13 @@ grep -q '^MCP_API_TOKEN=[0-9a-f]\{64\}$' /etc/brcm-mcp/brcm-mcp.env || { echo "F
 grep -q 'venv uses pysqlite3' "$OUT" || { echo "FAIL: FTS5 shim was not installed"; exit 1; }
 "$HERE/../../.venv/bin/python" -c 'import sqlite3, pysqlite3; assert sqlite3 is pysqlite3' \
   || { echo "FAIL: import sqlite3 does not resolve to pysqlite3"; exit 1; }
-# The suites the OVA build runs, on this venv (the third build died here).
-( source "$HERE/lib.sh" && run_tests ) || { tail -n 40 /tmp/brcm-test-*.log; echo "FAIL: offline tests"; exit 1; }
+# The suites the OVA build runs, on this venv (the third build died here). CI turns them off on a pull request
+# (BRCM_SMOKE_TESTS=off) because its test job runs the same suites; a push to main and a run by hand keep them.
+if [ "${BRCM_SMOKE_TESTS:-on}" = off ]; then
+  echo "offline tests: skipped here (BRCM_SMOKE_TESTS=off -- the test job runs them)"
+else
+  ( source "$HERE/lib.sh" && run_tests ) || { tail -n 40 /tmp/brcm-test-*.log; echo "FAIL: offline tests"; exit 1; }
+fi
 # What systemd does: run ExecStart as the service user.
 # --env-file reads it like systemd's EnvironmentFile (group-readable by design).
 setpriv --reuid=brcm-mcp --regid=brcm-mcp --init-groups \

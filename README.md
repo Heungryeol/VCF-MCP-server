@@ -4,7 +4,7 @@ VMware Cloud Foundation(VCF)·vSphere 환경을 자연어로 조회하는 **MCP 
 vCenter, NSX, VCF Operations, VCF Operations for Logs 를 하나의 MCP 엔드포인트로 묶고,
 제품 문서·KB 검색을 함께 제공합니다. 모든 호출은 **읽기 전용**입니다.
 
-- 버전: **0.9** (`VERSION` 파일)
+- 버전: **0.9.1** (`VERSION` 파일)
 - 이 저장소만 있으면 OVA 를 직접 빌드해 vCenter 에 임포트할 수 있습니다. KB 묶음(`kb/`)이 함께 들어 있어 따로 받을 것이 없습니다.
 
 ```
