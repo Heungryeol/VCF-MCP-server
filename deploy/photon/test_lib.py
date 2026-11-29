@@ -436,5 +436,23 @@ class TestTargetSelection(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
+
+class TestTheOvaImportsInTheVsphereClient(unittest.TestCase):
+    """vSphere Client's "Deploy OVF Template" refuses an OVA with compressed disks
+    (developer B, 2026-11-30); ovftool --compress makes exactly that kind."""
+
+    def test_no_build_script_compresses_the_disks(self):
+        root = os.path.dirname(os.path.dirname(HERE))
+        for rel in ("deploy/ova/build-ova.sh", "deploy/runner/build-ova.sh"):
+            path = os.path.join(root, rel)
+            if not os.path.exists(path):   # the public snapshot carries deploy/ova only
+                continue
+            with self.subTest(script=rel):
+                text = open(path, encoding="utf-8").read()
+                self.assertIn("ovftool --shaAlgorithm=SHA256", text, rel)
+                # Anywhere outside a comment: a continued line or a variable passes it on too.
+                code = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
+                self.assertFalse([line for line in code if "--compress" in line], rel)
+
 if __name__ == "__main__":
     unittest.main()

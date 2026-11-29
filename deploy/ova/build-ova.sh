@@ -67,7 +67,10 @@ python3 deploy/ova/add_ovf_properties.py "${OVF}" "${VERSION}"
 
 OVA="dist/brcm-mcp-${VERSION}.ova"
 rm -f "${OVA}"
-ovftool --shaAlgorithm=SHA256 --compress=9 "${OVF}" "${OVA}"
+# No --compress: vSphere Client's "Deploy OVF Template" refuses an OVA whose disks are
+# gzip-compressed ("compressed disks are not supported for OVF import", developer B, 11-30).
+# The exported VMDK is already streamOptimized, so the OVA stays small without it.
+ovftool --shaAlgorithm=SHA256 "${OVF}" "${OVA}"
 sha256sum "${OVA}" > "${OVA}.sha256"
 echo "OVA ready: ${OVA} ($(du -h "${OVA}" | cut -f1))"
 echo "The build VM '${VM_NAME}' is still in vCenter and holds the build IP -- delete it before deploying."

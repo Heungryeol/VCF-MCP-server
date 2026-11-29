@@ -1,4 +1,4 @@
-# VCF MCP Server 매뉴얼 (v0.9.2)
+# VCF MCP Server 매뉴얼 (v0.9.3)
 
 1. [개요](#1-개요)
 2. [준비](#2-준비)
@@ -259,7 +259,21 @@ read -rs PKR_VAR_vcenter_password && export PKR_VAR_vcenter_password   # 입력�
 1. 지금 체크아웃된 커밋을 git bundle로 묶습니다. 커밋하지 않은 수정 사항이 있으면 멈춥니다.
 2. Packer가 Photon 5 VM을 무인 설치하고, 코드를 `/opt/brcm-mcp`에 clone한 뒤 `install.sh`를 실행합니다.
 3. VM 안에서 **오프라인 시험**(게이트웨이, 제품 서버 네 개, 설치 도구)을 돌리고 서비스가 제대로 뜨는지 확인합니다. 하나라도 실패하면 OVA를 만들지 않습니다.
-4. 배포 화면에 나올 입력 칸(vApp 속성)을 추가해 `dist/brcm-mcp-<버전>-<커밋>.ova`(예: `brcm-mcp-0.9.2-1a2b3c4.ova`)와 `.sha256` 파일을 만듭니다.
+4. 배포 화면에 나올 입력 칸(vApp 속성)을 추가해 `dist/brcm-mcp-<버전>-<커밋>.ova`(예: `brcm-mcp-0.9.3-1a2b3c4.ova`)와 `.sha256` 파일을 만듭니다.
+
+**시간과 화면 — 멈춘 것처럼 보여도 정상입니다**
+
+전체 빌드는 vCPU 2개 빌드 VM 기준으로 **약 40~45분** 걸립니다(실제 빌드 한 번에서 42분, 그중 시험 단계가 20분 넘게 출력 없이 진행). 아래 장면들은 모두 정상이니 Ctrl+C를 누르지 마십시오. 누르면 Packer가 빌드 VM을 지워 원인도 볼 수 없게 됩니다.
+
+| 화면 | 무슨 일인가 |
+|---|---|
+| 마지막 줄이 `+ bash -c 'source /opt/brcm-mcp/deploy/photon/lib.sh && run_tests'`에서 20분 넘게 그대로 | 3번의 오프라인 시험이 도는 중입니다. 결과를 화면이 아니라 빌드 VM의 `/tmp/brcm-test-*.log`에 쓰기 때문에 출력이 없습니다 |
+| 시험이 끝난 뒤 빌드 VM으로 새 SSH 접속이 `Connection refused` | 마지막 정리·종료 단계입니다. `cleanup.sh`가 SSH 호스트 키를 지우고 root 로그인을 막고, 이어서 Packer가 VM을 끕니다. 배포된 VM은 첫 부팅 때 키를 새로 만듭니다 |
+| `dd: error writing '/zero.fill': No space left on device` | OVA를 작게 만들려고 빈 공간을 0으로 채우는 단계입니다. 디스크가 꽉 차면 멈추도록 만든 것이고, 바로 다음 줄의 `+ true`가 이 오류를 넘깁니다 |
+| `vApp 속성 N개 추가` 줄의 한글이 깨져 보임 | 화면(VM 콘솔이나 SSH 터미널)이 한글을 표시하지 못해서입니다. 결과에는 영향이 없습니다 |
+| `Writing OVA package … Disk progress: N%` | 마지막으로 OVA 파일을 묶는 중입니다. 몇 분 걸립니다 |
+
+시험이 진행 중인지 보고 싶다면, 빌드 VM의 콘솔(vCenter의 Launch Web Console)에서 root와 `build_password`로 로그인한 뒤 `ls -la /tmp/brcm-test-*.log`를 실행합니다. 로그 파일이 gateway → vcenter-mcp → nsx-mcp → vcf-ops-mcp → vcf-logs-mcp → ask 순서로 하나씩 늘어나면 진행 중입니다. **작업 PC에서 실행하면 아무것도 나오지 않습니다.**
 
 빌드가 성공하면 빌드용 vCenter에 남은 **빌드 VM(`brcm-mcp-photon5-build`)을 지웁니다.** 빌드 IP를 계속 차지하고 있기 때문입니다.
 
@@ -296,6 +310,12 @@ vi deploy/ova/deploy.env        # 배포할 vCenter, VM 이름과 IP, 연결할 
 
 "OVF 템플릿 배포"에서 옮겨 온 OVA 파일을 고르고 입력 칸을 채웁니다.
 
+> **v0.9.2까지(포함)의 코드로 만든 OVA라면** — 그 OVA는 디스크가 압축돼 있어서 vSphere Client가 "compressed disks … not supported for OVF import" 오류로 받지 않습니다. 그 뒤 버전은 처음부터 압축하지 않습니다. 고객 현장으로 옮기기 **전에** 작업 PC에서 압축을 푼 사본을 만들고, `-vc.ova`와 그 `.sha256` 두 파일을 가져가십시오. 위의 체크섬 확인도 이 새 파일로 합니다.
+> ```bash
+> ovftool --shaAlgorithm=SHA256 dist/<원래 이름>.ova dist/<원래 이름>-vc.ova
+> sha256sum dist/<원래 이름>-vc.ova > dist/<원래 이름>-vc.ova.sha256
+> ```
+
 | 묶음 | 입력 칸 |
 |---|---|
 | 1. 네트워크 | 호스트 이름(FQDN), IP 주소(비우면 DHCP), 접두사 길이, 게이트웨이, DNS, 검색 도메인, NTP |
@@ -321,6 +341,26 @@ curl http://<VM 주소>:8080/healthz
 
 > **이 장에서 할 일** — 어플라이언스 VM에 "어떤 vCenter·NSX·Operations를 조회할지"를 알려 줍니다. 4장의 배포 화면에서 제품 정보를 이미 넣었다면 **연결 확인**만 하면 됩니다.
 
+### `infra add`가 필요한가?
+
+먼저 이것부터 판단합니다. **VCF 인프라가 하나뿐이고, 4장 배포 화면에서 vCenter·NSX·VCF Operations 칸을 모두 채웠다면 `brcm-setup infra add`는 하지 않아도 됩니다.** 바로 아래 "연결 확인"으로 넘어가십시오.
+
+- 첫 부팅 때 그 칸의 값이 설정 파일(`/etc/brcm-mcp/brcm-mcp.env`)에 그대로 들어가 세 제품이 바로 연결됩니다.
+- Operations 주소가 들어 있으면 이 인프라를 VCF로 판단합니다. VVF(vSphere+vSAN+Operations, SDDC Manager 없음)나 Operations만 따로 쓰는 vSphere 환경이라면 `brcm-setup config`에서 `BRCM_PRIMARY_PLATFORM=legacy`를 적어 VCF로 잘못 판단하지 않게 합니다.
+- VCF Operations for Logs는 기본값(`LOGS_HOST=auto`)에서 Operations에 물어 주소를 찾습니다. Operations에 로그 관리가 연결돼 있어야 하며, 찾았는지는 `brcm-setup check`로 확인합니다.
+- 이때 게이트웨이 로그에 `BRCM_PRIMARY_PLATFORM is not set … register it with brcm-setup infra` 경고가 한 번 남을 수 있습니다. 위 경우에는 무시해도 됩니다.
+- 배포 화면의 vCenter 칸에는 IP보다 **FQDN**을 넣으십시오. 나중에 `infra add`로 그 VCF의 SDDC Manager를 입력할 때, IP로 넣은 vCenter는 같은 인프라로 알아보지 못합니다. 그러면 그 SDDC Manager가 "추가 VCF"로 따로 등록되고 관리자급 SDDC Manager 계정이 저장되며, 같은 VCF가 인프라 두 개로 보일 수 있습니다.
+
+필요한 경우와 할 일은 다음과 같습니다.
+
+| 상황 | 할 일 |
+|---|---|
+| 배포 화면에서 제품 칸을 비워 두었음 | `brcm-setup infra add` |
+| `brcm-setup check`에서 로그인이 실패해 주소나 계정을 고쳐야 함 | `brcm-setup config`로 설정 파일의 `VC_*`·`NSX_*`·`OPS_*` 값을 직접 고칩니다. 세 칸을 모두 채워 등록된 인프라라면 `infra add`로는 주소나 계정이 바뀌지 않습니다 |
+| 다른 인프라를 더 붙이려 함(레거시 vSphere 7/8 vCenter, 또 다른 VCF) | `brcm-setup infra add` |
+
+**워크로드 도메인**: 배포 화면으로 연결한 VCF는 입력한 vCenter·NSX(보통 관리 도메인)만 조회합니다. 이 상태에서 같은 VCF의 SDDC Manager를 `infra add`로 입력해도 워크로드 도메인은 추가되지 않습니다(그 SDDC Manager 이름이 기록될 뿐입니다). 10장 "알려진 제한 사항"을 참고하십시오.
+
 ### 등록
 
 ```bash
@@ -332,7 +372,7 @@ brcm-setup infra remove <이름>
 
 고를 수 있는 종류: `1` VCF 9.x · `2` VCF 5.x · `3` vSphere 8.0 · `4` vSphere 7.0
 
-- **VCF**: SDDC Manager의 주소와 계정을 입력하면, 그 인스턴스에 속한 vCenter와 NSX를 찾아 줍니다. 찾지 못하면 직접 물어봅니다. 첫 번째 VCF의 SDDC Manager 계정은 이렇게 찾을 때 한 번만 쓰고 저장하지 않습니다. Operations까지 함께 등록하면 알림, 지표, 로그 도구도 쓸 수 있습니다.
+- **VCF**: SDDC Manager의 주소와 계정을 입력하면, 그 인스턴스의 관리 도메인 vCenter와 NSX를 찾아 줍니다. 찾지 못하면 직접 물어봅니다. 첫 번째 VCF의 SDDC Manager 계정은 이렇게 찾을 때 한 번만 쓰고 저장하지 않습니다. Operations까지 함께 등록하면 알림, 지표, 로그 도구도 쓸 수 있습니다.
 - **vSphere(레거시 vCenter)**: vCenter만 연결합니다. 이 인프라에 대한 질문에는 vCenter 도구만 답합니다(NSX, Operations, Logs 없음).
 - 인프라를 둘 이상 등록하면, 답의 첫 줄에 어느 인프라의 값인지 표시됩니다. 질문에 인프라 이름을 붙이면 그 인프라를 조회합니다(예: "<이름> 호스트 목록 보여줘").
 
@@ -421,6 +461,7 @@ PAIS가 실행되는 곳(Supervisor 네임스페이스)에서 VM의 8080 포트�
    | Instructions | 켜고, `pais/agent-instructions.txt`의 내용을 **줄이지 말고 전체** 붙여 넣습니다 |
    | Knowledge base | 붙이지 않습니다. 문서와 KB 검색은 MCP 서버가 합니다 |
    | Session | **Use session은 Off**로 둡니다. 이어 보기("나머지 보여줘")는 서버가 기억합니다. 켜 두면 대화가 길어질수록 응답이 무거워집니다 |
+   | Chat history max length | **비워 두지 말고 `8192`를 넣습니다.** 이 칸을 비워 두면 에이전트를 저장할 수 없고, Session을 Off로 둬도 값이 필요합니다. 이전 대화 길이의 상한이며 단위(토큰·메시지 등)는 확인하지 못했습니다. `8192`는 아래 "시험한 구성"에서 문제없이 쓴 값입니다. 실제로 이전 대화를 보내고 줄이는 것은 Open WebUI pipe입니다(6.5의 대화 이력 Valve) |
 
 3. **Tools** → **Add tools**에서 6.2에서 승인한 도구를 모두 고르고 **Create**를 누릅니다.
 
@@ -432,6 +473,7 @@ PAIS가 실행되는 곳(Supervisor 네임스페이스)에서 VM의 8080 포트�
 | 서빙 | vLLM 0.30.0 — `--max-model-len 16384 --gpu-memory-utilization 0.85 --max-num-seqs 16 --enable-prefix-caching --enable-auto-tool-choice --tool-call-parser gemma4 --reasoning-parser gemma4 --language-model-only` |
 | PAIS 모델 설정 | 응답 토큰 상한(`max_tokens`)을 **1,500 이상**으로. 너무 작으면 표가 있는 답이 중간에 잘립니다 |
 | 서버 답 크기 | `brcm-setup profile 16k`(OVA 기본값과 같음) |
+| PAIS 에이전트 설정 | Chat history max length `8192`, Use session Off |
 
 다른 모델도 도구 호출을 지원하고 컨텍스트가 16K 이상이면 쓸 수 있습니다. 다만 위 구성 외에는 시험하지 않았습니다.
 
@@ -537,7 +579,7 @@ PAIS가 아닌 MCP 클라이언트도 6.1의 URL과 헤더로 연결할 수 있�
 
 ## 10. 알려진 제한 사항
 
-이 버전(v0.9.2)에서 알고 있지만 아직 고치지 않은 동작입니다. 질문을 바꿔서 피할 수 있는 항목은 그 방법을 함께 적었고, 피할 방법이 없는 항목도 있습니다. 다음 버전부터 줄여 나갈 예정입니다.
+이 버전(v0.9.3)에서 알고 있지만 아직 고치지 않은 동작입니다. 질문을 바꿔서 피할 수 있는 항목은 그 방법을 함께 적었고, 피할 방법이 없는 항목도 있습니다. 다음 버전부터 줄여 나갈 예정입니다.
 
 ### 문서·KB 검색
 
@@ -585,6 +627,7 @@ PAIS가 아닌 MCP 클라이언트도 6.1의 URL과 헤더로 연결할 수 있�
 
 ### 게이트웨이
 
+- 배포 화면(OVA)이나 `brcm-setup infra add`로 연결한 첫 번째 VCF는 입력한 vCenter·NSX(보통 관리 도메인)만 조회합니다. 같은 VCF의 워크로드 도메인 vCenter·NSX는 조회하지 않습니다.
 - 여러 제품을 합치는 답(주요 이슈 정리, 원인 분석, 인프라 현황)은 크기 제한 때문에 칩이나 로그 표의 범위 표시(분석한 줄 수)가 빠질 수 있습니다.
 - 도메인이 여럿인 환경에서 다른 도메인의 답 아래에 나오는 이름 없는 칩(VM, 데이터스토어, 호스트 목록)은 기본 도메인을 조회합니다. 도메인 이름을 붙여 물어 주십시오.
 - 읽기 전용 계정으로 vCenter의 Supervisor 목록을 읽을 때 403이 나면, Operations가 VKS 객체를 찾지 못했을 때 덧붙이는 "vCenter의 Supervisor 수" 한 줄이 빠지고 Operations의 답만 나갑니다(로그에만 기록됩니다).
