@@ -1,4 +1,4 @@
-# VCF MCP Server 매뉴얼 (v1.1)
+# VCF MCP Server 매뉴얼 (v1.1.1)
 
 1. [개요](#1-개요)
 2. [준비](#2-준비)
@@ -94,7 +94,7 @@ flowchart LR
 | 파일 | 받는 곳 |
 |---|---|
 | Photon OS 5.0 ISO (x86_64) | [Downloading Photon OS](https://github.com/vmware/photon/wiki/Downloading-Photon-OS)의 **5.0 GA** 항목. 빌드용 vCenter에 올릴 것은 **Full ISO**(약 4.4GB)이고, 작업 PC를 만들 때는 Full ISO나 Minimal ISO(약 540MB) 중 아무것이나 써도 됩니다 |
-| OVF Tool (Linux) | Broadcom 지원 포털에서 받습니다. ① [support.broadcom.com](https://support.broadcom.com)에 접속 → ② Broadcom 계정으로 로그인 → ③ **My Downloads** → ④ 검색창에 **OVF Tool** 입력 → ⑤ Linux x86_64 버전 다운로드. 버전에 따라 파일이 `VMware-ovftool-<버전>-lin.x86_64.bundle`일 수도, `.zip`일 수도 있습니다. 아래 4)에 두 형식의 설치 방법이 모두 있습니다 |
+| OVF Tool (Linux) | [OVF Tool 다운로드 페이지](https://developer.broadcom.com/tools/open-virtualization-format-ovf-tool/latest)에서 **OVF Tool for Linux (Zip)** 를 받습니다. 9.1.2의 파일 이름은 `VMware-ovftool-9.1.2-<빌드>-lin.x86_64.zip`입니다. 로그인을 요구하면 Broadcom 계정으로 로그인합니다. 전에 받아 둔 `.bundle` 파일도 쓸 수 있으며, 아래 4)에 두 형식의 설치 방법이 모두 있습니다 |
 
 #### 작업 PC를 Photon OS 5.0 VM으로 만들기
 
@@ -134,6 +134,8 @@ flowchart LR
 ```bash
 # 1) OS 패키지 설치 (Photon 5 저장소)
 tdnf -y install git python3 xorriso tar procps-ng curl open-vm-tools
+tdnf -y update openssh openssh-server openssh-clients   # 위 설치가 OpenSSL을 올리므로 SSH 서버도 함께 올립니다
+sshd -t && systemctl restart sshd                       # 빠뜨리면 새 SSH 접속과 scp가 모두 끊깁니다
 systemctl enable --now vmtoolsd   # vCenter에서 이 VM의 IP가 보이도록
 install -d -m 0755 /usr/local/bin /etc/profile.d   # Minimal 설치에는 없을 수 있습니다
 echo "$PATH" | tr ':' '\n' | grep -qx /usr/local/bin || echo 'export PATH=/usr/local/bin:$PATH' > /etc/profile.d/local-bin.sh
@@ -183,12 +185,12 @@ packer version
 
 # 4) ovftool 설치 — 미리 받아 둔 OVF Tool 파일 하나를 작업 PC의 /tmp에 넣습니다(넣는 방법은 아래 참고).
 #    파일 이름은 받은 그대로 적습니다.
-#    .bundle 파일이면(보통 이쪽): 설치 프로그램을 실행합니다. /usr/bin/ovftool로 설치됩니다
-sh /tmp/VMware-ovftool-<버전>-lin.x86_64.bundle --eulas-agreed --required --console
-#    .zip 파일이면: 압축을 풀고 링크를 만듭니다
-#      unzip_keep /tmp/VMware-ovftool-<버전>-lin.x86_64.zip /opt
-#      chmod 0755 /opt/ovftool/ovftool /opt/ovftool/ovftool.bin
-#      ln -sf /opt/ovftool/ovftool /usr/local/bin/ovftool
+#    .zip 파일이면(지금 받을 수 있는 형식): 압축을 풀고 링크를 만듭니다
+unzip_keep /tmp/VMware-ovftool-<버전>-lin.x86_64.zip /opt
+chmod 0755 /opt/ovftool/ovftool /opt/ovftool/ovftool.bin
+ln -sf /opt/ovftool/ovftool /usr/local/bin/ovftool
+#    .bundle 파일이면: 위 세 줄 대신 설치 프로그램을 실행합니다. /usr/bin/ovftool로 설치됩니다
+#      sh /tmp/VMware-ovftool-<버전>-lin.x86_64.bundle --eulas-agreed --required --console
 ovftool --version
 
 # 5) 확인 — 다섯 줄 모두 경로가 나와야 합니다
@@ -198,9 +200,10 @@ for c in packer ovftool python3 xorriso git; do command -v "$c" || echo "없음:
 - **ovftool 파일을 작업 PC에 넣는 방법**: 새로 설치한 Photon은 root의 SSH 로그인을 막아 둡니다. 잠깐 허용해서 `scp`로 파일을 넣은 뒤 다시 막습니다.
   ```bash
   sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config && systemctl restart sshd   # 허용
-  # (다른 PC에서) scp VMware-ovftool-<버전>-lin.x86_64.bundle root@<작업 PC IP>:/tmp/
+  # (다른 PC에서) scp VMware-ovftool-<버전>-lin.x86_64.zip root@<작업 PC IP>:/tmp/
   sed -i 's/^PermitRootLogin.*/PermitRootLogin no/' /etc/ssh/sshd_config && systemctl restart sshd      # 다시 막기
   ```
+- `scp`나 새 SSH 접속이 `Connection reset`으로 끊기고 `journalctl -u sshd`에 `OpenSSL version mismatch`가 보이면, 위 1)의 `openssh` 업데이트 두 줄을 실행합니다. **열려 있는 SSH 창은 그때까지 닫지 마십시오.**
 - `tdnf`가 저장소에 접속하지 못하면 `/etc/yum.repos.d/`의 `baseurl`과 프록시 설정을 확인합니다.
 - `.bundle` 설치가 끝나지 않거나 `ovftool --version`이 라이브러리를 찾지 못한다고 하면, 메시지에 나온 패키지나 라이브러리를 `tdnf`로 설치한 뒤 다시 실행합니다.
 - root 비밀번호가 만료됐다며 변경을 요구하면, 새 비밀번호로 바꾸고 계속 진행합니다.
@@ -259,7 +262,7 @@ read -rs PKR_VAR_vcenter_password && export PKR_VAR_vcenter_password   # 입력�
 1. 지금 체크아웃된 커밋을 git bundle로 묶습니다. 커밋하지 않은 수정 사항이 있으면 멈춥니다.
 2. Packer가 Photon 5 VM을 무인 설치하고, 코드를 `/opt/brcm-mcp`에 clone한 뒤 `install.sh`를 실행합니다.
 3. VM 안에서 **오프라인 시험**(게이트웨이, 제품 서버 네 개, 설치 도구)을 돌리고 서비스가 제대로 뜨는지 확인합니다. 하나라도 실패하면 OVA를 만들지 않습니다.
-4. 배포 화면에 나올 입력 칸(vApp 속성)을 추가해 `dist/brcm-mcp-<버전>-<커밋>.ova`(예: `brcm-mcp-1.1-1a2b3c4.ova`)와 `.sha256` 파일을 만듭니다.
+4. 배포 화면에 나올 입력 칸(vApp 속성)을 추가해 `dist/brcm-mcp-<버전>-<커밋>.ova`(예: `brcm-mcp-1.1.1-1a2b3c4.ova`)와 `.sha256` 파일을 만듭니다.
 
 **시간과 화면 — 멈춘 것처럼 보여도 정상입니다**
 
@@ -304,7 +307,7 @@ vi deploy/ova/deploy.env        # 배포할 vCenter, VM 이름과 IP, 연결할 
 ./deploy/ova/deploy-ova.sh      # 비밀번호(vCenter, VM root, 각 제품)는 실행 중에 물어봅니다
 ```
 
-끝나면 MCP 주소와 다음 할 일이 출력됩니다. 출력에 나오는 `brcm-setup deploy-key`는 비공개 저장소에서 받을 때만 필요하므로 건너뜁니다.
+배포하기 전에 연결할 제품(vCenter, NSX, Operations)에 한 번씩 로그인해 봅니다. 계정이 거절되면 어느 제품인지 알려 주고, 그대로 배포할지 묻습니다(기본값은 중단). 작업 PC에서 제품에 접속할 수 없는 환경이면 확인하지 못했다고만 알리고 계속합니다. `YES=1`로 묻지 않고 실행할 때는 거절되면 멈추며, `SKIP_LOGIN_CHECK=1`을 주면 확인을 건너뜁니다. 끝나면 MCP 주소와 다음 할 일이 출력됩니다. 출력에 나오는 `brcm-setup deploy-key`는 비공개 저장소에서 받을 때만 필요하므로 건너뜁니다.
 
 ### 방법 B — vSphere Client
 
@@ -324,7 +327,7 @@ vi deploy/ova/deploy.env        # 배포할 vCenter, VM 이름과 IP, 연결할 
 | 4. NSX | 주소, 계정, 비밀번호 |
 | 5. VCF Operations | 주소, 계정, 비밀번호 |
 
-입력한 값은 첫 부팅 때 적용되고, MCP 토큰은 VM마다 새로 만들어집니다.
+입력한 값은 첫 부팅 때 적용되고, MCP 토큰은 VM마다 새로 만들어집니다. **이 화면은 제품 계정이 맞는지 확인하지 않습니다.** 아래 "배포 확인"의 `brcm-setup check`로 꼭 확인하십시오.
 제품 칸을 비워 둔 채 배포하고, 나중에 5장의 `brcm-setup infra add`로 연결해도 됩니다.
 
 ### 배포 확인
@@ -332,10 +335,11 @@ vi deploy/ova/deploy.env        # 배포할 vCenter, VM 이름과 IP, 연결할 
 ```bash
 ssh root@<VM 주소>
 brcm-setup status      # 실행 중인 서비스와 연결된 제품
+brcm-setup check       # 제품마다 로그인 — 모두 "ok, logged in"이어야 합니다
 curl http://<VM 주소>:8080/healthz
 ```
 
-> **✔ 체크포인트** — `curl`에 응답이 오면 MCP 서버가 살아 있는 것입니다. 응답이 없으면 9장 "문제 해결"을 보십시오.
+> **✔ 체크포인트** — `curl`에 응답이 오고 `brcm-setup check`의 제품이 모두 `ok`면 됩니다. `curl`의 응답은 서버가 켜졌다는 뜻일 뿐, 제품 로그인까지 확인한 것은 아닙니다. NSX가 `HTTP 403`이면 비밀번호가 틀렸거나 계정이 잠긴 것이니, `brcm-setup config`에서 `NSX_PASSWORD`를 고칩니다. 응답이 없으면 9장 "문제 해결"을 보십시오.
 
 ## 5. 인프라 연결
 
@@ -374,6 +378,7 @@ brcm-setup infra remove <이름>
 
 고를 수 있는 종류: `1` VCF 9.x · `2` VCF 5.x · `3` vSphere 8.0 · `4` vSphere 7.0
 
+- **로그인 시험**: 저장하기 전에 Operations, vCenter, NSX에 한 번씩 로그인해 보고, 거절되면 저장하지 않습니다(대화형이면 그래도 저장할지 묻습니다). VCF 9.x에서는 SSO 계정 하나로 vCenter와 NSX에 로그인하는데, NSX가 그 계정을 받지 않으면 NSX 계정을 따로 묻습니다. 제품이 꺼져 있어 확인할 수 없을 때는 경고만 하고 저장합니다. `--no-verify`를 주면 시험하지 않습니다.
 - **VCF**: SDDC Manager의 주소와 계정을 입력하면, 그 인스턴스의 관리 도메인 vCenter와 NSX를 찾아 줍니다. 찾지 못하면 직접 물어봅니다. 첫 번째 VCF의 SDDC Manager 계정은 이렇게 찾을 때 한 번만 쓰고 저장하지 않습니다. Operations까지 함께 등록하면 알림, 지표, 로그 도구도 쓸 수 있습니다.
 - **vSphere(레거시 vCenter)**: vCenter만 연결합니다. 이 인프라에 대한 질문에는 vCenter 도구만 답합니다(NSX, Operations, Logs 없음).
 - 인프라를 둘 이상 등록하면, 답의 첫 줄에 어느 인프라의 값인지 표시됩니다. 질문에 인프라 이름을 붙이면 그 인프라를 조회합니다(예: "<이름> 호스트 목록 보여줘").
@@ -636,7 +641,7 @@ install -d /opt/brcm-mcp-data/airgap && tar -C /opt/brcm-mcp-data/airgap -xf brc
 
 ## 10. 알려진 제한 사항
 
-이 버전(v1.1)에서 알고 있지만 아직 고치지 않은 동작입니다. 질문을 바꿔서 피할 수 있는 항목은 그 방법을 함께 적었고, 피할 방법이 없는 항목도 있습니다. 다음 버전부터 줄여 나갈 예정입니다.
+이 버전(v1.1.1)에서 알고 있지만 아직 고치지 않은 동작입니다. 질문을 바꿔서 피할 수 있는 항목은 그 방법을 함께 적었고, 피할 방법이 없는 항목도 있습니다. 다음 버전부터 줄여 나갈 예정입니다.
 
 ### 문서·KB 검색
 

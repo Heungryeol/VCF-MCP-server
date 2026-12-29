@@ -771,6 +771,159 @@ class TestTheOvaImportsInTheVsphereClient(unittest.TestCase):
                 code = [line for line in text.splitlines() if not line.lstrip().startswith("#")]
                 self.assertFalse([line for line in code if "--compress" in line], rel)
 
+
+DEPLOY_OVA = os.path.join(HERE, "..", "ova", "deploy-ova.sh")
+# OVF Tool 9.1.2: --machineOutput has no NetworkSection. The plain listing goes on long after "Networks:", so a reader
+# that leaves early breaks the pipe and this stub fails as the real one did.
+FAKE_OVFTOOL = textwrap.dedent("""\
+    #!/usr/bin/env bash
+    case "$*" in
+      *--machineOutput*) [[ -n ${OLD_OVFTOOL:-} ]] && printf '<NetworkSection>\\n<Name>%s</Name>\\n</NetworkSection>\\n' "$OVA_NET"
+                         printf 'RESULT\\n+ SUCCESS\\n' ;;
+      *--powerOn*)       printf '%s\\n' "$@" > "$DEPLOYED"; echo Completed successfully ;;
+      *vi://*/host/)     printf 'Error: Found wrong kind of object. Possible completions are:\\n  cluster01/\\n' ;;
+      *vi://*)           printf 'Possible completions are:\\n  dc01/\\n' ;;
+      *) printf 'OVF version: 1.0\\nName: brcm\\n\\nNetworks:\\n  Name:        %s\\n  Description: The network\\n\\n' "$OVA_NET"
+         for i in $(seq 20000); do echo "  Property $i: some text to fill the pipe" || exit 1; done ;;
+    esac
+    """)
+
+
+@unittest.skipUnless(shutil.which("bash") and shutil.which("openssl") and os.path.exists(DEPLOY_OVA), "needs bash, openssl and deploy/ova")
+class TestDeployOva(unittest.TestCase):
+    """deploy-ova.sh start to end with ovftool, ping, curl and getent stubbed; the products are a TLS server on 127.0.0.1."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        bin_ = os.path.join(self.tmp, "bin")
+        os.makedirs(bin_)
+        for name, body in (("ovftool", FAKE_OVFTOOL), ("ping", "#!/bin/sh\nexit 1\n"), ("getent", "#!/bin/sh\nexit 2\n"),
+                           ("curl", "#!/bin/sh\necho '{\"status\":\"ok\"}'\n")):
+            path = os.path.join(bin_, name)
+            with open(path, "w") as fh:
+                fh.write(body)
+            os.chmod(path, 0o755)
+        self.ova = os.path.join(self.tmp, "x.ova")
+        open(self.ova, "w").close()
+        self.deployed = os.path.join(self.tmp, "deployed")
+
+    def deploy(self, products="", net="seg-test", stdin=None, **env):
+        conf = os.path.join(self.tmp, "deploy.env")
+        with open(conf, "w") as fh:
+            fh.write("VC_SERVER=vc.lab\nVC_USER=u\nDATACENTER=dc01\nCLUSTER=cluster01\nDATASTORE=ds\nNETWORK=target\n"
+                     f"VM_NAME=vm\nFQDN=vm.lab\nIP=192.0.2.9\n{products}")
+        full = dict(os.environ, PATH=os.path.join(self.tmp, "bin") + os.pathsep + os.environ["PATH"], OVA_NET=net,
+                    DEPLOYED=self.deployed, **{"OVA": self.ova, "VC_PASSWORD": "vcpw", "ROOT_PASSWORD": "rootpw-12", **env})
+        r = subprocess.run(["bash", DEPLOY_OVA, conf], env=full, capture_output=True, text=True, timeout=120, input=stdin or "")
+        return r, r.stdout + r.stderr
+
+    def args(self):
+        with open(self.deployed) as fh:
+            return fh.read().splitlines()
+
+    def test_the_network_is_read_from_an_ovf_tool_9_and_the_vm_is_deployed(self):
+        for net, old in (("seg-test", ""), ("VM Network", ""), ("VM Network", "1")):      # 9.x, 9.x, 4.x
+            with self.subTest(net=net, old=old):
+                r, text = self.deploy(net=net, YES="1", OLD_OVFTOOL=old)
+                self.assertEqual(r.returncode, 0, text)
+                self.assertIn("endpoint answers", text)
+                self.assertIn(f"--net:{net}=target", self.args())
+
+    def test_no_network_name_says_so_instead_of_ending_without_a_word(self):
+        r, text = self.deploy(net="", YES="1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("cannot read the network name", text)
+        self.assertFalse(os.path.exists(self.deployed))
+
+    def test_a_missing_ova_and_a_missing_answer_are_said(self):
+        # QA of #1265: both ended without a word.
+        r, text = self.deploy(YES="1", OVA="")
+        if not [n for n in os.listdir(os.path.join(HERE, "..", "..")) if n == "dist"]:
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("no OVA in dist/", text)
+        r, text = self.deploy(stdin="")                         # no YES=1 and nobody to answer "Deploy?"
+        self.assertEqual(r.returncode, 1)
+        self.assertRegex(text, r"stopped at line \d+ \(exit 1\)")
+        r, text = self.deploy(stdin="", ROOT_PASSWORD="")       # inside ask(), where the trap does not reach
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no answer for", text)
+        self.assertFalse(os.path.exists(self.deployed))
+
+    def products(self, nsx=200, ops=200, location=""):
+        import http.server
+        import ssl
+        import threading
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def answer(self):
+                self.rfile.read(int(self.headers.get("content-length") or 0))
+                seen.append((self.command, self.path))
+                status = {"/api/v1/node/version": nsx, "/suite-api/api/auth/token/acquire": ops, "/api/session": 201}.get(self.path, 200)
+                body = b'{"token": "t"}' if "suite-api" in self.path else b'"t"'
+                self.send_response(status)
+                if location:
+                    self.send_header("location", location)
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            do_GET = do_POST = do_DELETE = answer
+
+            def log_message(self, *args):
+                pass
+        cert, key = os.path.join(self.tmp, "c.pem"), os.path.join(self.tmp, "k.pem")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert, "-days", "2",
+                        "-subj", "/CN=localhost"], check=True, capture_output=True)
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        at = f"127.0.0.1:{server.server_address[1]}"
+        conf = "".join(f"PRODUCT_{p}_HOST={at}\nPRODUCT_{p}_USER=acc-{p}\n" for p in ("VC", "NSX", "OPS"))
+        pw = {f"PRODUCT_{p}_PASSWORD": f"Secret-{p}-pw" for p in ("VC", "NSX", "OPS")}
+        return conf, pw, seen
+
+    def test_accounts_that_work_are_tried_once_each_and_deployed(self):
+        conf, pw, seen = self.products()
+        r, text = self.deploy(conf, YES="1", **pw)
+        self.assertEqual(r.returncode, 0, text)
+        self.assertEqual(text.count("logged in"), 3 + 1)          # and the closing line that names brcm-setup check
+        self.assertEqual(sorted(seen), [("DELETE", "/api/session"), ("GET", "/api/v1/node/version"), ("POST", "/api/session"),
+                                        ("POST", "/suite-api/api/auth/token/acquire"), ("POST", "/suite-api/api/auth/token/release")])
+        for value in pw.values():
+            self.assertNotIn(value, text)
+
+    def test_a_refused_account_makes_no_vm_unless_the_operator_says_so(self):
+        conf, pw, _ = self.products(nsx=403)
+        for stdin, env, made in ((None, {"YES": "1"}, False), ("n\n", {}, False), ("\n", {}, False), ("y\ny\n", {}, True),
+                                 (None, {"YES": "1", "SKIP_LOGIN_CHECK": "1"}, True)):
+            with self.subTest(stdin=stdin, env=env):
+                if os.path.exists(self.deployed):
+                    os.remove(self.deployed)
+                r, text = self.deploy(conf, stdin=stdin, **env, **pw)
+                self.assertEqual(os.path.exists(self.deployed), made, text)
+                self.assertEqual(r.returncode, 0 if made else 1, text)
+                if "SKIP_LOGIN_CHECK" not in env:
+                    self.assertIn("NSX", text)
+                    self.assertIn("refused acc-NSX (HTTP 403)", text)
+
+    def test_a_redirect_is_not_a_login_and_is_not_followed(self):
+        conf, pw, seen = self.products(nsx=302, ops=302, location="/login")
+        r, text = self.deploy(conf, YES="1", **pw)
+        self.assertEqual(r.returncode, 0, text)
+        self.assertEqual(text.count("HTTP 302, could not tell"), 2, text)
+        self.assertNotIn("/login", [path for _, path in seen])
+
+    def test_a_product_not_reached_from_here_does_not_stop_the_deployment(self):
+        r, text = self.deploy("PRODUCT_NSX_HOST=127.0.0.1:1\nPRODUCT_NSX_USER=a\n", YES="1", PRODUCT_NSX_PASSWORD="Secret-x")
+        self.assertEqual(r.returncode, 0, text)
+        self.assertIn("could not be reached from here", text)
+
+
 if __name__ == "__main__":
     unittest.main()
 

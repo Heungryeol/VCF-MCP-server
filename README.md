@@ -4,7 +4,7 @@ VMware Cloud Foundation(VCF)과 vSphere 환경을 자연어로 조회하는 **MC
 vCenter, NSX, VCF Operations, VCF Operations for Logs(그리고 선택으로 Avi Load Balancer·VCF Operations for Networks)를 하나의 MCP 엔드포인트로 묶고,
 제품 문서와 KB 검색도 함께 제공합니다. 모든 호출은 **읽기 전용**입니다.
 
-- 버전: **1.1** (`VERSION` 파일)
+- 버전: **1.1.1** (`VERSION` 파일)
 - 이 저장소만 있으면 OVA를 직접 만들어 vCenter에 배포할 수 있습니다. KB 묶음(`kb/`)도 함께 들어 있어 따로 받을 것이 없습니다.
 
 ```
@@ -15,6 +15,7 @@ git clone  ──▶  build-ova.sh (Packer)  ──▶  dist/brcm-mcp-<버전>-<
 
 Avi Load Balancer와 VCF Operations for Networks를 연결할 수 있고, VM 이름으로 로드밸런서를 찾거나 표의 번호로 이어서 물을 수 있습니다.
 전체 내용은 [릴리스 노트](docs/RELEASE-NOTES-1.1.md)에 있고, 80초짜리 [소개 영상](docs/VCF-MCP-Server-1.1-intro.mp4)도 있습니다(소리 없음).
+설치와 등록에서 고친 것은 [1.1.1 릴리스 노트](docs/RELEASE-NOTES-1.1.1.md)에 있습니다.
 
 ## 빠른 시작
 
@@ -58,11 +59,11 @@ vSphere Client의 "OVF 템플릿 배포"로 배포해도 됩니다. 배포 화�
 | `deploy/photon/` | 설치·업데이트 스크립트, 설정 템플릿, `brcm-setup` 이 쓰는 도구 |
 | `deploy/airgap/` | 업데이트 파일 만들기·적용(`make-update.sh`, `brcm-setup update --file`) |
 | `docs/MANUAL.md` | 매뉴얼 (OVA 만들기 → 배포 → 인프라 연결 → 동작 방식) |
-| `docs/RELEASE-NOTES-1.1.md` | 1.1 릴리스 노트 |
+| `docs/RELEASE-NOTES-1.1.md`, `docs/RELEASE-NOTES-1.1.1.md` | 1.1, 1.1.1 릴리스 노트 |
 
 ## 버전
 
-버전은 `1.0`, `1.1`, `1.2` … 순서로 올라가고, 버전마다 태그(`v1.0`)가 하나씩 있습니다.
+버전은 `1.0`, `1.1`, `1.2` … 순서로 올라가고(고침만 있는 판은 `1.1.1`처럼 끝자리), 버전마다 태그(`v1.0`)가 하나씩 있습니다.
 이미 배포한 VM은 `brcm-setup update`로 새 버전을 받습니다(OVA를 다시 만들 필요가 없습니다).
 
 ## 주의

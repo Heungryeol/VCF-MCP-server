@@ -8,6 +8,10 @@
 #   OVA=dist/brcm-mcp-0.1.0-abc123.ova ./deploy/ova/deploy-ova.sh
 # =============================================================================
 set -euo pipefail
+# set -e ends a script without a word, and a read at the end of its input does too: say where. The command itself is not
+# printed, it may hold a password.
+rc=0
+trap 'rc=$?; echo "[FAIL] $(basename "$0") stopped at line ${LINENO} (exit ${rc}) -- an answer was missing, or the message is above" >&2' ERR
 cd "$(dirname "$0")/../.."
 
 CONF="${1:-deploy/ova/deploy.env}"
@@ -15,7 +19,7 @@ CONF="${1:-deploy/ova/deploy.env}"
 # shellcheck disable=SC1090
 source "${CONF}"
 
-OVA="${OVA:-$(ls -t dist/brcm-mcp-*.ova 2>/dev/null | head -1)}"
+OVA="${OVA:-$(ls -t dist/brcm-mcp-*.ova 2>/dev/null | head -1 || true)}"
 : "${VC_SERVER:?}" "${VC_USER:?}" "${DATACENTER:?}" "${CLUSTER:?}" "${DATASTORE:?}" "${NETWORK:?}"
 : "${VM_NAME:?}" "${FQDN:?}"
 
@@ -48,10 +52,10 @@ ask() {  # ask VAR "prompt" min_len
   local __v="$1" p1 p2
   if [[ -n "${!__v:-}" ]]; then return; fi
   while true; do
-    read -rsp "$2: " p1; echo
+    read -rsp "$2: " p1 || die "no answer for $2"; echo
     [[ ${#p1} -ge $3 ]] || { echo "  at least $3 characters"; continue; }
     [[ $3 -eq 0 && -z $p1 ]] && break
-    read -rsp "  again: " p2; echo
+    read -rsp "  again: " p2 || die "no answer for $2"; echo
     [[ "$p1" == "$p2" ]] && break || echo "  they differ"
   done
   printf -v "$__v" '%s' "$p1"
@@ -61,6 +65,23 @@ ask ROOT_PASSWORD "VM root password" 8
 [[ -n "${PRODUCT_VC_HOST:-}"  ]] && ask PRODUCT_VC_PASSWORD  "vCenter ${PRODUCT_VC_HOST} password (${PRODUCT_VC_USER:-})" 1
 [[ -n "${PRODUCT_NSX_HOST:-}" ]] && ask PRODUCT_NSX_PASSWORD "NSX ${PRODUCT_NSX_HOST} password (${PRODUCT_NSX_USER:-})" 1
 [[ -n "${PRODUCT_OPS_HOST:-}" ]] && ask PRODUCT_OPS_PASSWORD "Operations ${PRODUCT_OPS_HOST} password (${PRODUCT_OPS_USER:-})" 1
+
+# ---------- the products' accounts, before a VM is made with them ----------
+# First boot only writes them down: a wrong NSX password came up as "endpoint answers" and showed at the first question
+# (12-29). One attempt each -- NSX locks an account after a few. Not reached from here is only said.
+if [[ -n "${PRODUCT_VC_HOST:-}${PRODUCT_NSX_HOST:-}${PRODUCT_OPS_HOST:-}" && "${SKIP_LOGIN_CHECK:-0}" != 1 ]]; then
+  log "checking the product accounts (certificates are not verified here)"
+  rc=0
+  VC_H="${PRODUCT_VC_HOST:-}" VC_U="${PRODUCT_VC_USER:-}" VC_P="${PRODUCT_VC_PASSWORD:-}" \
+  NSX_H="${PRODUCT_NSX_HOST:-}" NSX_U="${PRODUCT_NSX_USER:-}" NSX_P="${PRODUCT_NSX_PASSWORD:-}" \
+  OPS_H="${PRODUCT_OPS_HOST:-}" OPS_U="${PRODUCT_OPS_USER:-}" OPS_P="${PRODUCT_OPS_PASSWORD:-}" \
+    python3 deploy/ova/check_logins.py || rc=$?
+  if (( rc == 3 )); then
+    [[ "${YES:-0}" == 1 ]] && die "a product refused its account (above) -- nothing deployed. SKIP_LOGIN_CHECK=1 deploys anyway"
+    read -rp "Deploy with that account anyway? [y/N] " a
+    [[ "${a,,}" == y ]] || die "nothing deployed -- check the password (or whether the account is locked) and run this again"
+  fi
+fi
 
 urlenc() { python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1],safe=""))' "$1"; }
 TARGET="vi://$(urlenc "${VC_USER}"):$(urlenc "${VC_PASSWORD}")@${VC_SERVER}/${DATACENTER}/host/${CLUSTER}/"
@@ -76,12 +97,16 @@ out="$(probe "${DATACENTER}/host/")"
 grep -qiE 'login|password|aborted|incorrect user' <<<"${out}" && die "vCenter login failed (${VC_USER})"
 grep -q 'Locator does not refer' <<<"${out}" && die "no datacenter '${DATACENTER}'. Found: $(probe "" | completions | paste -sd' ')"
 found="$(completions <<<"${out}")"
+[[ -n "${found}" ]] || die "${VC_SERVER} listed no cluster in ${DATACENTER}: it did not answer, or ${VC_USER} sees none"
 grep -qxF "${CLUSTER}" <<<"${found}" || die "no cluster '${CLUSTER}' in ${DATACENTER}. Found: $(paste -sd' ' <<<"${found}") -> fix CLUSTER in ${CONF}"
 ok "cluster ${CLUSTER}"
 
 SRC_NET="$(ovftool --machineOutput "${OVA}" 2>/dev/null | awk '/<NetworkSection>/,/<\/NetworkSection>/' \
-           | sed -n 's/.*<Name>\(.*\)<\/Name>.*/\1/p' | head -1)"
-[[ -n "${SRC_NET}" ]] || SRC_NET="$(ovftool "${OVA}" 2>/dev/null | awk '/^Networks:/{f=1;next} f&&/Name:/{print $2; exit}')"
+           | sed -n 's/.*<Name>\(.*\)<\/Name>.*/\1/p' | sed -n 1p || true)"
+# OVF Tool 9.x answers --machineOutput without the NetworkSection. Read to the end: an awk that exits at the first name
+# breaks ovftool's pipe, and under pipefail the script ended here without a word (v1.1 with OVF Tool 9.1.2, 12-29).
+[[ -n "${SRC_NET}" ]] || SRC_NET="$(ovftool "${OVA}" 2>/dev/null \
+  | awk '/^Networks:/{f=1;next} f&&/^ *Name:/{sub(/^ *Name: */,""); sub(/ *$/,""); print; f=0}' || true)"
 [[ -n "${SRC_NET}" ]] || die "cannot read the network name inside ${OVA} (ovftool ${OVA})"
 
 b() { [[ "${1,,}" == true || "${1,,}" == yes || "$1" == 1 ]] && echo True || echo False; }
@@ -135,7 +160,8 @@ for _ in $(seq 1 $(( WAIT_SECS / 5 ))); do
 
   MCP endpoint : http://${HOST}:8080/mcp
   Token        : ssh root@${HOST} brcm-setup token
-  Next, once   : ssh root@${HOST} brcm-setup deploy-key   -> register in GitHub (Deploy keys)
+  Accounts     : ssh root@${HOST} brcm-setup check   -> every product should say "ok, logged in"
+  Private repo : ssh root@${HOST} brcm-setup deploy-key   -> only when updates come from a private repository
   Status       : ssh root@${HOST} brcm-setup status
 EOF
     exit 0

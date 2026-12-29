@@ -1616,6 +1616,206 @@ _NI_HERE = os.path.isdir(os.path.join(os.path.dirname(os.path.abspath(__file__))
 _needs_ni = unittest.skipUnless(_NI_HERE, "servers/ni-mcp is not in this tree")
 
 
+class AccountLab(Lab):
+    """The lab with an Operations and an NSX that take only the accounts given ({host: (user, password)})."""
+
+    def __init__(self, takes, vc_status=0, source=None, **kw):
+        super().__init__(**{"vc_versions": {"vc-m01.lab": "9.0.1.0"}, **kw})
+        self.takes, self.vc_status, self.source, self.tried = takes, vc_status, source, []
+
+    def __call__(self, request):
+        host, path = request.url.host, request.url.path
+        if path == "/suite-api/api/auth/token/release":
+            return httpx.Response(200)
+        if path == "/suite-api/api/auth/token/acquire":
+            body = json.loads(request.content)
+            got = (body["username"], body["password"])
+            self.tried.append((host, got[0]))
+            if self.source is not None and body.get("authSource", "") != self.source:
+                return httpx.Response(401)
+            return httpx.Response(200, json={"token": "t"}) if got == self.takes.get(host) else httpx.Response(401)
+        if path == "/api/v1/node/version":
+            got = tuple(base64.b64decode(request.headers["authorization"].split()[1]).decode().split(":", 1))
+            self.tried.append((host, got[0]))
+            return httpx.Response(200, json={}) if got == self.takes.get(host) else httpx.Response(403)
+        if self.vc_status and path == "/api/session" and request.method == "POST":
+            self.tried.append((host, "vc"))
+            return httpx.Response(self.vc_status)
+        return super().__call__(request)
+
+
+class TestVcfAccountsAreTriedBeforeSaving(Base):
+    """v1.1 on a new VM (12-29): a VCF was saved with an NSX password NSX refused, and nothing said so."""
+    OPS = ("ops-ro", SECRETS["OPS_PW"])
+    SSO = ("ro@vsphere.local", SECRETS["SSO_PW"])
+    OWN = ("admin", SECRETS["NSX_PW"])
+
+    def estate(self, ops=OPS, nsx=SSO, **kw):
+        return AccountLab({"ops.lab": ops, "nsx-m01.lab": nsx}, **kw)
+
+    def refused_and_unchanged(self, lab, *argv):
+        before = self.raw()
+        rc, _, err = self.run_wiz(*VCF9, *argv, lab=lab)
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.raw(), before)
+        self.assertIn("아무것도 바꾸지 않았습니다", err)
+        return err
+
+    def test_all_three_are_signed_in_to_once_and_said(self):
+        lab = self.estate()
+        rc, out, err = self.run_wiz(*VCF9, lab=lab)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("확인: VCF Operations ops.lab 로그인", out)
+        self.assertIn("확인: NSX nsx-m01.lab 로그인", out)
+        self.assertIn("VCF 9.x 와 맞습니다", out)
+        self.assertEqual(lab.tried, [("ops.lab", "ops-ro"), ("nsx-m01.lab", "ro@vsphere.local")])
+        self.assertEqual(lab.logins.count(self.SSO), 1)
+
+    def test_a_refused_operations_or_vcenter_saves_nothing(self):
+        err = self.refused_and_unchanged(self.estate(ops=("x", "y")))
+        self.assertIn("VCF Operations ops.lab 이(가) 계정 ops-ro 을(를) 거절했습니다(HTTP 401)", err)
+        lab = self.estate(vc_status=401)
+        err = self.refused_and_unchanged(lab)
+        self.assertIn("vCenter vc-m01.lab 이(가) 계정 ro@vsphere.local 을(를) 거절했습니다(HTTP 401)", err)
+        self.assertNotIn(("nsx-m01.lab", "ro@vsphere.local"), lab.tried)      # not one more attempt after the answer is known
+
+    def test_an_nsx_that_refuses_the_sso_account_names_its_own_flags(self):
+        lab = self.estate(nsx=self.OWN)
+        err = self.refused_and_unchanged(lab)
+        self.assertIn("NSX nsx-m01.lab 이(가) 계정 ro@vsphere.local 을(를) 거절했습니다(HTTP 403)", err)
+        self.assertIn("--nsx-user", err)
+        self.assertEqual([t for t in lab.tried if t[0] == "nsx-m01.lab"], [("nsx-m01.lab", "ro@vsphere.local")])
+
+    def test_vcf9_takes_an_nsx_account_of_its_own(self):
+        lab = self.estate(nsx=self.OWN)
+        rc, _, err = self.run_wiz(*VCF9, "--nsx-user", "admin", "--nsx-password-env", "NSX_PW", lab=lab)
+        self.assertEqual(rc, 0, err)
+        v = self.values()
+        self.assertEqual((v["NSX_USER"], v["NSX_PASSWORD"], v["VC_USER"], v["VC_PASSWORD"]), self.OWN + self.SSO)
+        self.assertEqual([t for t in lab.tried if t[0] == "nsx-m01.lab"], [("nsx-m01.lab", "admin")])
+
+    def script(self, *texts, nsx_pw=()):
+        return Script(texts=["1", "sddc-a.lab", "ops.lab", "ops-ro", "admin@local", "ro@vsphere.local", *texts],
+                      passwords=[SECRETS["OPS_PW"], SECRETS["SDDC_PW"], SECRETS["SSO_PW"], *nsx_pw])
+
+    def test_interactively_the_nsx_account_is_asked_once_the_sso_one_is_refused(self):
+        lab = self.estate(nsx=self.OWN)
+        script = self.script("admin", "", "n", nsx_pw=[SECRETS["NSX_PW"]])
+        rc, out, _ = self.run_wiz("add", script=script, interactive=True, lab=lab)
+        self.assertEqual(rc, 0, out)
+        v = self.values()
+        self.assertEqual((v["NSX_USER"], v["NSX_PASSWORD"], v["VC_USER"]), (*self.OWN, "ro@vsphere.local"))
+        self.assertEqual([t[1] for t in lab.tried if t[0] == "nsx-m01.lab"], ["ro@vsphere.local", "admin"])
+
+    def test_interactively_a_second_refusal_is_saved_only_when_said_so(self):
+        for answer, rc_want in (("n", 1), ("", 1), ("y", 0)):
+            with self.subTest(answer=answer):
+                shutil.copy(TEMPLATE, self.env)
+                before = self.raw()
+                script = self.script("admin", answer, "", "n", nsx_pw=["wrong-one"])
+                rc, _, _ = self.run_wiz("add", script=script, interactive=True, lab=self.estate(nsx=self.OWN))
+                self.assertEqual(rc, rc_want)
+                self.assertEqual(self.raw() == before, rc_want == 1)
+
+    def test_a_product_that_is_down_is_a_warning_and_no_verify_asks_nobody(self):
+        class Down(AccountLab):
+            def __call__(self, request):
+                if request.url.host in ("ops.lab", "nsx-m01.lab"):
+                    raise httpx.ConnectError("no route", request=request)
+                return super().__call__(request)
+        rc, _, err = self.run_wiz(*VCF9, lab=Down({}))
+        self.assertEqual(rc, 0)
+        self.assertIn("VCF Operations ops.lab 의 로그인을 확인하지 못했습니다", err)
+        self.assertIn("NSX nsx-m01.lab 의 로그인을 확인하지 못했습니다", err)
+        self.assertEqual(self.values()["NSX_HOST"], "nsx-m01.lab")
+        shutil.copy(TEMPLATE, self.env)
+        lab = self.estate(ops=("x", "y"), nsx=self.OWN)
+        self.assertEqual(self.run_wiz(*VCF9, "--no-verify", lab=lab)[0], 0)
+        self.assertEqual(lab.tried, [])
+
+    def test_an_operations_account_of_a_directory_is_tried_with_its_source(self):
+        # QA of #1265: the template names OPS_AUTH_SOURCE, API_AUTH_SOURCE is read first; without it a good AD account was refused.
+        for key in ("OPS_AUTH_SOURCE", "API_AUTH_SOURCE"):
+            with self.subTest(key=key):
+                shutil.copy(TEMPLATE, self.env)
+                self.seed(**{key: "AD"})
+                rc, _, err = self.run_wiz(*VCF9, lab=self.estate(source="AD"))
+                self.assertEqual(rc, 0, err)
+        shutil.copy(TEMPLATE, self.env)
+        self.assertIn("OPS_AUTH_SOURCE", self.refused_and_unchanged(self.estate(source="AD")))
+
+    def test_each_product_is_reached_with_its_own_tls_settings(self):
+        for seed, ops_, nsx in (({}, False, False), ({"OPS_VERIFY_SSL": "true"}, True, False), ({"NSX_VERIFY_SSL": "true"}, False, True),
+                                ({"OPS_VERIFY_SSL": "", "NSX_VERIFY_SSL": ""}, True, True),
+                                ({"API_VERIFY_SSL": "false", "OPS_VERIFY_SSL": "true"}, False, False),
+                                ({"API_VERIFY_SSL": "true"}, True, False)):
+            with self.subTest(seed=seed):
+                shutil.copy(TEMPLATE, self.env)
+                self.seed(**seed)
+                env = wiz.EnvFile(self.env)
+                self.assertEqual((bool(wiz._tls_for(env, "ops")), bool(wiz._tls_for(env, "nsx"))), (ops_, nsx))
+
+    def test_a_dry_run_signs_in_to_nothing(self):
+        lab = self.estate(ops=("x", "y"), nsx=self.OWN)
+        self.assertEqual(self.run_wiz(*VCF9, "--dry-run", lab=lab)[0], 0)
+        self.assertEqual((lab.tried, lab.seen), ([], []))
+        for argv in (("--type", "3", "--vc-host", "vc8.lab", "--vc-user", "ro", "--vc-password-env", "VC_PW"), VCF9[1:] + ("--vc-host", "vc-m01.lab")):
+            lab = self.estate(vc_status=401)
+            self.assertEqual(self.run_wiz("add", *argv, "--dry-run", lab=lab)[0], 0)
+            self.assertEqual((lab.tried, lab.seen), ([], []))
+
+    def test_a_vcenter_403_is_a_refusal_too(self):
+        self.assertIn("HTTP 403", self.refused_and_unchanged(self.estate(vc_status=403)))
+
+    def test_half_an_nsx_account_stops_before_anything_is_tried(self):
+        for half in (("--nsx-user", "admin"), ("--nsx-password-env", "NSX_PW")):
+            lab = self.estate(nsx=self.OWN)
+            before = self.raw()
+            rc, _, err = self.run_wiz(*VCF9, *half, lab=lab)
+            self.assertEqual((rc, lab.tried), (1, []))
+            self.assertIn("함께 주세요", err)
+            self.assertEqual(self.raw(), before)
+
+    def test_vcf5_with_a_refused_nsx_is_not_offered_the_sso_way(self):
+        vcf5 = ("add", "--type", "2", "--ops-host", "ops.lab", "--ops-user", "ops-ro", "--ops-password-env", "OPS_PW", "--sddc-host",
+                "sddc-a.lab", "--sddc-user", "a", "--sddc-password-env", "SDDC_PW", "--vc-user", "ro", "--vc-password-env", "VC_PW")
+        before = self.raw()
+        rc, _, err = self.run_wiz(*vcf5, lab=self.estate(nsx=self.OWN, sddc_version="5.2.0.0-1"))
+        self.assertEqual(rc, 1)
+        self.assertIn("NSX nsx-m01.lab", err)
+        self.assertNotIn("SSO", err)
+        self.assertEqual(self.raw(), before)
+
+    def test_a_swap_tries_the_new_vcfs_accounts_and_its_operations(self):
+        newer = tuple(x for x in NEWER if x != "--no-verify") + ("--swap-primary",)
+        more = ("--ops-host", "ops-b.lab", "--ops-user", "ops-ro", "--ops-password-env", "OPS_PW")
+        sso = ("sso9@vsphere.local", SECRETS["SSO_PW"])
+        versions = {"sddc_versions": VERSIONS, "vc_versions": {"vc-b01.lab": "9.0.1.0", "vc-m01.lab": "8.0.3.00400"}}
+
+        def lab(ops=self.OPS, nsx=sso):
+            return AccountLab({"ops-b.lab": ops, "nsx-m01.lab": nsx}, **versions)
+        self.assertEqual(self.run_wiz(*VCF5_PRIMARY, lab=Lab(sddc_versions=VERSIONS))[0], 0)
+        before = self.raw()
+        for refusing, said in ((lab(ops=("x", "y")), "VCF Operations ops-b.lab"), (lab(nsx=self.OWN), "NSX nsx-m01.lab")):
+            with self.subTest(said=said):
+                rc, _, err = self.run_wiz(*newer, *more, lab=refusing)
+                self.assertEqual(rc, 1)
+                self.assertIn(said, err)
+                self.assertEqual(self.raw(), before)
+        good = lab()
+        self.assertEqual(self.run_wiz(*newer, *more, lab=good)[0], 0)
+        self.assertEqual(good.tried, [("ops-b.lab", "ops-ro"), ("nsx-m01.lab", "sso9@vsphere.local")])
+        self.assertEqual(self.values()["OPS_HOST"], "ops-b.lab")
+
+    def test_a_refused_vsphere_is_not_saved_either(self):
+        before = self.raw()
+        rc, _, err = self.run_wiz("add", "--type", "3", "--vc-host", "vc8.lab", "--vc-user", "ro", "--vc-password-env", "VC_PW",
+                                  lab=AccountLab({}, vc_status=401))
+        self.assertEqual(rc, 1)
+        self.assertIn("vCenter vc8.lab", err)
+        self.assertEqual(self.raw(), before)
+
+
 class TestAviAndNi(Base):
     """brcm-setup infra add --type 5|6 (admin 12-01): Avi and Operations for Networks registered like a VCF --
     answers asked, password hidden, the sign-in tried before anything is written."""

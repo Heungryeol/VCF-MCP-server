@@ -902,6 +902,7 @@ class Check:
     user: str
     password: str = field(repr=False)
     kind: Kind = KINDS[0]
+    read: Optional[Tuple[str, str]] = None     # (version, why not) when it was read before the file was written
 
 
 def _legacy_slot(env: EnvFile, host: str, user: str, password: str, version: str) -> int:
@@ -958,7 +959,7 @@ def add(env: EnvFile, ask: Asker, io: IO, transport=None) -> List[Check]:
             if kind is None:
                 io.warn("1, 2, 3, 4, 5, 6 중 하나를 고르세요")
     io.say(f"[{kind.label}]")
-    return add_vcf(env, kind, ask, io, transport) if kind.vcf else add_vsphere(env, kind, ask, io)
+    return add_vcf(env, kind, ask, io, transport) if kind.vcf else add_vsphere(env, kind, ask, io, transport)
 
 
 # What makes the gateway mount Operations, Logs or NSX, or signs them in. A vSphere primary turns these off
@@ -988,7 +989,7 @@ def vvf_guidance(host: str, kind: Kind, what: str) -> str:
             f"이 vCenter 를 brcm-setup infra add --type {kind.number} --vc-host {host} 로 레거시로 더합니다")
 
 
-def add_vsphere(env: EnvFile, kind: Kind, ask: Asker, io: IO) -> List[Check]:
+def add_vsphere(env: EnvFile, kind: Kind, ask: Asker, io: IO, transport=None) -> List[Check]:
     fam = primary_family(env)
     host = ask.host("vCenter 주소", "--vc-host")
     if any(same(host, h) for h in known_hosts(env)):
@@ -1011,6 +1012,7 @@ def add_vsphere(env: EnvFile, kind: Kind, ask: Asker, io: IO) -> List[Check]:
         off = []
     user = ask.user("vCenter 읽기 전용 계정", "--vc-user")
     password = ask.password("vCenter 비밀번호", "--vc-password-env")
+    *_, read = try_accounts(env, ask, io, transport, kind, ("", "", ""), (host, user, password), ("", "", ""))
     if fam is None:
         set_vc_account(env, host, user, password)
         env.set("BRCM_PRIMARY_PLATFORM", "legacy")
@@ -1033,7 +1035,7 @@ def add_vsphere(env: EnvFile, kind: Kind, ask: Asker, io: IO) -> List[Check]:
         n = _legacy_slot(env, host, user, password, kind.key)
         io.say(f"주 인프라가 이미 있어 레거시 vCenter 로 추가합니다: FLEET_LEGACY_VCENTERS 자리 {n} "
                f"(계정 FLEET_LEGACY_{n}_USER/PASSWORD)")
-    return [Check(host, user, password, kind)]
+    return [Check(host, user, password, kind, read)]
 
 
 def _discovery(ask: Asker, io: IO, env: EnvFile, sddc: str, user: str, password: str, transport) -> Found:
@@ -1095,6 +1097,13 @@ def _relayout_guidance(old: str, fam: Optional[str], kind: Kind, sddc: str, env:
             "VC_* 를 빌려 쓰던 레거시가 있으면 그것에도 자기 계정을 먼저 적습니다.")
 
 
+def _nsx_pair(ask: Asker) -> None:
+    """Half an NSX account on the command line is a slip: --nsx-user alone tried admin with the SSO password (one of the
+    few attempts NSX allows), --nsx-password-env alone was dropped without a word. VCF 5 has always let the password go."""
+    if not ask.io.interactive and bool(ask.args.nsx_user) != bool(ask.args.nsx_password_env):
+        raise Abort("--nsx-user 와 --nsx-password-env 는 함께 주세요(둘 다 없으면 SSO 계정으로 NSX 에 로그인합니다)")
+
+
 def add_primary_vcf(env: EnvFile, kind: Kind, sddc: str, fam: Optional[str], ask: Asker, io: IO,
                     transport=None) -> List[Check]:
     a = ask.args
@@ -1112,6 +1121,7 @@ def add_primary_vcf(env: EnvFile, kind: Kind, sddc: str, fam: Optional[str], ask
         sddc_user = ask.user("SDDC Manager 계정 (읽기 권한이면 됨)", "--sddc-user")
         sddc_password = ask.password("SDDC Manager 비밀번호", "--sddc-password-env")
     if kind.key == "vcf-9":
+        _nsx_pair(ask)
         vc_user = ask.user("vCenter·NSX 로그인용 읽기 전용 SSO 계정", "--sso-user")
         vc_password = ask.password("SSO 계정 비밀번호", "--sso-password-env")
         nsx_user, nsx_password = vc_user, vc_password
@@ -1135,7 +1145,7 @@ def add_primary_vcf(env: EnvFile, kind: Kind, sddc: str, fam: Optional[str], ask
         nsx_host = PENDING
     elif not found.nsx:
         nsx_host = ask.host("관리 도메인 NSX 주소 (비우면 NSX 도구는 꺼짐)", "--nsx-host", optional=True)
-    if kind.key == "vcf-5" and nsx_host:
+    if nsx_host and (kind.key == "vcf-5" or a.nsx_user):
         nsx_user = ask.user("NSX 읽기 전용 계정", "--nsx-user", vc_user)
         nsx_password = ask.password("NSX 비밀번호", "--nsx-password-env", optional=True) or vc_password
     if not nsx_host:
@@ -1152,6 +1162,11 @@ def add_primary_vcf(env: EnvFile, kind: Kind, sddc: str, fam: Optional[str], ask
         else:
             # Moving the primary into a legacy place is no longer the wizard's (admin, 2026-11-17).
             raise Abort(_relayout_guidance(old, fam, kind, sddc, env))
+    read = None
+    if vc_host != PENDING:
+        nsx_user, nsx_password, read = try_accounts(env, ask, io, transport, kind, (ops_host, ops_user, ops_password),
+                                              (vc_host, vc_user, vc_password),
+                                              (nsx_host, nsx_user, nsx_password) if nsx_host else ("", "", ""))
     if ops(env, "HOST") and not same(host_of(ops(env, "HOST")) or "", ops_host):
         io.say(f"이미 있던 Operations({shown(ops(env, 'HOST'))})를 이 VCF 의 Operations({ops_host})로 바꿉니다.")
     _set_ops(env, io, ops_host, ops_user, ops_password)
@@ -1169,7 +1184,7 @@ def add_primary_vcf(env: EnvFile, kind: Kind, sddc: str, fam: Optional[str], ask
         # A vSphere registered first turned Logs off; VCF Operations brings it back (template default).
         env.set("LOGS_HOST", "auto")
     _vcf_hint(found, kind, io)
-    return [] if vc_host == PENDING else [Check(vc_host, vc_user, vc_password, kind)]
+    return [] if vc_host == PENDING else [Check(vc_host, vc_user, vc_password, kind, read)]
 
 
 def primary_generation(env: EnvFile, ask: Asker, transport=None) -> Tuple[Optional[int], str]:
@@ -1265,6 +1280,106 @@ def swap_plan(env: EnvFile, kind: Kind, sddc: str, found: Found, ask: Asker, tra
     return plan
 
 
+# ---------------------------------------------------------------- the sign-ins, before anything is saved
+# A VCF was saved after its SDDC Manager answered and only its vCenter was read afterwards: a wrong Operations or NSX
+# password showed at the first question (v1.1 on a new VM, 12-29). Avi and NI were tried first already (_sign_in).
+def _tls_for(env: EnvFile, what: str) -> Any:
+    """As the gateway reads them at start: Operations' through ops() (API_* first), NSX's from NSX_*."""
+    read = (lambda half: ops(env, half)) if what == "ops" else (lambda half: env.get(f"NSX_{half}"))
+    return fleet._tls_verify(_bool(read("VERIFY_SSL"), True), read("CA_BUNDLE"))
+
+
+async def _try_account(what: str, host: str, user: str, password: str, verify: Any, source: str, transport=None) -> int:
+    """The status Operations or NSX answered this account with. One attempt: NSX locks an account after a few."""
+    import httpx
+    async with httpx.AsyncClient(base_url=_base(host), verify=verify, timeout=TIMEOUT, transport=transport,
+                                 headers={"Accept": "application/json"}) as http:
+        if what == "ops":
+            body = {"username": user, "password": password}
+            if source:
+                body["authSource"] = source
+            r = await http.post("/suite-api/api/auth/token/acquire", json=body)
+            token = (r.json() or {}).get("token") if r.status_code == 200 else ""
+            if token:
+                await _quietly(http.post("/suite-api/api/auth/token/release",
+                                         headers={"Authorization": f"vRealizeOpsToken {token}"}))
+            return r.status_code
+        return (await http.get("/api/v1/node/version", auth=(user, password))).status_code
+
+
+async def _quietly(call) -> None:
+    try:
+        await call
+    except Exception:  # noqa: BLE001 - closing a session is a courtesy, its failure is not the account's
+        pass
+
+
+ACCOUNT_LABELS = {"ops": "VCF Operations", "vc": "vCenter", "nsx": "NSX"}
+
+
+def _refusal(what: str, host: str, user: str, status: int) -> str:
+    return (f"{ACCOUNT_LABELS[what]} {host} 이(가) 계정 {user} 을(를) 거절했습니다(HTTP {status}) -- 비밀번호가 틀렸거나, "
+            "계정이 잠겼거나, 권한이 없음" + (", 또는 AD·LDAP 계정인데 OPS_AUTH_SOURCE 가 비었거나 다름" if what == "ops" else ""))
+
+
+def refused(env: EnvFile, io: IO, what: str, host: str, user: str, password: str, transport=None) -> str:
+    """Why the product refused this account, or "". Not reached, or an answer that is neither yes nor no, is a warning
+    and not a refusal: the wizard may run where the product is down, and the gateway tries again at start."""
+    label = ACCOUNT_LABELS[what]
+    try:
+        status = asyncio.run(asyncio.wait_for(
+            _try_account(what, host, user, password, _tls_for(env, what), ops(env, "AUTH_SOURCE").strip(),
+                         transport), TIMEOUT * 2))
+    except Exception as exc:  # noqa: BLE001 - said, never a traceback
+        io.warn(f"{label} {host} 의 로그인을 확인하지 못했습니다({_why(exc, [password], TIMEOUT * 2)}) -- 나중에 brcm-setup check")
+        return ""
+    if status in (200, 201):
+        io.say(f"  확인: {label} {host} 로그인")
+        return ""
+    if status in (401, 403):
+        return _refusal(what, host, user, status)
+    io.warn(f"{label} {host} 의 로그인을 확인하지 못했습니다(HTTP {status}) -- 나중에 brcm-setup check")
+    return ""
+
+
+def _keep_refused(why: str, ask: Asker, io: IO) -> None:
+    if not (io.interactive and ask.ask_yes(why + " -- 그래도 저장할까요?", False)):
+        raise Abort(why + " -- 아무것도 바꾸지 않았습니다 (값을 고쳐 다시 add, 확인 없이 쓰려면 --no-verify)")
+
+
+def try_accounts(env: EnvFile, ask: Asker, io: IO, transport, kind: Kind, ops_: Tuple[str, str, str],
+                 vc: Tuple[str, str, str], nsx: Tuple[str, str, str]) -> Tuple[str, str, Optional[Tuple[str, str]]]:
+    """Sign in to each product that has a host; the NSX account to save, and what vCenter said (its version, or why
+    not) for verify(), so that it is signed in to once. VCF 9 asks one SSO account for vCenter and
+    NSX, and an NSX that does not take SSO accounts needs its own: asked here, once it refused that one."""
+    if ask.args.dry_run or ask.args.no_verify:
+        return nsx[1], nsx[2], None
+    io.say("로그인을 시험합니다 (아직 아무것도 쓰지 않았습니다) ...")
+    if ops_[0]:
+        why = refused(env, io, "ops", *ops_, transport)
+        if why:
+            _keep_refused(why, ask, io)
+    read = vcenter_version(*vc, env, transport)
+    status = re.search(r"로그인 HTTP (401|403)$", read[1])
+    if status:
+        _keep_refused(_refusal("vc", vc[0], vc[1], int(status.group(1))), ask, io)
+    host, user, password = nsx
+    if not host:
+        return user, password, read
+    why = refused(env, io, "nsx", host, user, password, transport)
+    if why and kind.key == "vcf-9" and not ask.args.nsx_user:
+        if not io.interactive:
+            raise Abort(why + " -- NSX 가 SSO 계정을 받지 않으면 NSX 계정을 --nsx-user·--nsx-password-env 로 주세요. 아무것도 바꾸지 않았습니다")
+        io.warn(why)
+        io.say("NSX 가 SSO 계정을 받지 않는 환경이면 NSX 의 계정(예: admin, audit)을 따로 적으세요.")
+        user = ask.user("NSX 읽기 전용 계정", "--nsx-user")
+        password = ask.password("NSX 비밀번호", "--nsx-password-env")
+        why = refused(env, io, "nsx", host, user, password, transport)
+    if why:
+        _keep_refused(why, ask, io)
+    return user, password, read
+
+
 def add_second_vcf(env: EnvFile, kind: Kind, sddc: str, ask: Asker, io: IO, transport=None) -> List[Check]:
     mounted_primary(env)
     io.say(f"주 인프라가 이미 있습니다(Operations: {shown(ops(env, 'HOST')) or '(없음)'}). Operations 는 하나만 씁니다 -- "
@@ -1292,7 +1407,7 @@ def add_second_vcf(env: EnvFile, kind: Kind, sddc: str, ask: Asker, io: IO, tran
     plan = swap_plan(env, kind, sddc, found, ask, transport, user, password)
     if plan.newer and not plan.why:
         if _confirm_swap(env, kind, sddc, found, plan, ask, io):
-            return _swap(env, kind, sddc, found, plan, user, password, asked, ask, io)
+            return _swap(env, kind, sddc, found, plan, user, password, asked, ask, io, transport)
         plan.why = "확인하지 않아 주 VCF 를 바꾸지 않았습니다(--swap-primary 또는 대화형으로 '예')"
     if found.error and not found.skipped:
         io.warn("주 VCF 의 SDDC Manager 인지 알 수 없어 추가 VCF 로 등록합니다 -- 기동 때도 같은 이유로 빠질 수 있습니다")
@@ -1338,11 +1453,12 @@ def _confirm_swap(env: EnvFile, kind: Kind, sddc: str, found: Found, plan: SwapP
 
 
 def _swap(env: EnvFile, kind: Kind, sddc: str, found: Found, plan: SwapPlan, user: str, password: str,
-          asked: bool, ask: Asker, io: IO) -> List[Check]:
+          asked: bool, ask: Asker, io: IO, transport=None) -> List[Check]:
     """VCF with VCF only: the new one takes the primary's keys, the old primary's SDDC Manager joins the
     fleet list. No legacy key is read or written (swap_plan refused while one borrows VC_*)."""
     a = ask.args
     if kind.key == "vcf-9":
+        _nsx_pair(ask)
         vc_user = ask.user("새 주 VCF 의 vCenter·NSX 로그인용 읽기 전용 SSO 계정", "--sso-user")
         vc_password = ask.password("SSO 계정 비밀번호", "--sso-password-env")
         nsx_user, nsx_password = vc_user, vc_password
@@ -1355,10 +1471,16 @@ def _swap(env: EnvFile, kind: Kind, sddc: str, found: Found, plan: SwapPlan, use
         vc_user = ask.user("vCenter 읽기 전용 계정", "--vc-user")
         vc_password = ask.password("vCenter 비밀번호", "--vc-password-env")
     nsx_host = ask.host("NSX 주소", "--nsx-host") if a.nsx_host else found.nsx
-    if kind.key == "vcf-5" and nsx_host:
+    if nsx_host and (kind.key == "vcf-5" or a.nsx_user):
         nsx_user = ask.user("NSX 읽기 전용 계정", "--nsx-user", vc_user)
         nsx_password = ask.password("NSX 비밀번호", "--nsx-password-env", optional=True) or vc_password
+    had = host_of(ops(env, "HOST")) or ""
     _swap_ops(env, plan, ask, io)
+    now = host_of(ops(env, "HOST")) or ""
+    nsx_user, nsx_password, read = try_accounts(
+        env, ask, io, transport, kind,
+        (now, ops(env, "USER"), ops(env, "PASSWORD")) if now and not same(now, had) else ("", "", ""),
+        (vc_host, vc_user, vc_password), (nsx_host, nsx_user, nsx_password) if nsx_host else ("", "", ""))
     items = places(env.get("FLEET_SDDC_MANAGERS"))
     have = next((n for n, x in enumerate(items, 1) if same(host_of(x) or "", plan.old_sddc)), 0)
     if have:
@@ -1390,7 +1512,7 @@ def _swap(env: EnvFile, kind: Kind, sddc: str, found: Found, plan: SwapPlan, use
     env.set("BRCM_PRIMARY_SDDC", sddc)
     io.say(f"주 VCF: {sddc} (vCenter {vc_host}) · 추가 VCF: {plan.old_sddc} (FLEET_SDDC_MANAGERS 자리 {have})")
     _vcf_hint(found, kind, io)
-    return [Check(vc_host, vc_user, vc_password, kind)]
+    return [Check(vc_host, vc_user, vc_password, kind, read)]
 
 
 def _swap_ops(env: EnvFile, plan: SwapPlan, ask: Asker, io: IO) -> None:
@@ -1437,7 +1559,7 @@ def _vcf_hint(found: Found, kind: Kind, io: IO) -> None:
 
 def verify(checks: List[Check], env: EnvFile, io: IO, transport=None) -> None:
     for c in checks:
-        version, why = vcenter_version(c.host, c.user, c.password, env, transport)
+        version, why = c.read or vcenter_version(c.host, c.user, c.password, env, transport)
         if why:
             io.warn(f"vCenter {c.host} 의 버전을 읽지 못했습니다({why}) -- 저장한 것은 그대로입니다. "
                     "계정·주소를 확인하려면 brcm-setup check")
@@ -1831,7 +1953,7 @@ def parser() -> argparse.ArgumentParser:
     a.add_argument("--ni-domain-type", metavar="LOCAL|LDAP")
     a.add_argument("--ni-domain-value")
     a.add_argument("--no-discover", action="store_true", help="SDDC Manager 에서 vCenter·NSX 주소를 읽지 않음")
-    a.add_argument("--no-verify", action="store_true", help="저장 뒤 vCenter 버전 확인(Avi·NI 는 저장 전 로그인 시험)을 건너뜀")
+    a.add_argument("--no-verify", action="store_true", help="저장 전 로그인 시험과 저장 뒤 vCenter 버전 확인을 건너뜀")
     a.add_argument("--swap-primary", action="store_true",
                    help="지금 주 VCF 보다 새로운 VCF 를 더할 때 그것을 주 VCF 로 바꾸고 지금 주 VCF 는 추가 VCF 로 (--yes 로는 바꾸지 않음). "
                         "--ops-host 를 함께 주면 Operations 도 새 VCF 의 것으로")
