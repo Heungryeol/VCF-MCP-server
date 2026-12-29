@@ -1,4 +1,6 @@
 """brcm-setup flow on the lab chat of 2026-10-16 (deploy/photon/flow.py)."""
+import contextlib
+import io
 import json
 import os
 import sys
@@ -285,6 +287,39 @@ class TestAOneTurnChatEndsAtItsOwnSave(unittest.TestCase):
         text = open(out, encoding="utf-8").read()
         self.assertIn("VKS 클러스터 상태 알려줘", text)
         self.assertNotIn("Supervisor 노드 상태", text)
+
+
+class TestAChatThatCannotBeRead(unittest.TestCase):
+    """--webui: a refused or reshaped chat used to be a traceback or "no user turns", which lab159 read as no flags."""
+
+    def run_flow(self, fetched, key="k"):
+        shown = io.StringIO()
+        fake = mock.Mock(side_effect=fetched) if isinstance(fetched, Exception) else mock.Mock(return_value=fetched)
+        with mock.patch.object(flow, "fetch_chat", fake), contextlib.redirect_stdout(shown), contextlib.redirect_stderr(shown):
+            try:
+                code = flow.main(["--webui", "https://w", "--key", key, "--chat", "c1"])
+            except SystemExit as exc:
+                code = exc.code
+        return code, shown.getvalue()
+
+    def test_the_reason_is_said_as_a_flag_without_the_servers_words(self):
+        import http.client
+        import urllib.error
+        for got, why in ((urllib.error.HTTPError("https://w/x", 401, "secret words", {}, None), "HTTP 401"),
+                         (ValueError("Expecting value: secret words"), "JSON 아님"),
+                         (urllib.error.URLError("secret words"), "연결 실패(URLError)"),
+                         (http.client.IncompleteRead(b"secret words"), "연결 실패(IncompleteRead)"),
+                         (None, "응답이 채팅 객체가 아님"), ({"id": "c1", "chat": {}}, "메시지 없음")):
+            with self.subTest(why=why):
+                code, shown = self.run_flow(got)
+                self.assertEqual(code, 1)
+                self.assertTrue(shown.startswith("UNREAD: 저장된 채팅을 읽지 못함 -- " + why), shown)
+                self.assertNotIn("secret words", shown)
+
+    def test_a_key_no_header_takes_is_not_shown(self):
+        code, shown = self.run_flow({}, key="sk-0123\r")
+        self.assertEqual(code, 2)
+        self.assertNotIn("sk-0123", shown)
 
 
 if __name__ == "__main__":

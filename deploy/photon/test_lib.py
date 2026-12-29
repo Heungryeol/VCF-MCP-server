@@ -11,6 +11,7 @@ against a stub venv whose pip fails where the case says.
 import os
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import textwrap
 import unittest
@@ -104,6 +105,27 @@ class TestPipInstallFailure(unittest.TestCase):
             'chown() { return 1; }; ensure_traversable() { return 0; }'))
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertIn("CALLER-SAW-FAILURE", r.stdout)
+
+    def test_restore_opens_the_files_even_when_pip_fails(self):
+        # 158, 2026-12-29: deployed under umask 077, pip died twice, and restore skipped fix_permissions --
+        # the service could not read the files the checkout had just written. The real restore and the real
+        # fix_permissions, with git, chown and systemctl stubbed.
+        text = open(os.path.join(HERE, "update.sh"), encoding="utf-8").read()
+        body = text[text.index("restore() {"):]
+        body = body[:body.index("\n}\n") + 3]
+        for fail in ("all", "editable", ""):
+            with self.subTest(pip=fail or "works"):
+                code = os.path.join(self.tmp, "backends.py")
+                with open(code, "w") as fh:
+                    fh.write("x = 1\n")
+                os.chmod(code, 0o600)
+                r = self.run_lib("restore", FAKE_PIP_FAIL=fail, BRCM_FORCE_PYSQLITE3="1", RESTORE=body, prelude=(
+                    'PREV=abc PREV_REF=main SERVICE=brcm-mcp; '
+                    'git() { :; }; chown() { :; }; ensure_traversable() { :; }; reload_lib() { :; }; sync_kb() { :; }; '
+                    'own_state() { :; }; wait_healthy() { :; }; '
+                    'systemctl() { echo "RESTARTED-WITH $(stat -c %a "$TMPD/backends.py")"; }; eval "$RESTORE"'))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("RESTARTED-WITH 640", r.stdout)
 
     # G-46 (#672): on 159 ledger.db was root 0600 and a cache directory had no owner x,
     # left by root runs (brcm-setup ask); the service could not open them.
@@ -437,6 +459,301 @@ class TestTargetSelection(unittest.TestCase):
 
 
 
+GIT_ENV = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
+               GIT_COMMITTER_EMAIL="t@t", GIT_CONFIG_GLOBAL="/dev/null")
+
+# Stands in for lib.sh in the copies of the airgap scripts below: the same names,
+# but root is not required and everything lives under the test's folder.
+FAKE_LIB = textwrap.dedent("""\
+    APP_DIR="${APP_DIR:-$FAKE_ROOT/app}"
+    DATA_DIR=$FAKE_ROOT/data
+    WHEELS=$DATA_DIR/wheels
+    SERVICE_USER=$(id -gn)
+    say()  { echo "==> $*"; }
+    warn() { echo "    WARNING: $*" >&2; }
+    die()  { echo "DIE: $*" >&2; exit 3; }
+    require_root() { :; }
+    """)
+
+
+def _run(cmd, **kw):
+    return subprocess.run(cmd, check=True, env=GIT_ENV, capture_output=True, text=True, **kw)
+
+
+@unittest.skipUnless(shutil.which("bash") and shutil.which("git") and shutil.which("sha256sum"),
+                     "needs bash, git and sha256sum")
+class TestUpdateFile(unittest.TestCase):
+    """brcm-setup update --file (deploy/airgap/apply-file.sh, 2026-11-30): a release's
+    update file is checked, unpacked inside the airgap folder and handed to the
+    apply-kit.sh it carries; nothing else is trusted."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        root = os.path.dirname(os.path.dirname(HERE))
+        # A copy of apply-file.sh next to the fake lib.sh, as ../photon/lib.sh.
+        for rel, text in (("deploy/airgap/apply-file.sh",
+                           open(os.path.join(root, "deploy/airgap/apply-file.sh"), encoding="utf-8").read()),
+                          ("deploy/photon/lib.sh", FAKE_LIB)):
+            path = os.path.join(self.tmp, "tools", rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+        self.apply_file = os.path.join(self.tmp, "tools", "deploy/airgap/apply-file.sh")
+        self.env = dict(GIT_ENV, FAKE_ROOT=self.tmp)
+        self.carry = os.path.join(self.tmp, "carry")
+        os.makedirs(self.carry)
+
+    def kit(self, top="brcm-mcp-update-9.9", extra=None, sha=True):
+        """A tar whose apply-kit.sh only says how it was called."""
+        src = os.path.join(self.tmp, "src")
+        shutil.rmtree(src, ignore_errors=True)
+        os.makedirs(os.path.join(src, top))
+        with open(os.path.join(src, top, "apply-kit.sh"), "w") as f:
+            f.write('#!/usr/bin/env bash\necho "APPLY-KIT $(basename "$(dirname "$0")") args=[$*]"\n')
+        os.chmod(os.path.join(src, top, "apply-kit.sh"), 0o755)
+        with open(os.path.join(src, top, "KIT-INFO"), "w") as f:
+            f.write("release: v9.9\n")
+        names = [top] + (extra or [])
+        tar = os.path.join(self.carry, top + ".tar")
+        _run(["tar", "-C", src, "-cf", tar] + names)
+        if sha:
+            _run(["bash", "-c", f'sha256sum "{os.path.basename(tar)}" > "{os.path.basename(tar)}.sha256"'],
+                 cwd=self.carry)
+        return tar
+
+    def apply(self, *args):
+        return subprocess.run(["bash", self.apply_file] + list(args), env=self.env,
+                              capture_output=True, text=True)
+
+    def test_a_renamed_file_is_checked_by_its_own_hash(self):
+        # Review P3-2: sha256sum -c checked the file the line names, not the one being applied.
+        tar = self.kit()
+        renamed = os.path.join(self.carry, "brcm-mcp-update-9.9 (1).tar")
+        os.rename(tar, renamed)
+        os.rename(tar + ".sha256", renamed + ".sha256")
+        r = self.apply(renamed)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("APPLY-KIT", r.stdout)
+
+    def test_a_checked_file_runs_the_apply_kit_it_carries_with_the_given_target(self):
+        r = self.apply(self.kit(), "main")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("matches brcm-mcp-update-9.9.tar.sha256", r.stdout)
+        self.assertIn("APPLY-KIT brcm-mcp-update-9.9 args=[main]", r.stdout)
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp, "data/airgap/brcm-mcp-update-9.9/KIT-INFO")))
+
+    def test_a_file_that_does_not_match_its_sha256_is_not_unpacked(self):
+        tar = self.kit()
+        with open(tar, "ab") as f:
+            f.write(b"\0" * 512)
+        r = self.apply(tar)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("does not match", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "data/airgap/brcm-mcp-update-9.9")))
+
+    def test_without_a_sha256_it_warns_and_goes_on(self):
+        r = self.apply(self.kit(sha=False))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("no brcm-mcp-update-9.9.tar.sha256", r.stderr)
+        self.assertIn("APPLY-KIT", r.stdout)
+
+    def test_a_path_outside_the_top_folder_is_refused(self):
+        os.makedirs(os.path.join(self.tmp, "src"), exist_ok=True)
+        with open(os.path.join(self.tmp, "stray"), "w") as f:
+            f.write("x")
+        tar = self.kit(extra=["../stray"])
+        r = self.apply(tar)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("paths outside", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "data/airgap")))
+
+    def test_a_bad_path_near_the_top_of_a_long_listing_is_refused(self):
+        # PR #1100 / SC2337: the check piped the listing into 'grep -q'. grep stops at
+        # the first hit, and on a listing longer than the pipe buffer printf then dies
+        # of SIGPIPE; under pipefail that 141 read as "no hit" and the tar was let in.
+        # A short tar (the test above) never shows it, so the bad name sits right
+        # after the top folder (line 1 must be it -- TOP is read from there) and
+        # 40,000 harmless names follow.
+        top = "brcm-mcp-update-9.9"
+        # "stray/x" has no "..": only the first check (names outside TOP) can refuse it, so a
+        # pipe put back there is caught too (#1100 QA r2 N-1).
+        for bad in ("../stray", top + "/../stray", "stray/x"):
+            with self.subTest(bad=bad):
+                tar = os.path.join(self.carry, top + ".tar")
+                with tarfile.open(tar, "w", format=tarfile.GNU_FORMAT) as t:
+                    for name in [top + "/apply-kit.sh", bad] + [f"{top}/f/{i:05d}" for i in range(40000)]:
+                        t.addfile(tarfile.TarInfo(name))
+                r = self.apply(tar)
+                self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+                self.assertIn("paths outside", r.stderr)
+                self.assertFalse(os.path.exists(os.path.join(self.tmp, "data/airgap")))
+
+    def test_a_tar_that_is_not_an_update_file_is_refused(self):
+        r = self.apply(self.kit(top="something-else"))
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("not an update file", r.stderr)
+
+    def test_a_missing_file_or_no_argument_is_refused(self):
+        self.assertIn("usage", self.apply().stderr)
+        self.assertIn("no file", self.apply(os.path.join(self.tmp, "nope.tar")).stderr)
+
+    def test_brcm_setup_hands_update_file_to_apply_file(self):
+        text = open(os.path.join(os.path.dirname(os.path.dirname(HERE)), "deploy/ova/guest/brcm-setup"),
+                    encoding="utf-8").read()
+        self.assertIn('"$APP_DIR/deploy/airgap/apply-file.sh" "$@"', text)
+
+
+@unittest.skipUnless(shutil.which("bash") and shutil.which("git") and os.geteuid() == 0,
+                     "needs bash, git and root (apply-kit.sh gives the kit to root)")
+class TestAReleaseKitDeploysItsTag(unittest.TestCase):
+    """A release update file names its tag in KIT-TARGET; apply-kit.sh deploys that tag
+    (fetched from the bundle) unless a branch is given, and a kit without one deploys main."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        root = os.path.dirname(os.path.dirname(HERE))
+        origin, self.app = os.path.join(self.tmp, "origin"), os.path.join(self.tmp, "app")
+        _run(["git", "init", "-q", "-b", "main", origin])
+        _run(["git", "-C", origin, "commit", "-q", "--allow-empty", "-m", "one"])
+        _run(["git", "clone", "-q", origin, self.app])
+        # The VM's update.sh: here it only says what it was asked to deploy and whether that resolves.
+        stub = os.path.join(self.app, "deploy/photon/update.sh")
+        os.makedirs(os.path.dirname(stub))
+        with open(stub, "w") as f:
+            f.write('#!/usr/bin/env bash\necho "UPDATE [$*] $(git -C "$APP_DIR" rev-parse --verify --quiet "$1^{commit}" >/dev/null && echo resolves)"\n')
+        os.chmod(stub, 0o755)
+        _run(["git", "-C", origin, "commit", "-q", "--allow-empty", "-m", "two"])
+        _run(["git", "-C", origin, "tag", "v9.9"])
+        self.kit = os.path.join(self.tmp, "data/airgap/brcm-mcp-update-9.9")
+        os.makedirs(os.path.join(self.kit, "wheels"))
+        _run(["git", "-C", origin, "bundle", "create", os.path.join(self.kit, "brcm-mcp.bundle"), "--all"])
+        shutil.copy(os.path.join(root, "deploy/airgap/apply-kit.sh"), self.kit)
+        with open(os.path.join(self.kit, "lib.sh"), "w") as f:
+            f.write(FAKE_LIB)
+        with open(os.path.join(self.kit, "KIT-INFO"), "w") as f:
+            f.write("release: v9.9\n")
+        self.env = dict(GIT_ENV, FAKE_ROOT=self.tmp, APP_DIR=self.app)
+
+    def apply(self, *args, target="v9.9"):
+        if target:
+            with open(os.path.join(self.kit, "KIT-TARGET"), "w") as f:
+                f.write(target + "\n")
+        elif os.path.exists(os.path.join(self.kit, "KIT-TARGET")):
+            os.remove(os.path.join(self.kit, "KIT-TARGET"))
+        _run(["bash", "-c", "find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS"],
+             cwd=self.kit)
+        return subprocess.run(["bash", os.path.join(self.kit, "apply-kit.sh")] + list(args), env=self.env,
+                              capture_output=True, text=True)
+
+    def test_the_kits_tag_is_deployed_and_resolves(self):
+        r = self.apply()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("UPDATE [v9.9] resolves", r.stdout)
+
+    def test_a_branch_given_wins_over_the_kits_tag(self):
+        r = self.apply("main")
+        self.assertIn("UPDATE [main]", r.stdout)
+
+    def test_a_kit_without_a_target_deploys_main_as_before(self):
+        r = self.apply(target=None)
+        self.assertIn("UPDATE [main]", r.stdout)
+
+    def test_options_go_to_update_sh_and_the_tag_stays_the_target(self):
+        # Review P2-2: "--file F --skip-tests" deployed main with --skip-tests read as the branch.
+        r = self.apply("--skip-tests")
+        self.assertIn("UPDATE [v9.9 --skip-tests] resolves", r.stdout)
+
+    def test_other_options_stop_before_anything_changes(self):
+        before = _run(["git", "-C", self.app, "remote", "get-url", "origin"]).stdout
+        for opt in ("--help", "--rollback"):
+            r = self.apply(opt)
+            self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+            self.assertNotIn("UPDATE", r.stdout)
+        self.assertEqual(_run(["git", "-C", self.app, "remote", "get-url", "origin"]).stdout, before)
+
+    def test_a_file_for_another_python_stops_before_anything_changes(self):
+        with open(os.path.join(self.kit, "KIT-PYTHON"), "w") as f:
+            f.write("2.7\n")
+        before = _run(["git", "-C", self.app, "remote", "get-url", "origin"]).stdout
+        r = self.apply()
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("Python 2.7", r.stderr)
+        self.assertNotIn("UPDATE", r.stdout)
+        self.assertEqual(_run(["git", "-C", self.app, "remote", "get-url", "origin"]).stdout, before)
+
+    def test_a_file_for_this_python_goes_on(self):
+        ver = subprocess.run(["python3", "-c", 'import sys; print("%d.%d" % sys.version_info[:2])'],
+                             capture_output=True, text=True, check=True).stdout.strip()
+        with open(os.path.join(self.kit, "KIT-PYTHON"), "w") as f:
+            f.write(ver + "\n")
+        self.assertIn("UPDATE [v9.9] resolves", self.apply().stdout)
+
+    def test_a_failed_update_puts_origin_and_the_package_source_back(self):
+        # Review P3-1: a refused or rolled-back update left an online VM fetching from the file.
+        stub = os.path.join(self.app, "deploy/photon/update.sh")
+        with open(stub, "w") as f:
+            f.write('#!/usr/bin/env bash\necho "UPDATE failing"; exit 1\n')
+        before = _run(["git", "-C", self.app, "remote", "get-url", "origin"]).stdout
+        r = self.apply()
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(_run(["git", "-C", self.app, "remote", "get-url", "origin"]).stdout, before)
+        self.assertFalse(os.path.lexists(os.path.join(self.tmp, "data/wheels")))
+
+    def test_a_successful_update_removes_older_kits(self):
+        old = os.path.join(self.tmp, "data/airgap/brcm-mcp-update-9.8")
+        os.makedirs(old)
+        r = self.apply()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse(os.path.exists(old))
+        self.assertTrue(os.path.isdir(self.kit))
+
+    def test_a_changed_file_in_the_kit_stops_it(self):
+        self.apply()   # writes SHA256SUMS
+        with open(os.path.join(self.kit, "KIT-INFO"), "a") as f:
+            f.write("tampered\n")
+        r = subprocess.run(["bash", os.path.join(self.kit, "apply-kit.sh")], env=self.env,
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertNotIn("UPDATE", r.stdout)
+
+
+class TestMakeUpdateRefusesWhatWouldBreakOnTheVm(unittest.TestCase):
+    """make-update.sh builds wheels for one OS and Python; made elsewhere they install
+    on the build PC and fail on the VM, offline, in the middle of an update."""
+
+    def setUp(self):
+        self.script = os.path.join(os.path.dirname(os.path.dirname(HERE)), "deploy/airgap/make-update.sh")
+
+    def run_it(self, *args, **env):
+        return subprocess.run(["bash", self.script] + list(args), env=dict(os.environ, **env),
+                              capture_output=True, text=True)
+
+    def test_a_tag_is_required(self):
+        r = self.run_it()
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("usage", r.stderr)
+
+    def test_it_runs_only_on_photon_5(self):
+        try:
+            osr = open("/etc/os-release", encoding="utf-8").read()
+        except OSError:
+            osr = ""
+        if 'ID=photon' in osr and 'VERSION_ID=5.0' in osr:
+            self.skipTest("this is Photon OS 5")
+        r = self.run_it("v0.0-none")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("Photon OS 5", r.stderr)
+
+    def test_a_tag_this_clone_does_not_have_is_refused(self):
+        # No fetch: these tests run offline inside update.sh (review P3-3).
+        r = self.run_it("v0.0-no-such-tag", BRCM_KIT_ANY_OS="1", BRCM_KIT_NO_FETCH="1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("no tag", r.stderr)
+
+
+
 class TestTheOvaImportsInTheVsphereClient(unittest.TestCase):
     """vSphere Client's "Deploy OVF Template" refuses an OVA with compressed disks
     (developer B, 2026-11-30); ovftool --compress makes exactly that kind."""
@@ -456,3 +773,102 @@ class TestTheOvaImportsInTheVsphereClient(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# The deploy's offline tests (lib.sh run_tests): a stub python that records each suite's start and end and
+# fails the suite named in FAKE_FAIL, so the lanes are checked without running the real suites.
+SUITE_PYTHON = textwrap.dedent("""\
+    #!/usr/bin/env bash
+    name=$(basename "$(dirname "$PWD")")
+    [[ $PWD == */deploy/photon ]] && name=ask
+    [[ $PWD == */gateway/tests ]] && name=gateway
+    echo "start $name $(date +%s.%N)" >> "$TRACE"
+    sleep "${FAKE_SLEEP:-0}"
+    echo "end $name $(date +%s.%N)" >> "$TRACE"
+    [[ $name != "${FAKE_FAIL:-}" ]]
+    """)
+
+SUITES = ["gateway", "vcenter-mcp", "nsx-mcp", "vcf-ops-mcp", "vcf-logs-mcp", "avi-mcp", "ni-mcp", "vdefend-mcp", "ask"]
+
+
+@unittest.skipUnless(shutil.which("bash"), "needs bash")
+class TestRunTestsLanes(unittest.TestCase):
+    """Two lanes when memory allows, one otherwise; every suite runs either way and any failure fails the deploy
+    (12-14, #1063: the offline tests were ~26 of a deploy's ~30 minutes on 159)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        for d in ["gateway/tests", "deploy/photon"] + [f"servers/{s}/tests" for s in SUITES[1:-1]]:
+            os.makedirs(os.path.join(self.tmp, d))
+        os.makedirs(os.path.join(self.tmp, "venv", "bin"))
+        py = os.path.join(self.tmp, "venv", "bin", "python")
+        with open(py, "w") as fh:
+            fh.write(SUITE_PYTHON)
+        os.chmod(py, 0o755)
+        self.trace = os.path.join(self.tmp, "trace")
+        # Two CPUs whatever runs this: it runs inside a deploy's own test step, on 1-vCPU boxes too (QA #1066 P1).
+        self.bin = os.path.join(self.tmp, "bin")
+        os.makedirs(self.bin)
+        with open(os.path.join(self.bin, "nproc"), "w") as fh:
+            fh.write("#!/usr/bin/env bash\necho 2\n")
+        os.chmod(os.path.join(self.bin, "nproc"), 0o755)
+
+    def run_tests(self, **env):
+        script = textwrap.dedent("""\
+            set -euo pipefail
+            source "$LIB"
+            VENV=$TMPD/venv APP_DIR=$TMPD
+            if ! run_tests; then echo "CALLER-SAW-FAILURE"; exit 3; fi
+            echo "CALLER-SAW-SUCCESS"
+            """)
+        # The switches the operator may have set for the deploy this runs in are not this test's (QA #1066 P1).
+        full = dict(os.environ, LIB=LIB, TMPD=self.tmp, TRACE=self.trace, BRCM_TEST_LOG_DIR=self.tmp,
+                    BRCM_TEST_PARALLEL="auto", PATH=self.bin + os.pathsep + os.environ["PATH"])
+        full.update(env)
+        done = subprocess.run(["bash", "-c", script], env=full, capture_output=True, text=True, timeout=60)
+        events = []
+        if os.path.exists(self.trace):
+            with open(self.trace) as fh:
+                lines = fh.read().splitlines()
+            for line in lines:
+                kind, name, when = line.split()
+                events.append((kind, name, float(when)))
+            os.remove(self.trace)
+        return done, events
+
+    def test_two_lanes_run_every_suite_at_the_same_time(self):
+        done, events = self.run_tests(BRCM_TEST_PARALLEL_MIN_MB="0", FAKE_SLEEP="0.3")
+        self.assertIn("CALLER-SAW-SUCCESS", done.stdout, done.stderr)
+        self.assertIn("two lanes", done.stdout)
+        self.assertEqual(sorted(n for k, n, _ in events if k == "end"), sorted(SUITES))
+        # Its logs stay in its own folder: this test runs during a real deploy's test step (12-14).
+        self.assertEqual(len([f for f in os.listdir(self.tmp) if f.startswith("brcm-test-")]), len(SUITES))
+        when = {(k, n): t for k, n, t in events}
+        # vCenter and Ops open their lanes and overlap; gateway waits for vCenter in its lane (with the real
+        # times, 367 s against Ops' 222 s, the two largest suites never overlap).
+        self.assertLess(when[("start", "vcf-ops-mcp")], when[("end", "vcenter-mcp")])
+        self.assertGreaterEqual(when[("start", "gateway")], when[("end", "vcenter-mcp")])
+
+    def test_one_lane_when_memory_is_short_or_it_is_turned_off(self):
+        one_cpu = os.path.join(self.tmp, "one")
+        os.makedirs(one_cpu)
+        with open(os.path.join(one_cpu, "nproc"), "w") as fh:
+            fh.write("#!/usr/bin/env bash\necho 1\n")
+        os.chmod(os.path.join(one_cpu, "nproc"), 0o755)
+        for env in ({"BRCM_TEST_PARALLEL_MIN_MB": "99999999"}, {"BRCM_TEST_PARALLEL": "off", "BRCM_TEST_PARALLEL_MIN_MB": "0"},
+                    {"BRCM_TEST_PARALLEL_MIN_MB": "0", "PATH": one_cpu + os.pathsep + os.environ["PATH"]}):
+            with self.subTest(env=env):
+                done, events = self.run_tests(**env)
+                self.assertIn("one lane", done.stdout)
+                self.assertIn("CALLER-SAW-SUCCESS", done.stdout)
+                self.assertEqual([n for k, n, _ in events if k == "start"], SUITES)
+
+    def test_a_failed_suite_fails_the_deploy_and_the_rest_still_run(self):
+        for env in ({"BRCM_TEST_PARALLEL_MIN_MB": "0"}, {"BRCM_TEST_PARALLEL": "off"}):
+            for fail in ("vcenter-mcp", "gateway", "vcf-ops-mcp", "nsx-mcp", "ask"):
+                with self.subTest(env=env, fail=fail):
+                    done, events = self.run_tests(FAKE_FAIL=fail, **env)
+                    self.assertIn("CALLER-SAW-FAILURE", done.stdout)
+                    self.assertIn(f"{fail} tests failed", done.stderr)
+                    self.assertEqual(sorted(n for k, n, _ in events if k == "end"), sorted(SUITES))

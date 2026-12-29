@@ -31,8 +31,10 @@ class TestRound7(unittest.TestCase):
                        ("지난 금요일 오후 vMotion 실패 있었어?", "금요일")):
             with self.subTest(q):
                 self.assertEqual(V.unread_period(q), f"요청 {day} → 읽지 못함 · 요청한 시각 범위는 읽지 못함")
-                self.assertTrue(self.first_line(q).startswith(
-                    f"지난 24시간(요청 {day} → 읽지 못함 · 요청한 시각 범위는 읽지 못함) 실패한 vMotion"), self.first_line(q)[:90])
+                # The day before yesterday is read since 12-22 (vmotion_tasks.said_span); only the time is left unread.
+                self.assertRegex(self.first_line(q), (
+                    rf"^지난 24시간\(요청 {day} → 읽지 못함 · 요청한 시각 범위는 읽지 못함\) 실패한 vMotion" if day == "금요일" else
+                    r"^그저께\(\d\d-\d\d; 요청한 시각 범위는 읽지 못함\) 실패한 vMotion"))
         # A day the window reads is not an unread one: only the time is said (the existing reading).
         self.assertEqual(V.unread_period("어제 저녁 vMotion 실패 있었어?"), "요청한 시각 범위는 읽지 못함")
 

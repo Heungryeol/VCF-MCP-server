@@ -5,6 +5,8 @@ FastMCP or a live vCenter; server.py is a thin registration layer on top.
 """
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import copy
 import json
 import os
@@ -12,7 +14,7 @@ import logging
 import ipaddress
 import re
 import time
-from typing import Tuple, Iterable, Any, Dict, List, Optional
+from typing import Tuple, Iterable, Any, Callable, Dict, FrozenSet, List, Optional, Set, Union
 
 from .config import Config
 from .approval import ApprovalBroker, APPROVED, DENIED, TIMEOUT
@@ -24,15 +26,15 @@ from .overview import (overview_table, COUNTED, IDENTIFIER_FILTERS, as_records, 
                        under_pressure, wants_datastore_pressure,
                        wants_overview)
 from .profile import PROFILE_EXTRAS, has_profile, shape as shape_profile
-from .vm_detail import (asks_disk_type, asks_vm_detail, english_name, follows_page,
-                        render as render_vm_detail)
+from .vm_detail import (SHORT_ASKS, asks_disk_type, asks_vm_detail, attribute_line, counts_by_value, english_name,
+                        follows_page, render as render_vm_detail, short_ask)
 from .kb import (NOT_FOUND, fresh, NOTE_NEAR, NOTE_DOC_END, EXTERNAL as KB_EXTERNAL,
                  KnowledgeBase, asks_best_practice_520, asks_document_inventory, asks_for_more, host_connection_hint,
                  tale_part_hint,
-                 sweep_beats_kb, wants_kb, _OUR_LABEL, _summary_target,
+                 sweep_beats_kb, wants_kb as _kb_wants, _OUR_LABEL, _summary_target,
                  _ERROR_PHRASE, asks_eos_without_product, asks_vsphere_eos, eos_version)
 from .roadmap import unsupported_topic, as_result as roadmap_result
-from . import tabledeco
+from . import asked_plainly, tabledeco
 from .kb import evc_hint, fold_blank_runs, VSPHERE_EOS_ALL, _END_OF_SUPPORT as _KB_END_OF_SUPPORT
 
 # The gateway's question for a where-is-the-log sentence asked of logs_query ("hostd 로그 위치"): a request that STARTS
@@ -271,6 +273,253 @@ def shown_license_key(value: Any) -> str:
     return license_field_mask(text) or mask_license_key(text)
 
 
+# The role word left out of a sentence that is answered by its address alone ("AD 10.0.0.2 VM 상태"): said in the first line.
+# (VMs read, those that did not say where they are or whether they are on) of the datastore or network sweep behind this answer.
+_SWEPT: "contextvars.ContextVar[Optional[Tuple[int, int]]]" = contextvars.ContextVar("vcenter_swept", default=None)
+# A name beside "유지보수 모드" that no host and no cluster has: the sentence is asked on as it was (ToolService._in_maintenance).
+_MODE_OF_ALL: "contextvars.ContextVar[bool]" = contextvars.ContextVar("vcenter_mode_of_all", default=False)
+# {(name, kind): what _place_of found} of the question being answered: two readers ask of one name, and a name that is nothing was read twice.
+def _more_may_be_there(unplaced: int, kind: str = "") -> str:
+    """Behind "VM 은 0대이고": with VMs that do not say where they are that is no "none"."""
+    return f"VM {unplaced}대는 {f'어느 {kind}' if kind else '어디'}에 있는지 읽지 못해, 더 있는지는 알 수 없습니다." if unplaced else ""
+
+
+class _Call:
+    """What belongs to one question while it is answered. It was held by the service, one for every question on this vCenter: a second question that
+    came in between put its own list's note on the first one's (review of 0b77d1c4)."""
+    __slots__ = ("place_was", "period_was", "cut_was", "list_was", "not_applied", "applied", "by_value", "no_vm", "no_cluster", "hosts_of", "picked", "joined_was", "both_hold", "gone", "of_which", "empty_pool", "unread", "going_on", "left_in", "pools_out", "pool_noted", "a_vm", "goes_on", "system_held")
+
+    def __init__(self) -> None:
+        self.pool_noted = False                            # whether the line already says that the pool of the sentence was not applied
+        self.system_held = False                           # whether the VMs without a GPU were cut by the guest OS as well
+        self.goes_on = False                              # a follow-up of the snapshots listed right before, which says nothing of whose
+        self.pools_out = ""                                # what is said of the pools that a table joined to the answer left out
+        self.a_vm = ""                                     # the VM the question names, where the name looks like a host's (_vm_called_like_a_host)
+        self.left_in: Tuple[str, ...] = ()                 # the names a list was asked to leave out, where it has nothing but templates and did not (_all_but)
+        self.going_on = False                              # whether the sentence being read is written here, for a follow-up of a table by version or pool
+        self.of_which = False                              # whether the sentence of the table by version or pool says which one, however many of the VMs are of it
+        self.empty_pool = ""                               # what is said where the pool it names has no VM in it (_no_vm_in_the_pool), of a table joined to the answer
+        self.unread = (0, 0, "", "")                       # of a table joined to the answer: _not_known
+        self.gone: Set[str] = set()                        # the names of the templates that a table left out
+        self.both_hold: Optional[Set[str]] = None          # the names a joined table left, where it cut the answer's rows
+        self.no_cluster = ""                               # the name in front of "호스트" that no cluster has (_hosts_of_a_cluster)
+        self.joined_was = ""                               # where the answer right before was "꺼진 것만" read of the table before it (_those_in_the_state): what that one was asked by
+        self.hosts_of: FrozenSet[str] = frozenset()        # the clusters of every host an answer is of: its table shows the first of them, and may have no such column
+        self.place_was, self.period_was, self.cut_was, self.list_was = None, None, "", None
+        self.not_applied: Tuple[Tuple[str, str], str] = (("", ""), "")
+        self.applied = vm_period.Applied()
+        self.by_value = False                              # whether the list on screen was cut by a value (vm_scope.of_a_value)
+        self.picked: Tuple[str, str] = ("", "")            # (the pool, the hardware version) that a table joined to the answer took its rows by
+        self.no_vm = ""                                    # a name in the question that is a place's and no VM's (_is_a_place)
+
+
+_CALL: "contextvars.ContextVar[Optional[_Call]]" = contextvars.ContextVar("vcenter_call", default=None)
+
+
+def _call() -> _Call:
+    """That of the question being answered; an empty one outside of any."""
+    return _CALL.get() or _Call()
+
+
+def _is_the_vm(name: str) -> bool:
+    """Whether the inventory has said that `name`, which looks like a host's, is a VM's."""
+    return bool(name) and name.lower() == _call().a_vm.lower()
+
+
+def _lists_any(result: Dict[str, Any]) -> bool:
+    """Whether the answer has anything that a condition was to choose: its rows, or the templates that it names where no VM is left. What was not applied is said of either."""
+    return bool(row_count(result.get("data")) or result.get("templates"))
+
+
+_NOT_CUT = re.compile(r"적용하지 않았습니다|고른 목록이 아닙니다|고른 수가 아닙니다|빼지 못한 이름|거르지 (?:못|않)")
+_NOT_APPLIED = re.compile(r"문장의 '([^']*)' 은\(는\) 조건으로 적용하지 않았습니다\.")
+
+
+def _without_what_was_picked(line: str) -> str:
+    """The creation dates' line without its note on what the joined table took its rows by: over the 56 of prod stood "'prod 리소스 풀' 은(는) … 적용하지 않았습니다".
+    Only where all of the noted words are that very value: with "production", "… 풀에 없는" or a second condition in them, the note is what is true of the rows."""
+    pool, version = _call().picked
+
+    def is_it(m: "re.Match[str]") -> bool:
+        return bool(pool and vm_scope.only_a_pool(m.group(1)).lower() == pool.lower() or version and vm_conditions.only_a_hardware_version(m.group(1)) == version)
+    return " ".join(_NOT_APPLIED.sub(lambda m: "" if is_it(m) else m.group(0), line).split())
+
+
+_PLACES_READ: "contextvars.ContextVar[Optional[Dict[Tuple[str, str], Any]]]" = contextvars.ContextVar("vcenter_places_read", default=None)
+_ROLE_LEFT: "contextvars.ContextVar[str]" = contextvars.ContextVar("vcenter_role_left", default="")
+# (attribute, the note naming the VM) while a short question is answered (ToolService.query): the answer's first line says the
+# attribute, and the note is measured with the rest under the cap.
+_SHORT_ASKED: "contextvars.ContextVar[Optional[Tuple[str, str]]]" = contextvars.ContextVar("vcenter_short_asked", default=None)
+_NO_PREVIOUS = {
+    "error": "no_previous_object",
+    "detail": ("the request points at an earlier object (\"이 호스트\", \"이 클러스터\") but the answers right before showed no single one "
+               "of that kind, or the platform sends no per-conversation header for the server to key on."),
+    "suggested_reply": "어떤 대상을 말씀하시는지 이름을 알려주세요.",
+    "next_step": "Look back through the conversation for the object the user means and pass its name in `name`."}
+_ASSUMED_VM = "직전에 다룬 {} 에 대한 질문으로 보고 답했습니다. 다른 대상이면 이름을 알려주세요."
+
+
+# The collection a fleet table is of (FleetQuery.kind_name -> the leaf names_the_collection knows): whether "VM 나머지" names
+# the fleet table on screen or the cut REST list it set aside (ToolService._named_rest_aside, #982 F-4).
+_FLEET_LEAF = {"VirtualMachine": "vm", "HostSystem": "host", "ClusterComputeResource": "cluster", "Datastore": "datastore",
+               "Network": "network", "ResourcePool": "resource-pool"}
+# What each fleet table shows, by the collections a list set aside can be of (_FLEET_LEAF): its rows' kind and the kinds
+# its rows name in a column -- "vm_tools" names each VM's host, "host_storage_paths" each path's datastore, "vm_placement"
+# the host and the cluster. After a table that shows the list's kind, "호스트 나머지" cannot tell that table's hosts from
+# the host list set aside: main's reading (ToolService._named_rest_aside). A column of counts is not a kind it shows
+# ("clusters" has how many hosts, not which, #1139 QA r1 Q-1), nor is a column every row leaves empty -- the answer drops
+# it (drop_empty_columns), and vCenter's login failures carry no host (#1148 QA r1 R1). Read off the rows, not the joins
+# (#1139 QA r1 Q-2: a join can be read only to count, and a column can come without a join); test_rest_aside_982 builds
+# every table from the demo vCenter and checks this against the columns its answer keeps.
+_FLEET_SHOWS: Dict[str, frozenset] = {
+    "host_vmk": frozenset({"host"}),
+    "clusters": frozenset({"cluster"}),
+    "vsan_cmmds": frozenset({"host", "cluster"}),
+    "vsan_fault_domains": frozenset({"host", "cluster"}),
+    "host_pnics": frozenset({"host"}),
+    "host_certs": frozenset({"host"}),
+    "host_storage_paths": frozenset({"host", "datastore"}),
+    "host_uplinks": frozenset({"host"}),
+    "host_hardware": frozenset({"host"}),
+    "vm_vgpu": frozenset({"vm", "host"}),
+    "vm_tools": frozenset({"vm", "host"}),
+    "vm_snapshots": frozenset({"vm"}),
+    "cluster_hosts": frozenset({"host", "cluster"}),
+    "host_builds": frozenset({"host", "cluster"}),
+    "login_failures": frozenset(),                  # no host on vCenter's login failures: the column is dropped
+    "vm_guest": frozenset({"vm"}),
+    "vm_guest_os": frozenset({"vm"}),
+    "vm_in_place": frozenset({"vm"}),
+    "vm_cleanup_review": frozenset({"vm"}),
+    "host_state": frozenset({"host"}),
+    "vm_placement": frozenset({"vm", "host", "cluster"}),
+    "vm_datastore": frozenset({"vm", "datastore"}),
+    "vm_storage": frozenset({"vm"}),
+    "vm_uptime": frozenset({"vm", "host"}),
+    "vm_created": frozenset({"vm"}),
+    "vm_templates": frozenset({"vm"}),
+    "vm_hardware_version": frozenset({"vm"}),
+    "vm_name_search": frozenset({"vm"}),
+    "vm_resource_pool": frozenset({"vm", "resource-pool"}),
+    "vm_network": frozenset({"vm", "network"}),
+    "dvs_list": frozenset(),
+    "dvportgroup_list": frozenset(),
+}
+
+
+# The continuations that take the set-aside list up (ToolService._named_rest_aside, #982 F-4): the whole sentence is the
+# collection's own word and the continuation, nothing else -- "VM 나머지 보여줘", "나머지 VM 보여줘", "가상 머신 목록 나머지",
+# "VM들 나머지 보여주세요", "show me the rest of the VMs". Not "VM 말고 나머지", "VM 나머지는 필요 없어", "가상 스위치 나머지",
+# "ks-vm-01 나머지", "꺼진 VM 나머지": a word around it may set the list aside, ask for another, or narrow it, and those keep
+# main's reading (#1129 QA r1 R1 -- the collection word anywhere in the sentence took them all). "가상"/"virtual" alone
+# is not a VM. An allow-list, as docs/KOREAN-PHRASING-CHECKLIST.md asks of a new answer.
+_REST_NOUNS = {
+    "vm": r"(?:vms?|가상\s*머신|virtual\s*machines?)",
+    "host": r"(?:호스트|esxi|hosts?)",
+    "datastore": r"(?:데이터\s*스토어|datastores?)",
+    "cluster": r"(?:클러스터|clusters?)",
+}
+# How the request ends, the checklist's form 3 taken at once and not a word at a time (#1129 QA r2 N1: "VM 나머지 좀 보여줘",
+# "…보여줄 수 있어?", "…보여 주실래요?" went on with nothing): 좀 before it, then 보여/알려 with 줘·주세요·줄래·주실래요·
+# 주시겠어요·줄 수 있어(요)·줄 수 있나요·줄 수 있을까(요)·주실 수 있어요/있나요/있을까요, or 줘·주세요 alone.
+_REST_ASK = (r"(?:좀\s*)?(?:(?:보여|알려)\s*(?:줘요?|주세요|줄래요?|주실래요|주시겠어요|"
+             r"줄\s*수\s*있(?:어요?|나요|을까요?)|주실\s*수\s*있(?:어요|나요|을까요))|줘요?|주세요)")
+# Words that only point back at the list on screen ("아까 VM 목록 나머지", as "아까 440685 나머지" of #1035 QA P3-1).
+_REST_BACK = r"(?:(?:아까|방금|앞서|이전에?)\s*(?:본|봤던|보던|보여\s*준|나온)?\s*)?"
+# Between the continuation word and the end: "나머지 다/더/전부/모두/목록 보여줘" (#1129 QA r2 N1).
+_REST_MORE = r"(?:\s*(?:다|더|전부|모두|목록|리스트))*"
+
+
+def _names_only_its_rest(request: str, leaf: str) -> bool:
+    """Whether the whole sentence is the continuation of the `leaf` list said with its word and nothing else (_REST_NOUNS),
+    and one vCenter reads as a continuation at all (turn_memory.asks_for_rest -- the paging this is asked from). Without
+    the second, "남은 VM 보여줘", "VM 더 줘" and "rest of the VMs" were taken here yet never asked: vCenter reads them as a
+    new VM list and answers its first page (#1129 QA r2 N2)."""
+    noun = _REST_NOUNS.get(leaf)
+    if not noun or not asks_for_rest(request or ""):
+        return False
+    text = (request or "").strip()
+    end = rf"\s*{_REST_ASK}?\s*[.?!~]*"
+    shapes = (
+        rf"{_REST_BACK}{noun}\s*(?:들)?\s*(?:목록|리스트|list)?\s*(?:의|도)?\s*(?:나머지|더)\s*(?:도|만|은|는|를|을)?"
+        rf"{_REST_MORE}{end}",
+        rf"{_REST_BACK}나머지\s*{noun}\s*(?:들)?\s*(?:목록|리스트)?\s*(?:도|를|을)?(?:\s*(?:다|전부|모두))*{end}",
+        rf"(?:(?:show|give|list)\s+(?:me\s+)?)?(?:the\s+rest\s+of\s+(?:the\s+)?{noun}(?:\s+list)?|(?:the\s+)?remaining\s+{noun})"
+        rf"(?:\s+please)?\s*[.?!]*",
+    )
+    return any(re.fullmatch(shape, text, re.I) for shape in shapes)
+
+
+# "vCenter 의 VM IP 목록", "vCenter 전체 VM 아이피": the VMs of the whole vCenter, said right after its name (#953 C-02).
+_VCENTER_VMS = re.compile(r"(?<![a-z])(?:v\s*center|vcsa)(?![a-z])\s*(?:의|에\s*있는|안의|에서)?\s*(?:모든|전체(?:\s*의)?)?\s*"
+                          r"(?:vms?(?![a-z])|가상\s*머신|게스트)", re.I)
+
+
+# What a guest table answers about one VM (#1141 QA R2): its state, its details, its address, name or OS, or which VM it is.
+# "10.9.9.9 VM 이벤트", "…설정", "…디스크", "…스냅샷", "…성능" ask what the guest table does not hold, and keep main's
+# "no object by that name" -- answered with the guest table, the question's subject was dropped.
+_GUEST_ASK = (r"(?:(?:전원\s*)?상태|정보|ip(?:\s*주소)?|아이피|주소|이름|host\s*name|호스트\s*네임|os|운영\s*체제|"
+              r"게스트(?:\s*(?:os|정보))?)")
+_GUEST_ASK_END = (r"(?:좀\s*)?(?:(?:알려|보여)\s*(?:줘요?|주세요|줄래요?|주실래요)|확인\s*(?:해\s*(?:줘|주세요))?|"
+                  r"봐\s*줘|뭐야|어때|어떻게\s*돼)")
+_GUEST_WHICH = r"(?:어디(?:야|에\s*있어)?|뭐야|누구야|찾아\s*(?:줘|주세요)|있어)"
+_GUEST_VM_WORD = r"(?:vms?|가상\s*머신)"
+
+
+def vm_address_sentence(request: str, name: str) -> str:
+    """The sentence asked again with its address as a VM's, or "" (#953 C-01, narrowed by #1141 QA R1·R2).
+
+    For a `name` no object has that is an address. **An allow-list of the whole sentence**, never a word inserted to make
+    one: the first version put "IP" before the address and let guest_ips_asked count that word as its own evidence, so
+    "10.0.0.21 에 있는 VM", "…에서 도는", "…위의", "VIP 10.0.0.40 VM", "NFS 10.0.0.50 마운트한 VM", "esx-10.0.0.21 의 VM"
+    became "no VM has that guest address" -- another machine's address read as a VM's (R1). Taken now: the address and the
+    VM word side by side and nothing before ("10.9.9.9 VM 상태", "VM 10.0.0.5 상태 알려줘", "10.0.0.5 가상머신"), then only
+    what the guest table answers (_GUEST_ASK, _GUEST_WHICH). A word before the address, a place, a role, a negation, or
+    any other subject keeps main's answer -- an address beside a word it does not know is not read as anyone's.
+    "AD 10.0.0.2 VM 상태" comes without its role word (plainask.role_before_address, #953 C-13)."""
+    given = re.sub(r"\s+", "", name or "")
+    text = (request or "").strip()
+    if not given or not GUEST_IP_ASKED.fullmatch(given):
+        return ""
+    addr = re.escape(given)
+    pair = rf"(?:{addr}\s*{_GUEST_VM_WORD}|{_GUEST_VM_WORD}\s*{addr})"
+    ask = (rf"(?:\s*(?:의|은|는|이|가)?\s*(?:{_GUEST_ASK}(?:\s*(?:은|는|이|가|을|를|좀))?(?:\s*{_GUEST_ASK_END})?"
+           rf"|{_GUEST_WHICH}|{_GUEST_ASK_END}))?")
+    m = re.fullmatch(rf"(?P<pair>{pair}){ask}\s*[?.!~]*", text, re.I)
+    # A power order on that VM ("10.0.0.5 VM 전원 꺼줘") too: the guest table answers it with the VM and the read-only
+    # line (_READ_ONLY_VM_POWER), where main said there was no such object.
+    m = m or re.fullmatch(rf"(?P<pair>{pair})\s*(?:{_VM_POWER_ORDER.pattern})\s*[?.!~]*", text, re.I)
+    if not m:
+        return ""
+    said = f"IP 가 {given} 인 VM {text[m.end('pair'):].strip()}".strip()
+    if not guest_ips_asked(said):                    # a name that is no address (999.9.9.9) counts for nothing
+        return ""
+    found = match_fleet_queries(said)
+    # The guest table must be the one that answers it: another sweep first would answer something else again.
+    return said if found and found[0].key == "vm_guest" else ""
+
+
+_OFF_CHIP = "꺼져 있는 VM만 보여줘"
+
+
+def _guest_block_chips(request: str, chips: List[str]) -> List[str]:
+    """The follow-ups of a VM list narrowed by a block or a range of addresses, with the powered-off offer kept to it.
+
+    Pressed under "IP 10.9.0.0/24 대역 VM", the stock "꺼져 있는 VM만 보여줘" listed every powered-off VM of the vCenter --
+    63 of them, the block forgotten (#953 C-03). For a block or a range it becomes the same offer inside it; when the
+    sentence already narrowed by power, the stock offer stays as main has it (taken out, the stock fills the place with it
+    again). One address keeps it too: "the powered-off VMs with 10.9.9.9" is that one VM again."""
+    said = guest_ips_said(request)
+    if not said.endswith("안에 있는") or _asks_a_power_filter(request) or _POWER_ON_OFF_SAID.search(request or ""):
+        return list(chips)
+    return [f"IP {said} VM 중 꺼진 VM만 보여줘" if q == _OFF_CHIP else q for q in chips]
+
+
+def _cert_days(days: Any) -> str:
+    """"12일", and "1일 미만" for 0: the count floors, so 0 is some hours left and "0일" read as none (#1074 QA P3-3)."""
+    return "1일 미만" if days == 0 else f"{days}일"
+
+
 def _license_expiry(day: str, today, evaluation: bool = False) -> Tuple[str, Optional[int]]:
     """("2026-12-15 (55일 남음)", 55) -- days counted on the user's calendar."""
     from datetime import date
@@ -286,6 +535,9 @@ def _license_expiry(day: str, today, evaluation: bool = False) -> Tuple[str, Opt
         return day, None
     if left < 0:
         return f"{day} (만료됨, {-left}일 지남)", left
+    if left == 0:
+        # The day itself: "0일 남음" read as a rounding; the operator needs "today" (lab evaluation, 2026-12-15).
+        return f"{day} (오늘 만료)", left
     return f"{day} ({left}일 남음)", left
 
 
@@ -446,36 +698,44 @@ from .topology import (CIRCLED_INDEX as _CIRCLED_INDEX,
                        asks_vsphere_topology, chart_result as topology_chart_result)
 from .handoff import Handoff
 from . import vmtopology
-from . import vmotion_tasks
+from . import ds_room
+from . import plainask, snapshot_ask
+from .pointing import KIND_WORD, MANY, OWNERS, SHOWN, after, cluster_hosts_asked, digest, host_of_asked, is_about, names_another, objects_of, one_of_the_vms, only_an_order, owner_named, owners_of, pointed, same, show, which_host, with_name, without_it
+from . import vmnamed
+from .objname import first_label
+from . import vmotion_tasks, weekuntil
 from .vmtopology import asks_vm_topology
 from .followup import asks_for_solution, solution_query, note_short_top, note_coming_date
 from .vsan import VSAN_NO_PAGING, VsanPrecheck, asks_for_precheck as asks_for_vsan_precheck
 from .vks_certs import (NO_PAGING as VKS_NO_PAGING, PRESENCE_MARK as VKS_PRESENCE_MARK, VksCertificates,
                         asks_vks_certificates)
-from . import host_info, physical, pnic_health
+from . import host_connection, host_info, host_ip, ip_owner, maintenance_state, manual_ask, physical, pnic_health
 
+OWN_ADDRESS_TTL = 600.0     # seconds the vCenter's own addresses are kept
+OWN_ADDRESS_RETRY = 60.0    # and that its name did not resolve
 LAST_QUESTION_TTL = 1800.0  # seconds a "해결 방법 KB 확인" follow-up may refer back
 from . import suggest
+from . import change_orders, subject_by, uplinks, vcf_eos, vm_age, vm_conditions, vm_counts, vm_dropped, vm_period, vm_scope
 from . import vcsa
 from .kb import name_is_the_sentence, VSPHERE_LIFECYCLE
-from .turn_memory import (COLLECTION_LEAVES, TurnMemory,
+from .turn_memory import (COLLECTION_LEAVES, CONTEXT_BOX, ContextBox, TurnMemory,
                           asks_about_everything, mentions_a_name,
                           asks_for_rest, is_pointer, name_in_sentence, points_back,
                           names_any_collection, names_the_collection, names_to_compare,
                           refines_a_list,
                           resolve_pointer)
-from .vim_client import asks_evc
+from .vim_client import _without_gpu_rows, asks_evc, host_state_unread
 from .vim_client import (vmk_mtu_mismatch, vmk_service_fell_back, vmk_odd_ones, vmk_split_portgroups, vmk_peers,
                          vmk_address, vmk_subnet, vmk_subnet_splits, vmk_subnet_peers,
                          vmk_labeler, vmk_fault_rows, vmk_mark_faults, VMK_ASKS_SUBNET,
-                         FLEET_QUERIES, VimClient, VimUnavailable,
-                         match_fleet_queries, AVAILABLE as VIM_AVAILABLE,
+                         FLEET_QUERIES, GUEST_IP_ASKED, VimClient, VimUnavailable, guest_ips_asked, guest_ips_invalid, guest_ips_said,
+                         match_fleet_queries, power_left_out, says_which, AVAILABLE as VIM_AVAILABLE,
                          login_headline, vsan_fd_counts, vsan_policy_verdicts, vsan_cmmds_by_cluster, NO_CLUSTER,
                          PATH_NO_NIC_NOTE, storage_path_chips, storage_path_headline, storage_path_names_in, storage_path_room,
                          storage_paths_by_name_alone, storage_paths_named, PATH_UNREAD,
                          cmmds_host_in_request, cmmds_cluster_in_request, cmmds_named_rows,
-                         uptime_wants_reboot, uptime_wants_recent, low_tools_sentence,
-                         tools_version_counts, host_build_mix, is_vcenter_row, switch_name_in_request, portgroup_name_in_request, name_needle,
+                         host_in_request, uptime_wants_reboot, uptime_wants_recent, low_tools_sentence,
+                         tools_version_counts, tools_unread, host_build_mix, is_vcenter_row, switch_name_in_request, portgroup_name_in_request, name_needle,
                          ASKS_WHOLE_STACK, tools_host_in_request, tools_host_filter, cluster_name_in_request,
                          policies_in_request, ASKS_POLICY_VMS)
 from .invoker import (infer_filters, Policy, PolicyError, ValidationError, build_request,
@@ -483,7 +743,7 @@ from .invoker import (infer_filters, Policy, PolicyError, ValidationError, build
 from .schema_utils import (MAX_DEPTH_CEILING, body_schema_of,
                            compact_parameter, describe_parameter,
                            example_from_schema, summarize_schema)
-from .spec_index import ApiIndex, singular
+from .spec_index import ApiIndex, a_sizing_table_unasked, only_its_state_matched, singular
 from .vc_client import (unmatched_fields, snap_select, compact_rows, drop_empty_columns,
                         enrich_rows, project, readable_rows, redact,
                         resolve_sort_key, sort_rows, summarize_certificates,
@@ -491,18 +751,200 @@ from .vc_client import (unmatched_fields, snap_select, compact_rows, drop_empty_
 
 log = logging.getLogger("vcenter_mcp.tools")
 
+from .kb import DOC_NEXT_TURN_ROOM  # noqa: E402  (re-exported: server.py and the gateway tests read it here)
+
+
+def doc_cap(config, result: Dict[str, Any]) -> int:
+    """The cap the lines added after a fit are measured by (#1048 QA P3-1): the follow-ups, the note's lines.
+
+    With VC_KB_RESPONSE_CHARS unset a document answer was fitted to the inventory cap less DOC_NEXT_TURN_ROOM, and these
+    lines, measured by the inventory cap, took the room back: there they are measured by that cap less the room.
+
+    Where the document cap is set apart, by the larger of the two -- the inventory cap, or the document's less the room.
+    They were measured by the inventory cap alone, which was the larger one until #1038 put it at 2,000 under a document
+    cap of 2,400: a page fitted to 2,359 then lost every follow-up past 2,000 characters, "나머지 보여줘" first, and the
+    lean server's starting questions took the place -- 28 of 103 documents that go on had such a page (#1048 post-merge
+    review P2, admin 12-13; test_doc_middle_page_chip). Under 2,800/2,400 the inventory cap is still the larger and these
+    lines keep it (a chip fewer otherwise -- test_chip_rest_section_552)."""
+    cap = int(getattr(config, "max_response_chars", 0) or 0)
+    if isinstance(result, dict) and result.get("source") == "kb" and cap:
+        doc = int(getattr(config, "kb_response_chars", 0) or 0)
+        cap = max(cap, doc - DOC_NEXT_TURN_ROOM) if doc else max(1, cap - DOC_NEXT_TURN_ROOM)
+    return cap
+
 
 # 프로필을 만들 때 원본을 읽어들이는 예산. 응답 캡과는 다른 값이다. 원본을
 # 캡에 맞춰 자르면 정리하기도 전에 알맹이가 사라진다.
 PROFILE_READ_BUDGET = 40_000
+# A list read to be counted, not shown: never cut (a vCenter returns at most a few thousand rows).
+WHOLE_READ_BUDGET = 10_000_000
 
 
 # Keys that help a model with room to think and cost one without. On a 4K
 # window the answer is written from whatever is left after the prompt and
 # the tool result, so every advisory sentence in the result is a sentence
 # the model cannot write back. Data stays; guidance goes.
+# "상위 3개" of the VMs and of no quantity ("메모리 상위 3개").
+_FIRST_FEW = re.compile(r"(?:^|(?<![a-z])vms?|가상\s*머신|목록|중(?:에서?)?)\s*상위\s*\d{1,3}\s*(?:개|대)", re.I)
+# What has a planned shutdown of its own: the vCenter appliance.
+_THE_APPLIANCE = re.compile(r"어플라이언스|appliance|v\s*center|브이센터|shut\s*-?down|셧다운|종료|vcsa|재부팅|reboot", re.I)
 # VM sub-resource words a sentence can carry with no VM name at all.
 _VM_SUBRESOURCE = re.compile(r"디스크|스냅샷|snapshot|\bnics?\b|네트워크 어댑터|vmware tools|\btools\b|게스트|guest|cd-?rom|cdrom|전원 상태|power state", re.I)
+
+# An order to switch a VM, as against the filter words "꺼진"·"켜진" (power_filter): "꺼줘", "전원 켜 주세요", "종료해줘",
+# "재부팅 시켜줘". Not "꺼주지 마".
+_VM_POWER_ORDER = re.compile(r"(?:전원\s*(?:을|좀)?\s*)?(?:(?:꺼|켜)\s*(?:줘|주세요|주실|줄래|줄\s*수|버려|라(?![가-힣]))|"
+                             r"(?:끄|종료|재부팅|재시작|리부팅|셧다운|(?<![a-z])(?:shutdown|off|on))\s*(?:해|시켜|하)\s*(?:줘|주세요|주실|줄래|줄\s*수|라(?![가-힣])))|"
+                             r"\b(?:power\s*(?:off|on)|shut\s*down|reboot|restart)\s+(?:the\s+|that\s+|this\s+)?vm\b", re.I)
+# The order as the sentence's own act, for the line below: _VM_POWER_ORDER is found inside "꺼줘도 되는 VM 목록", "power on VM
+# list" and "how to restart vm" too, which ask for a list or a how-to (#1153 QA P3-1). Korean ends its clause with the
+# order; English opens with it and names the VM by "the" -- "power off vm" alone is as well the VMs that are off -- or is
+# nothing but the order. Any other sentence gets no line, as on main.
+_ORDER_ENDS = re.compile(r"\s*(?:요|래요?|(?:수\s*)?있(?:어|나|을까|습니까|는지)요?|겠\S*|줘|줄래)?\s*(?:$|[.!?~,;]|그리고)")
+_ORDER_OPENS = re.compile(r"\s*(?:please\s+|(?:can|could|would|will)\s+you\s+(?:please\s+)?)?(?:"
+                          r"(?:power\s*(?:off|on)|shut\s*down|reboot|restart)\s+(?:the|that|this)\s+vm|(?:shut\s*down|reboot|restart)\s+vm)"
+                          r"(?:\s+(?:please|now|[\w.-]*\d[\w.-]*))*\s*[.!?]*\s*", re.I)
+
+
+# What a Korean order switches is said right before it. An allow-list (QA of #1172, P3): the machines, a word that points at
+# them, a name ("web-01"), or a clause before the order ("스냅샷 찍고 꺼줘"). It only chooses the words of the line: any other order
+# ("DRS 꺼줘", "Tools 재시작해줘", and one this does not follow, "VM 순서대로 꺼줘") is told that nothing was changed (order_refused).
+# How an order is to be carried out, which says nothing of what it switches: "bvx-testvm01 강제 종료해줘", "지금 바로 재부팅해줘".
+_ORDER_HOW = r"(?:좀|다시|지금|바로|당장|빨리|얼른|즉시|그냥|한\s*번(?:에)?|강제(?:로)?)"
+_ORDER_FILL = re.compile(r"(?:^|\s+)(?:" + _ORDER_HOW + r"|전부|모두|다|싹|같이|모든|전체|전원|\d+\s*(?:대|개))"
+                         r"(?:을|를|만|도|은|는)?$")
+_ORDERED_MACHINE = re.compile(r"(?:^|.*(?:(?<![a-z])(?:vm|host)s?|가상\s*머신|머신|서버|호스트|(?:^|\s)(?:이|그|저)?(?:것|거|애|얘|놈)))(?:들)?"
+                              r"\s*(?:을|를|만|도|은|는)?$|.*(?:고|서|뒤에?|후에?|[,.!?;])$", re.I | re.S)
+_ORDERED_NAME = re.compile(r"(?:^|.*[\s'\"“‘])(?!(?:vmnic|vmk|vmhba|eth|nic|kb)-?\d)[a-z0-9](?:[\w.-]*[\d-][\w.-]*)['\"”’]?\s*(?:을|를|만|도|은|는)?$",
+                           re.I | re.S)
+
+
+def _switches_a_machine(before: str, name: str = "") -> bool:
+    """Whether what stands before the order's verb is a VM or a host, or nothing at all (the object is the call's `name`)."""
+    before = before.rstrip()[-120:]                  # what stands right before it is enough, however long the sentence
+    while (cut := _ORDER_FILL.sub("", before).rstrip()) != before:
+        before = cut
+    if name and re.search(re.escape(name.strip()) + r"\s*(?:을|를|만|도|은|는)?$", before, re.I):
+        return True
+    return bool(_ORDERED_MACHINE.match(before) or _ORDERED_NAME.match(before))
+
+
+def _says_an_order(request: str) -> List["re.Match[str]"]:
+    """The Korean power orders the sentence ends a clause with, whatever they switch."""
+    text = request or ""
+    return [m for m in _VM_POWER_ORDER.finditer(text) if re.search(r"[가-힣]", m.group(0)) and _ORDER_ENDS.match(text, m.end())]
+
+
+def wants_kb(request: str) -> bool:
+    """kb.wants_kb, but for "안 켜진 VM 목록", whose "안 켜" is a symptom's word there. Here and not in kb.py, which is one file with NSX's."""
+    return (_kb_wants(request) or manual_ask.asks(request)) and not vm_conditions.lists_vms_by_power(request or "")
+
+
+def order_refused(request: str, name: str = "", vm: bool = True) -> str:
+    """The line a sentence that orders something switched gets in front of its answer, or "" when it is no order.
+
+    No order goes without a line: a list alone under "VM 강제로 꺼줘" reads as done (QA of #1172, F3 -- the line was given up
+    wherever the word before the verb was not a machine). What was ordered decides only which line: a VM's or a host's power
+    where that is certain, else that nothing was changed, which is true of any order -- one to delete, create or alter
+    something as well (#1214, change_orders). `vm`: the answer is about VMs."""
+    if orders_the_power_of(request, name):
+        return _READ_ONLY_VM_POWER_ONLY if vm else _READ_ONLY_POWER
+    return _READ_ONLY_ANY if _says_an_order(request) or change_orders.ordered(request, name) else ""
+
+
+def orders_vm_power(request: str, name: str = "") -> bool:
+    """Whether the sentence orders a VM switched ("전원 on 인 VM 전부 꺼줘", "power off the vm"), not only carries the words, nor
+    orders something else switched ("DRS 꺼줘"). `name`: the object the call names, for a name with no digit or hyphen."""
+    text = request or ""
+    return bool(_ORDER_OPENS.fullmatch(text) or any(_switches_a_machine(text[:m.start()], name) for m in _says_an_order(text)))
+
+
+# The same order in English with the VM's own name: "power off bvx-testvm01".
+_ORDER_OF_A_NAME = (r"\s*(?:please\s+|(?:can|could|would|will)\s+you\s+(?:please\s+)?)?(?:(?:power|turn|switch)\s*(?:off|on)|shut\s*down|reboot|restart)"
+                    r"\s+(?:(?:the|that|this)\s+)?(?:vm\s+)?%s(?:\s+(?:vm|host))?(?:\s+(?:please|now))*\s*[.!?]*\s*")
+# The name where the call gives none ("power off bvx-testvm01 vm"): a letter first and a digit in it, so that a word of a list or
+# of a how-to is none ("power off vm list", "restart vcenter services", "power on-demand"), nor a NIC or a disk controller.
+_NAMED_IN_ORDER = re.compile(_ORDER_OF_A_NAME % r"(?P<who>(?!(?:vmnic|vmk|vmhba|eth|nic|kb)-?\d)(?=[\w.-]*\d)[a-z][\w.-]*\w)", re.I)
+# "power off bvx-mcp vm" (159, 12-23): a dash and no digit, so it counts only beside the word vm or behind a verb of power, and
+# not as the state itself ("power off powered-on vm").
+_NAMED_WITH_A_DASH = re.compile(_ORDER_OF_A_NAME % r"(?P<who>(?!(?:powered|turned|switched|shut|non|all|on|off|auto|re)-)[a-z][a-z0-9_]*(?:-[a-z0-9_]+)+)", re.I)
+
+
+def orders_the_power_of(request: str, name: str) -> bool:
+    """orders_vm_power, or the English order that names the object ("power off web-01" with name=web-01)."""
+    return orders_vm_power(request, name) or bool(_name_in_english(request, name))
+
+
+def _name_in_english(request: str, name: str = "") -> str:
+    """The object an English order names: `name` where the call gives it, else what stands in its place; "" when it is no such order."""
+    if name:
+        return name.strip() if re.fullmatch(_ORDER_OF_A_NAME % re.escape(name.strip()), request or "", re.I) else ""
+    found = _NAMED_IN_ORDER.fullmatch(request or "") or _NAMED_WITH_A_DASH.fullmatch(request or "")
+    if found and found.re is _NAMED_WITH_A_DASH and re.match(r"\W*(?:\w+\W+){0,4}?restart", request or "", re.I) \
+            and not re.search(r"(?<![a-z-])vm(?![a-z-])", request or "", re.I):
+        return ""                                          # "restart auto-deploy", "restart vsphere-ui": a service
+    return found.group("who") if found else ""
+
+
+def ordered_name(request: str, name: str = "") -> str:
+    """The one object an order names when the sentence says nothing else ("bvx-testvm01 재부팅해줘", "web-01 VM 좀 꺼줘", "꺼줘" with
+    `name`), or "": "esx08 SSH 서비스 재시작해줘" is no order to switch esx08."""
+    named = _name_in_english(request, name)
+    if named:
+        return named
+    order = _VM_POWER_ORDER.search(request or "")
+    if not order or not orders_vm_power(request, name):
+        return ""
+    before = request[:order.start()]
+    who = name.strip() if name else ""
+    if who:
+        before = re.sub(re.escape(who), " ", before, count=1, flags=re.I)
+    else:
+        found = re.match(r"\s*([A-Za-z0-9][\w.-]*[\d-][\w.-]*)", before)
+        if not found:
+            return ""
+        who, before = found.group(1), before[found.end():]
+    return who if re.fullmatch(r"\s*(?:(?:이|그|저)\s*)?(?:vm|가상\s*머신|호스트)?\s*(?:을|를|도)?\s*(?:" + _ORDER_HOW + r"\s*)*", before, re.I) else ""
+
+
+# "전원 꺼" of an order or of an order not to ("VM 전원 꺼줘", "VM 전원 꺼주지 마").
+_ORDER_STEM = re.compile(r"전원\s*(?:을|를|좀|도|은)?\s*(?:꺼|켜)\s*(?=줘|주|줄|버려|라(?![가-힣])|지\s*(?:는\s*)?(?:마|말))")
+_ORDER_NOT_TO = re.compile(r"(?:꺼|켜)\s*(?:주)?지\s*(?:는\s*)?(?:마|말)")
+
+
+def _without_the_order(request: str) -> str:
+    """The sentence without the order's "전원 꺼", which power_filter reads as "the ones that are off": "VM 전원 꺼줘" was
+    answered with the 63 VMs already off (#1153 QA P3-1). "전원 꺼진 VM", "전원 꺼져 있는 VM" are no order and stay."""
+    if _ORDER_OPENS.fullmatch(request) or _says_an_order(request) or _ORDER_NOT_TO.search(request):
+        return _ORDER_STEM.sub(" ", request)
+    return request
+
+
+_HOW_MANY_HOSTS = re.compile(r"\s*how\s+many\s+(?:esxi?\s+)?hosts(?:\s+(?:are\s+there|do\s+(?:we|i)\s+have))?\s*[?.!]*\s*", re.I)
+_READ_ONLY_VM_POWER = "이 서버는 읽기 전용이라 VM 전원을 켜거나 끄지 않습니다 — 해당 VM 만 보여 드립니다."
+# The same refusal where no single VM was found by its address: a list of VMs ("전원 on 인 VM 전부 꺼줘", "…을 off 해줘") or
+# an address no VM has ("10.9.9.9 VM 전원 꺼줘"). Without it the answer was the list, or "찾지 못했습니다", and nothing said
+# the order was not carried out -- read as done, or as failed for want of the VM (#953 C-15, C-18). The answer stays a read:
+# the approved power tool of docs/WRITE-OPS-20261204.md is a tool of its own, and this one never switches a VM.
+_READ_ONLY_VM_POWER_ONLY = "이 서버는 읽기 전용이라 VM 전원을 켜거나 끄지 않습니다."
+# For one object that is no VM, or that was not found out to be one ("esx08 재부팅해줘").
+_READ_ONLY_POWER = "이 서버는 읽기 전용이라 전원을 켜거나 끄지 않습니다."
+# For an order whose object is another thing, or not made out ("rainbow-cluster DRS 꺼줘", "VM 강제로 꺼줘").
+_READ_ONLY_ANY = "이 서버는 읽기 전용이라 아무것도 바꾸지 않습니다."
+_POWER_STATE_SAID = {"poweredon": "켜짐", "poweredoff": "꺼짐", "suspended": "일시 중지"}
+
+
+def _power_line(result: Dict[str, Any]) -> str:
+    """"bvx-mcp 의 지금 전원 상태: 켜짐(POWERED_ON).": the first line of a VM's own power read, which is one value and no list --
+    "bvx-mcp 전원 상태만 알려줘" went out as {"state": "POWERED_ON"} without a sentence (158, 12-28).
+    "지금" always: "bvx-mcp 어제 전원 상태" is answered from the same read, and no list of time words holds them all."""
+    data, used = result.get("data"), result.get("used") or {}
+    if not isinstance(data, dict) or set(data) != {"state"} or not result.get("ok") or not result.get("resolved_name") \
+            or not str(used.get("op_id") or "").startswith("get_api_vcenter_vm"):
+        return ""
+    word = _POWER_STATE_SAID.get(str(data["state"]).lower().replace("_", ""), "")
+    return f"{result['resolved_name']} 의 지금 전원 상태: {word}({data['state']})." if word else ""
+
 
 _ADVISORY_KEYS = ("refine_hint", "available_filters", "display_hint", "read",
                   "used_detail", "sort_not_applied", "matched_by", "counts",
@@ -516,9 +958,11 @@ _SUPERLATIVE_ASC = ("가장 작", "가장 적", "가장 낮", "가장 가벼", "
                     "제일 작", "제일 적", "제일 낮", "제일 부족", "최소", "하위",
                     "smallest", "least", "lowest", "fewest", "bottom ")
 # A count stands on its own: the digits of a name ("esx09 VM 목록" read as
-# 9 VMs, QA #14 M2) are not one.
+# 9 VMs, QA #14 M2) are not one. Neither are the digits of an address: the prefix of "10.0.0.0/24 대역" (대역, a block,
+# begins with 대) and the last octet of "IP 10.0.0.5 VM" were read as 24 and 5 rows -- "… 이름순 상위 5개" answered with
+# 24 and "꺼진 것 5개만" with 24 (#1077). Hence "." and "/" before the digits, and 대 not followed by 역.
 _COUNT_IN_SENTENCE = re.compile(
-    r"(?:상위|하위|top|bottom)\s*(\d{1,3})|(?<![A-Za-z0-9_-])(\d{1,3})\s*(?:개|대|건|곳|vms?\b|hosts?\b)",
+    r"(?:상위|하위|top|bottom)\s*(\d{1,3})|(?<![A-Za-z0-9_./-])(\d{1,3})\s*(?:개(?!월)|대(?!역)|건|곳|vms?\b|hosts?\b)",
     re.IGNORECASE)
 
 
@@ -687,10 +1131,12 @@ def infer_sort_top(request: str, sort: str, top: int) -> Tuple[str, int]:
     if not (desc or asc or order_asc or order_desc):
         # "VM 목록 10개": no ordering asked, but a count is -- that is the
         # page size. Without it the answer was however many rows fit.
-        if not top:
-            for found in _COUNT_IN_SENTENCE.finditer(request or ""):
+        # "VM 이 총 134대 맞아?" (#1137): a number to confirm, not the rows to show.
+        if not top and not vm_counts.asks_if_right(request):
+            counted = vm_conditions.without_hardware_version(vm_counts.without_system(request))
+            for found in _COUNT_IN_SENTENCE.finditer(counted):
                 # "CPU 4개 이상" is a threshold, not a page size.
-                tail = (request or "")[found.end():found.end() + 4]
+                tail = counted[found.end():found.end() + 4]
                 if re.match(r"\s*(이상|이하|초과|미만|넘)", tail):
                     continue
                 if _PCT_MARK.search(lowered):
@@ -776,12 +1222,7 @@ _OP_WORDS = {
 }
 
 
-_NUMERIC_THRESHOLD = re.compile(
-    r"(?P<what>cpu|vcpu|코어|core|메모리|memory|ram|디스크|disk)\D{0,6}"
-    r"(?P<num>\d+(?:\.\d+)?)\s*(?P<unit>개|코어|core|vcpu|기가|gb|gib|g|tb|mb)?\s*"
-    r"(?P<op>이상|이하|초과|미만|넘는|넘게|이상인|over|above|under|below|"
-    r"at\s+least|at\s+most|more\s+than|less\s+than)",
-    re.IGNORECASE)
+_NUMERIC_THRESHOLD = vm_counts.LIMIT
 _NUMERIC_COLUMNS = {"cpu": ("cpu_count",), "vcpu": ("cpu_count",),
                     "코어": ("cpu_count",), "core": ("cpu_count",),
                     "메모리": ("memory_GiB", "memory_size_MiB"),
@@ -814,6 +1255,8 @@ def infer_numeric_threshold(request: str, columns: Iterable[str]
         op = ">"
     if not op:
         return None
+    if vm_counts.turned_round(request, found.end()):       # "메모리 32GB 이상 빼고 VM 목록" gave those of 32 GB and more (QA r5 of #1186)
+        op = {">=": "<", "<": ">=", "<=": ">", ">": "<="}[op]
     present = {c.lower(): c for c in columns}
     column = next((present[c.lower()] for c in _NUMERIC_COLUMNS.get(what, ())
                    if c.lower() in present), None)
@@ -821,11 +1264,26 @@ def infer_numeric_threshold(request: str, columns: Iterable[str]
         return None
     value = float(found.group("num"))
     unit = (found.group("unit") or "").lower()
+    if (column == "cpu_count") is (unit in ("기가", "gb", "gib", "g", "tb", "mb")) and unit:
+        return None                                        # "디스크 2개 이상" is a count, not 2 GB
     if column.lower().endswith("_mib") and unit in ("gb", "gib", "g", "기가", ""):
         value *= 1024
-    if column.lower().endswith(("_gb", "_gib")) and unit == "tb":
-        value *= 1024
+    if column.lower().endswith(("_gb", "_gib")) and unit in ("tb", "mb"):
+        value = value * 1024 if unit == "tb" else value / 1024     # "메모리 16384MB 이상" was no VM at all (Codex on #1186)
+    if column.lower().endswith("_mib") and unit == "tb":
+        value *= 1024 * 1024
     return column, op, value
+
+
+def _within(limits: Iterable[str]) -> Callable[[List[Dict[str, Any]]], List[Dict[str, Any]]]:
+    """The rows of a guest OS list inside its bounds ("메모리 32GB 이상")."""
+    specs = [spec for spec in (infer_numeric_threshold(said, vm_counts.NUMBERS) for said in limits) if spec]
+
+    def within(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        for spec in specs:
+            rows = apply_threshold(rows, spec)[0]
+        return rows
+    return within
 
 
 def infer_threshold(request: str) -> Optional[Tuple[str, str, float]]:
@@ -984,6 +1442,9 @@ def slim_result(result: Dict[str, Any]) -> Dict[str, Any]:
     headline = korean_headline(result)
     if headline and not result.get("headline"):
         result["headline"] = headline
+    result.pop("matched_by", None)             # said in the first line; not for the model to read again
+    result.pop("power_unread", None)
+    result.pop("refused_order", None)
     for key in _ADVISORY_KEYS:
         result.pop(key, None)
     used = result.get("used")
@@ -1291,6 +1752,46 @@ def support_end_condition(request: str) -> str:
     return said if len(said) <= 40 else phrase if len(phrase) <= 40 else ""
 
 
+# The power state said in English after 전원/power: "전원 on 인 VM 중 IP 10.9.0.0/16 대역" kept the powered-off VMs in the
+# list -- "on" was no power word (#953 C-04). An allow-list (docs/KOREAN-PHRASING-CHECKLIST.md): 전원/power, on or off,
+# then only what says it is the state of the VMs listed ("인 VM", "된 것", "상태인 VM", "만"). An order ("전원 on 해줘") or
+# any other word after it keeps main's reading; a negation in the sentence too (_power_negated, power_filter).
+_POWER_ON_OFF_SAID = re.compile(
+    r"(?<![a-z])(?:전원|power)\s*(?:이|가|은|는)?\s*(?:상태\s*(?:가|이|는|은)?\s*)?-?\s*(on|off)(?![a-z])"
+    r"\s*(?:인|된|상태인|상태의|상태)?\s*(?:(?<![a-z])vms?(?![a-z])|가상\s*머신|것|거|만)", re.I)
+
+
+# The negation forms of the checklist's rows 1 and 12, looked for in the whole sentence: the two misses are not equal. A
+# negation not seen shows exactly the VMs the user asked to leave out ("전원 on 인 VM 만 빼고 보여줘", "don't show power on
+# VMs"); one seen where there is none shows the whole list. So any negation counts, and only the forms below, which
+# cannot be one, are taken out first (#1153 QA P2-2; reading it next to the phrase only, #953 C-14's first try, missed 14).
+_POWER_NEGATED = re.compile(r"(?<![a-z])(?:not|non|except|exclud(?:e[sd]?|ing)|without|other\s+than)(?![a-z])|n['’]?t(?![a-z])|"
+                            r"아님|아닌|아니|말고|빼(?![곡앗])|[뺀뺄뺌]|제외|예외|이외|외(?:에는|에|의)?(?![가-힣])", re.I)
+# "해외", "야외": a noun of two syllables that ends in 외. Not 이외·제외·그 외, and not 예외 ("VM 은 예외로 하고" sets them aside).
+_ENDS_IN_OE = re.compile(r"(?<![가-힣])(?![이제그것거예])[가-힣]외")
+# "non-prod": what is negated is the word joined to it, which is not the power word ("non-power on VMs" is).
+_NON_OTHER = re.compile(r"(?<![a-z])non-(?!power|on(?![a-z])|off(?![a-z]))[a-z0-9]+", re.I)
+# "예외 정책", "백업 제외 태그": the name of a label some VMs carry. After the power phrase only past 중 ("… VM 중 백업 제외 태그
+# 붙은 것"): "전원 on 인 VM 제외 태그 …" may be the VMs left out.
+_LABEL_NAMED = re.compile(r"(?:예외|(?<![가-힣a-z0-9])[가-힣a-z0-9_-]+\s*제외)\s*(?:태그|정책|규칙|라벨)", re.I)
+_OF_THOSE = re.compile(r"\s*들?\s*(?:중|가운데)(?:에서?)?(?![가-힣])")
+# "power on VMs without tools": after the phrase, without another thing -- not without "any", "the", "those" or the VMs.
+_WITHOUT_A_THING = re.compile(r"(?<![a-z])without\s+(?!(?:any|all|the|these|those|this|that|them|it|power|on|off|vms?)(?![a-z]))[a-z0-9]",
+                              re.I)
+
+
+def _power_negated(request: str, said: "re.Match[str]") -> bool:
+    """Whether the sentence may turn the power phrase `said` down or aside: any negation in it, but for the forms that
+    cannot be one (_ENDS_IN_OE, _NON_OTHER, _LABEL_NAMED, _WITHOUT_A_THING). In doubt it does."""
+    before, after = request[:said.start()], request[said.end():]
+    before = _LABEL_NAMED.sub(" ", before)
+    after = _WITHOUT_A_THING.sub(" ", after)
+    if _OF_THOSE.match(after):
+        after = _LABEL_NAMED.sub(" ", after)
+    rest = f"{before} {said.group(0)} {after}"
+    return bool(_POWER_NEGATED.search(_NON_OTHER.sub(" ", _ENDS_IN_OE.sub(" ", rest))))
+
+
 def power_filter(rows: Any, request: str) -> Any:
     """Keep the rows whose power_state matches the sentence's power word.
 
@@ -1308,12 +1809,28 @@ def power_filter(rows: Any, request: str) -> Any:
     # "지원 종료된 ESXi 호스트 있어?" (#764 K-13, #536 2-4): the end of a product's support is not a power state. Read as
     # "powered off", the host list answered "전체 4대 중 0대가 해당합니다" -- no host is past its support, said of a
     # question nothing here had checked.
-    glued = re.sub(r"\s+", "", _SUPPORT_END.sub(" ", (request or "").lower()))
+    request = _without_the_order(request or "")
+    states = vm_conditions.power_asked(request)        # "안 켜진 VM 목록" gave those that are on, "일시 중지된 VM" all of them
+    if states is not None and any(isinstance(r, dict) and "power_state" in r for r in rows):
+        return rows if states == vm_conditions.STATE_UNREAD else [
+            r for r in rows if isinstance(r, dict) and str(r.get("power_state", "")).lower().replace("_", "") in states]
+    left_out = power_left_out(request)
+    if left_out is not None:
+        return [r for r in rows if not (isinstance(r, dict)
+                                        and str(r.get("power_state", "")).lower().replace("_", "") in left_out)]
+    said = _POWER_ON_OFF_SAID.search(request)
+    if said and _power_negated(request, said):
+        # A negation of the power phrase ("not power on VM 목록", "power on VM 아님 목록") turns the state down or aside:
+        # reading on/off then filtered the opposite VMs (#1141 QA R3). No on/off filter -- and the phrase is taken out,
+        # since "power off VMs" run together holds "offvm" below ("except the power off VMs" listed only those).
+        request = request[:said.start()] + " " + request[said.end():]
+        said = None
+    glued = re.sub(r"\s+", "", _SUPPORT_END.sub(" ", request.lower()))
     if any(w in glued for w in ("꺼진", "꺼져", "꺼있", "전원꺼", "poweredoff",
-                                "powered-off", "offvm", "종료된")):
+                                "powered-off", "offvm", "종료된")) or (said and said.group(1).lower() == "off"):
         wanted = "poweredoff"
     elif any(w in glued for w in ("켜진", "켜져", "켜있", "전원켜", "poweredon",
-                                  "powered-on", "실행중인", "가동중인", "작동중인", "동작중인")):
+                                  "powered-on", "실행중인", "가동중인", "작동중인", "동작중인")) or said:
         wanted = "poweredon"
     else:
         return rows
@@ -1403,8 +1920,8 @@ def without_constant_power(rows: Any, request: str, cap: int = 0) -> Any:
         return rows
     if cap and cap >= _POWER_COLUMN_CAP:
         return rows
-    if not isinstance(rows, list):
-        return rows
+    if not isinstance(rows, list) or len({r.get("power_state") for r in rows if isinstance(r, dict)}) > 1:
+        return rows                      # "꺼진 VM 빼고": running and suspended, so the column is not constant
     return [{k: v for k, v in r.items() if k != "power_state"}
             if isinstance(r, dict) else r for r in rows]
 
@@ -1672,6 +2189,7 @@ def _short(name: Any) -> str:
 # columns first, the ones a reader can live without last.
 _SWEEP_FIRST_COLUMNS = {
     "host_builds": ["name", "version", "build", "cluster", "connection_state", "product"],
+    "vm_guest_os": ["name", "guest_os", "power_state"],
     # Physical NICs (2026-11-21): the host and what is wrong stay to the last (at 1000 the generic fit kept host and
     # vmnic and gave up the status -- a list of NIC names); the counts the status cell already says and the driver go
     # first. The first line names the NICs that are marked.
@@ -1708,7 +2226,8 @@ def tools_headline(rows: List[Dict[str, Any]], universe: List[Dict[str, Any]], r
     who = f"{next(iter(hosts)) if len(hosts) == 1 else host} 의 VM" if host else "VM"
     sub = f" 중 {len(rows)}대 해당" if len(rows) != len(universe) else ""
     return (f"{who} {len(universe)}대{sub} — 업그레이드 필요 {c['need_upgrade']}, 미설치 {c['not_installed']}, "
-            f"최신 {c['current']}, 게스트 관리(open-vm-tools) {c['unmanaged']}.")
+            f"최신 {c['current']}, 게스트 관리(open-vm-tools) {c['unmanaged']}"
+            + (f", 상태를 읽지 못함 {tools_unread(universe)}" if tools_unread(universe) else "") + ".")
 
 
 # The version-mix line: the whole-stack words, or ESXi versions by host.
@@ -1872,7 +2391,7 @@ def dvs_headline(rows: List[Dict[str, Any]], request: str = "") -> str:
             f"이 vCenter 의 분산 스위치 {len(names)}개: {have}. 아래 표는 그 전체입니다.")
 
 
-def cluster_hosts_headline(rows: List[Dict[str, Any]], request: str = "") -> str:
+def cluster_hosts_headline(rows: List[Dict[str, Any]], request: str = "", cluster: str = "") -> str:
     """"<클러스터> 클러스터의 ESXi 호스트 4대." -- 그리고 그 이름으로 좁혀지지 않았으면 그렇게 말한다.
 
     `_host_build_refine` 은 그 이름의 호스트가 하나도 없으면 빈 표를 "없음" 으로 말하지 않으려고 전체를
@@ -1885,7 +2404,7 @@ def cluster_hosts_headline(rows: List[Dict[str, Any]], request: str = "") -> str
     if not hosts:
         return ""
     present = sorted({str(r.get("cluster") or "").strip() for r in hosts if str(r.get("cluster") or "").strip()})
-    named = cluster_name_in_request(request)
+    named = cluster or cluster_name_in_request(request)
     mix = host_build_mix(hosts)
     tail = ""
     if len(mix) > 1:
@@ -1895,7 +2414,7 @@ def cluster_hosts_headline(rows: List[Dict[str, Any]], request: str = "") -> str
         return (f"'{named}' 이름의 클러스터에 속한 호스트가 없어, 이 vCenter 의 ESXi 호스트 {len(hosts)}대를 "
                 f"모두 보여 드립니다(표의 클러스터: {', '.join(present) or '미상'}). 이름을 확인해 주세요."
                 + tail)
-    if len(hosts) == 1:
+    if len(hosts) == 1 and not (cluster and re.search(r"몇|수", request)):       # "몇 대야?" is answered with a number
         # 한 대로 좁혀진 표에 "호스트 1대 — 클러스터 1개" 는 물어본 이름도, 물어본 버전도 말하지
         # 않는다("esx11 ESXi 버전과 클러스터 확인해줘", QA 2026-11-03, F14).
         # Narrowed to one: name it and say the version that was asked for.
@@ -1943,9 +2462,12 @@ def physical_headline(key: str, rows: List[Dict[str, Any]], name: str = "",
     Returns:
         The headline, or "" for any other query.
     """
+    if key == "vm_tools" and rows == [] and universe:
+        # None of them: the counts are the answer. "전체 146대 중 0대가 해당합니다" did not tell none from not read (#1135).
+        return tools_headline(rows, universe, request)
     if not isinstance(rows, list) or not rows or key not in ("host_hardware", "host_uplinks", "host_vmk", "host_certs",
                                                              "host_storage_paths",
-                                                             "clusters", "vsan_fault_domains", "vsan_cmmds", "vm_uptime", "vm_tools",
+                                                             "clusters", "vsan_fault_domains", "vsan_cmmds", "vm_uptime", "vm_tools", "vm_templates",
                                                              "host_builds",
                                                              "cluster_hosts", "dvs_list",
                                                              "vm_network", "dvportgroup_list",
@@ -1957,6 +2479,8 @@ def physical_headline(key: str, rows: List[Dict[str, Any]], name: str = "",
         return vsan_fd_headline(rows, request)
     if key == "vm_uptime":
         return vm_uptime_headline(rows, name, request, universe)
+    if key == "vm_templates":
+        return "" if name else f"VM 템플릿 {len(rows)}개입니다."
     if key == "vsan_cmmds":
         return vsan_cmmds_headline(rows, request)
     if key == "vm_tools":
@@ -1982,15 +2506,17 @@ def physical_headline(key: str, rows: List[Dict[str, Any]], name: str = "",
         hosts = sum(r["hosts"] for r in rows if isinstance(r.get("hosts"), int))
         vms = sum(r["vms"] for r in rows if isinstance(r.get("vms"), int))
         bad = [r["name"] for r in rows if str(r.get("status") or "") in ("red", "yellow")]
+        # Counted by what each host has registered, and a template is: "VM 145대" beside "호스트별 VM 수" of 133 (159, 12-27). Which they are is one more read.
+        with_them = "(템플릿 포함)"
         if name and len(rows) == 1:
             r = rows[0]
             def v(col):                     # "" (not read) is "?"; 0 hosts is 0 (A's L1 on #142)
                 return "?" if r.get(col) in ("", None) else r.get(col)
             return ((evc_line(rows) + " " if asks_evc(request or "") else "")
-                    + f"{r['name']}: 호스트 {v('hosts')}대, VM {v('vms')}대, CPU {v('cpu_GHz')} GHz, "
+                    + f"{r['name']}: 호스트 {v('hosts')}대, VM {v('vms')}대{with_them if isinstance(r.get('vms'), int) else ''}, CPU {v('cpu_GHz')} GHz, "
                     f"메모리 {v('memory_GB')} GB, DRS {v('drs')}, HA {v('ha')}, 상태 {v('status')}.")
         unread = [r["name"] for r in rows if r.get("vms") in ("", None)]
-        line = f"클러스터 {len(rows)}개 — 호스트 {hosts}대, VM {vms}대."
+        line = f"클러스터 {len(rows)}개 — 호스트 {hosts}대, VM {vms}대{with_them}."
         if asks_evc(request or ""):
             line = evc_line(rows) + " " + line
         if unread:                       # the sum silently left them out otherwise (QA B-2)
@@ -2005,10 +2531,10 @@ def physical_headline(key: str, rows: List[Dict[str, Any]], name: str = "",
             r = rows[0]
             if r.get("days_left") == "":
                 return f"{r.get('host')} 인증서: {r.get('status') or '알 수 없음'}."
-            return (f"{r.get('host')} 인증서 만료 {r.get('expires')} ({r.get('days_left')}일, {r.get('status')})"
+            return (f"{r.get('host')} 인증서 만료 {r.get('expires')} ({_cert_days(r.get('days_left'))}, {r.get('status')})"
                     f" · 발급자 {r.get('issuer') or '미상'}.")
         issuers = sorted({r.get("issuer") for r in rows if r.get("issuer")})
-        lead = (f"가장 빠른 만료 {dated[0].get('host')} {dated[0].get('expires')} ({dated[0].get('days_left')}일, {dated[0].get('status')})"
+        lead = (f"가장 빠른 만료 {dated[0].get('host')} {dated[0].get('expires')} ({_cert_days(dated[0].get('days_left'))}, {dated[0].get('status')})"
                 if dated else "만료일을 읽은 호스트 없음")
         more = f" · ❗ {len(flagged)}대 ({', '.join(flagged)})" if len(flagged) > 1 else ""
         return f"호스트 {len(rows)}대 인증서 — {lead}{more} · 발급자 {' / '.join(issuers) if issuers else '미상'}."
@@ -2142,11 +2668,12 @@ def physical_headline(key: str, rows: List[Dict[str, Any]], name: str = "",
     hosts = {r.get("host") for r in rows}
     switches = sorted({r.get("switch") for r in rows if r.get("switch")})
     models = sorted({r.get("switch_model") for r in rows if r.get("switch_model")})
-    blind = sum(1 for r in rows if not r.get("switch"))
-    sw = (f"상단 스위치 {', '.join(switches)}" if switches else "LLDP/CDP 이웃 정보 없음")
+    sw = (f"상단 스위치 {', '.join(switches)}" if switches else
+          "LLDP/CDP 이웃 정보를 읽지 못했습니다" if all(uplinks.unread(r) for r in rows) else "LLDP/CDP 이웃 정보 없음")
     if models:
         sw += f" ({' / '.join(models)})"
-    tail = f" 이웃 정보 없는 포트 {blind}개." if blind else ""
+    tail = uplinks.without(rows)
+    tail += f" {uplinks.no_neighbour(rows, request)}".rstrip()
     who = f"{name}" if name and len(hosts) == 1 else f"호스트 {len(hosts)}대"
     return f"{who} 업링크 {len(rows)}개 — {sw}.{tail}"
 
@@ -2231,7 +2758,7 @@ def _asks_a_power_filter(request: str) -> bool:
         켜짐/꺼짐을 조건으로 말하면 True.
     """
     glued = re.sub(r"\s+", "", (request or "").lower())
-    return any(w in glued for w in ("켜진", "켜져", "켜있", "꺼진", "꺼져",
+    return vm_conditions.power_asked(request) is not None or any(w in glued for w in ("켜진", "켜져", "켜있", "꺼진", "꺼져",
                                     "꺼있", "poweredon", "poweredoff",
                                     "전원이켜", "전원이꺼"))
 
@@ -2302,6 +2829,60 @@ def split_compound(request: str) -> List[str]:
     return [first, second]
 
 
+NO_HALF_ANSWER = "이 질문의 값을 여기에 보여 드리지 못했습니다(0 이라는 뜻이 아닙니다). 이 질문만 따로 물어봐 주세요."
+
+# A clause that turns a subject down: "호스트는 필요 없어", "vmnic 상태 안 봐도 돼", "꺼진 VM 말고". Said beside a question
+# ("vmnic 상태 안 봐도 돼, 스토리지 경로 상태만"), it was answered as the first of "두 질문" -- the table the user declined
+# (#848 K-76). Left whole, the sentence went to whichever subject the routes meet first, often the declined one (R921-1:
+# "데이터스토어 여유 보여줘, 호스트는 필요 없어" -> the host list). So the declined clause is dropped and the other one is the
+# question. Narrow on purpose (review R921-2): at most three words before the decline, a subject of its own, no ask verb,
+# not a question ("필요 없어?") -- "VM 목록 보여줘 템플릿 제외" and "호스트 중 유지보수 모드 제외" are filters, "말고도" adds.
+_DECLINE_END = re.compile(r"(?:안\s*(?:봐|보여\s*줘|알려\s*줘)도\s*(?:돼요?|되고|됩니다|괜찮아요?|괜찮고)?|필요\s*(?:없|업)(?:어요?|고|음|습니다|다)?"
+                          r"|관심\s*없(?:어요?|고|음)?|궁금하지\s*않(?:아요?|고)?|말고(?!\s*도)|빼고|제외(?:하고)?)\s*[.!~]*$")
+_ASK_VERB = re.compile(r"보여|알려|목록|조회|리스트|찾아|확인해|뭐|몇")
+_NIC_SUBJECT = re.compile(r"vmnic|(?<![a-z])nics?(?![a-z])|물리\s*nic", re.I)
+
+
+def declined_rest(request: str) -> str:
+    """The other clause of "<subject> 필요 없어, <question>" -- or "" when no clause of the sentence is a plain decline.
+
+    Args:
+        request: The user's sentence.
+
+    Returns:
+        The clause that is left to answer, unchanged, or "".
+    """
+    text = request or ""
+    match = re.search(r"\s*(?:,|，|\s그리고\s)\s*(?:그리고\s*)?", text)
+    if not match:
+        return ""
+    first, second = text[:match.start()].strip(), text[match.end():].strip()
+
+    def declines(part: str) -> bool:
+        end = _DECLINE_END.search(part)
+        if not end or re.search(r"[?？]|는지", part):
+            return False
+        before = part[:end.start()].strip()
+        words = before.split()
+        lowered = before.lower()
+        has_subject = any(w in lowered for group in _SUBJECTS for w in group) or bool(_NIC_SUBJECT.search(before))
+        return 0 < len(words) <= 3 and has_subject and not _ASK_VERB.search(before)
+
+    def subjects(part: str) -> set:
+        # "vmnic" holds "vm": read as the VM subject it made "vmnic 은 필요 없고, VM 목록" one subject, a filter (R921-8).
+        lowered = _NIC_SUBJECT.sub(" ", part).lower()
+        found = {group[0] for group in _SUBJECTS if any(w in lowered for w in group)}
+        return found | ({"nic"} if _NIC_SUBJECT.search(part) else set())
+
+    # The same subject on both sides is a filter of that list ("esx11 호스트는 제외, 호스트 목록", "꺼진 VM 제외, VM 목록"),
+    # not a subject turned down: dropping it lost the filter without a word (review R921-5), so it stays main's.
+    if declines(first) and len(second) >= 4 and not declines(second) and not subjects(first) & subjects(second):
+        return second
+    if declines(second) and len(first) >= 4 and not declines(first) and not subjects(first) & subjects(second):
+        return re.sub(r"(와|과|하고|이랑|랑)$", "", first).strip()
+    return ""
+
+
 def korean_headline(result: Dict[str, Any]) -> str:
     """The first line of the answer, written here so the model pastes it.
 
@@ -2324,7 +2905,8 @@ def korean_headline(result: Dict[str, Any]) -> str:
     where = " ".join(str(used.get(k, "")) for k in ("op_id", "path", "source", "query"))
     # The unit is judged on the op id and source only: a vsphere-sdk query
     # key such as "vm_snapshots" or "vms_per_resource_pool" still lists VMs
-    # (대), and reading it as 개 was wrong.
+    # (대), and reading it as 개 was wrong. The snapshot table is the exception,
+    # below: it has a row per snapshot, and one VM may have several.
     where_unit = " ".join(str(used.get(k, "")) for k in ("op_id", "source"))
     data = result.get("data")
     columns = " ".join(str(c) for c in suggest.columns_of(data)).lower()
@@ -2336,21 +2918,33 @@ def korean_headline(result: Dict[str, Any]) -> str:
         or any(c in columns for c in ("free_pct", "capacity", "free_gb",
                                       "vlan", "mtu", "portgroups", "switch")) \
         else "대"
+    of = ""
+    if str(used.get("query") or "").split("+", 1)[0] == "vm_snapshots":
+        unit, of = "개", "스냅샷 "
     page = re.match(r"\s*(\d+)-(\d+)\s+of\s+(\d+)", str(result.get("page") or ""))
     if page:
         first, last, whole = page.groups()
         span = f"{first}~{last}번째" if first != last else f"{first}번째"
         if matched_n and total_n and matched_n != total_n:
             # A filtered list: "전체 188대 중 해당 5대의 2~3번째".
-            return f"전체 {total_n}{unit} 중 해당 {matched_n}{unit}의 {span}를 표시합니다."
-        return f"전체 {whole}{unit} 중 {span}를 표시합니다."
+            by = str(result.get("matched_by") or "")
+            return (f"전체 {of}{total_n}{unit} 중 {by} {matched_n}{unit}의 {span}를 표시합니다." if by
+                    else f"전체 {of}{total_n}{unit} 중 해당 {matched_n}{unit}의 {span}를 표시합니다.")
+        return f"전체 {of}{whole}{unit} 중 {span}를 표시합니다."
     if matched_n is not None and total_n:
-        line = f"전체 {total_n}{unit} 중 {matched_n}{unit}가 해당합니다."
+        by = str(result.get("matched_by") or "")
+        # "해당합니다" reads as every condition in the sentence met. A list narrowed by one thing only says by what:
+        # "esx08 에 있는 VM 중 10.9.0.0/24 대역 IP 쓰는 VM" was narrowed by the address alone and said "30대가
+        # 해당합니다" over VMs of three hosts (#1076 review r4).
+        line = (f"전체 {of}{total_n}{unit} 중 {by} {matched_n}{unit}입니다." if by
+                else f"전체 {of}{total_n}{unit} 중 {matched_n}{unit}가 해당합니다.")
         if rows and rows < matched_n:
             line += f" 그중 {rows}{unit}를 표시합니다."
+        if result.get("power_unread"):
+            line += f" 전원 상태를 확인하지 못한 {result['power_unread']}{unit}는 넣지 않았습니다(값을 읽지 못함)."
         return line
     if shown_n and of_n:
-        return (f"전체 {of_n}{unit} 중 {min(rows or shown_n, shown_n)}{unit}를 "
+        return (f"전체 {of}{of_n}{unit} 중 {min(rows or shown_n, shown_n)}{unit}를 "
                 "표시합니다.")
     label = _subject_label(where)
     if rows and isinstance(data, list) and not any(isinstance(row, dict) for row in data):
@@ -2360,6 +2954,8 @@ def korean_headline(result: Dict[str, Any]) -> str:
             low = where.lower()
             label = next((name for key, name in _ID_LIST_LABELS if re.search(rf"(?<![a-z]){key}(?![a-z])", low)), "")
         return f"{label} {rows}개입니다." if label else f"값 {rows}개입니다."
+    if rows and of:
+        return f"VM 의 {of}{rows}개를 표시합니다."
     if rows:
         # No counts to quote, but a table is there: say what and how many.
         # Left without a first line the model wrote "1 of 1" above a
@@ -2384,6 +2980,8 @@ def korean_headline(result: Dict[str, Any]) -> str:
         if query.startswith(("vm_", "host_")):
             label = "호스트" if query.startswith("host_") else "VM"
         unit0 = "대" if label in ("VM", "호스트") else "개"
+        if of:
+            return "스냅샷 0개입니다."
         if query in _CONDITION_QUERIES:
             return f"해당하는 {label} 0{unit0}입니다."
         # The unit follows the subject here: an SDK query key ("dvs_list") is not among the op ids the unit reads.
@@ -2454,6 +3052,45 @@ def _subject_label(where: str) -> str:
         if re.search(rf"(?<![a-z]){key}(?![a-z])", lowered):
             return label
     return ""
+
+
+# What the rows of an SDK query are where its key does not say it to _subject_label: the VMs picked by a condition, a plural,
+# or a key whose first word is what the rows belong to.
+_ROWS_OF_QUERY = {"vm_snapshots": "스냅샷 있는 VM", "vm_vgpu": "vGPU 붙은 VM", "clusters": "클러스터", "cluster_hosts": "호스트",
+                  "host_vmk": "VMkernel 어댑터", "host_uplinks": "업링크", "host_pnics": "vmnic",
+                  "host_storage_paths": "스토리지 장치", "vsan_cmmds": "vSAN 호스트", "vsan_fault_domains": "vSAN 장애 도메인",
+                  "login_failures": "로그인 실패"}
+
+
+# The count korean_headline gives a later page. A single host's list has lost its "전체 " ("esx08 의 VM 47대 — 47대 중
+# 16~30번째 …") and names itself.
+_LATER_PAGE = re.compile(r"전체 (?:스냅샷 )?\d+(?:대|개) 중 [^\n]*?\d번째를 표시합니다\.")
+
+
+def name_the_list(result: Dict[str, Any]) -> None:
+    """Head a list's later page with the list it goes on with: "VM 이어서: 전체 188대 중 16~30번째를 표시합니다." "나머지 보여줘"
+    may come after another answer -- a document, a "없습니다" -- and the count alone does not tell which list this is (QA of
+    #1156; NSX's pages say it since #953 C-08, Operations' since paging.py). A page headed with a line of its own (the
+    adapters, the certificates) is left as it is.
+
+    An SDK query is read off its key: every vm_* / host_* query has one row per VM / host whatever else the key names
+    ("vm_datastore" lists VMs), apart from _ROWS_OF_QUERY. A REST list is read off its path, and only a collection's: under
+    one object's id (".../vm/{vm}/hardware/disk") the rows are that object's parts, not VMs.
+    """
+    said = _LATER_PAGE.search(str(result.get("headline") or "")) if result.get("page") else None
+    if not said:
+        return
+    used = result.get("used") if isinstance(result.get("used"), dict) else {}
+    query = str(used.get("query") or "").split("+", 1)[0]
+    path = str(used.get("path") or "")
+    if query:
+        label = "GPU 없는 VM" if query == "vm_vgpu" and vm_conditions.NO_GPU_LINE in str(result.get("headline")) else _ROWS_OF_QUERY.get(query) or ("VM" if query.startswith("vm_") else
+                                              "호스트" if query.startswith("host_") else _subject_label(query))
+    else:
+        label = "" if "{" in path else _subject_label(path)
+    if label:
+        line = result["headline"]
+        result["headline"] = f"{line[:said.start()]}{label} 이어서: {line[said.start():]}"
 
 
 def wire_len(value: Any) -> int:
@@ -2751,13 +3388,14 @@ def fold_related(result, request: str, cap: int) -> None:
         result["next"] = offers
 
 
-def note_doc_continues(result: Dict[str, Any], cap: int) -> None:
+def note_doc_continues(result: Dict[str, Any], cap: int, gate: int = 0) -> None:
     """Without `more` the model fell back to the live-answer rule and
     printed "나머지 0개는 '나머지 보여줘' 로" under a release note
     (2026-10-16). Say in the note what the offer in `next` means. Only
     with room for it: on a 1,000-char cap the sentence would push `next`
     itself off the wire."""
-    if cap < 2000 or not isinstance(result, dict) or result.get("source") != "kb":
+    # `gate`: the cap before the next-turn room came off -- the 2,000 line is the profile's, not the fit's (#1048 QA r2).
+    if (gate or cap) < 2000 or not isinstance(result, dict) or result.get("source") != "kb":
         return
     nxt = result.get("next") or []
     note = result.get("note")
@@ -2875,6 +3513,10 @@ def plain_english_list(request: str) -> str:
     if kind == "VMs" and not suggest.wants_korean(request):
         kind = "virtual machines"
     return "list " + kind
+
+
+# What one row of each sweep is (pointing.objects_of): the "name" column's kind.
+_ROW_KINDS = {**{f.key: _FLEET_LEAF.get(f.kind_name, "") for f in FLEET_QUERIES}, "host_info": "host"}
 
 
 class ToolService:
@@ -3069,7 +3711,8 @@ class ToolService:
         # 담지 않으므로 무상태 배포에서도 동작만 비활성이지 실패하지 않는다.
         self.turns = TurnMemory(mode=config.turn_memory,
                                 ttl=config.turn_memory_ttl,
-                                header=config.turn_memory_header)
+                                header=config.turn_memory_header,
+                                target=getattr(config, "turn_memory_target", ""))
         # Broadcom KB articles held inside this server. With no directory it
         # stays empty, available() is False, and the gate below is skipped.
         # VC_KB_MODE=external leaves the directory unread as well: the
@@ -3231,7 +3874,8 @@ class ToolService:
                                                ["name", "parent", "config.graphicsInfo",
                                                 "config.sharedPassthruGpuTypes"])
             raw_vms = await self.vim.collect(self.vim_type("VirtualMachine"),
-                                             ["name", "runtime.host", "runtime.powerState"])
+                                             ["name", "runtime.host", "runtime.powerState", "config.template"])
+            raw_vms, templates = self._no_templates(raw_vms, f"{name} {request}")
         except Exception as exc:                       # noqa: BLE001
             log.info("topology: sweep failed (%s)", exc)
             return None
@@ -3258,12 +3902,10 @@ class ToolService:
             hosts.append({"name": str(entry.get("name") or ""), "cluster": str(entry.get("_cluster") or ""),
                           "gpu": gpu})
             by_moid[str(moid)] = str(entry.get("name") or "")
-        vms: List[Dict[str, Any]] = []
-        for r in raw_vms or []:
-            ref = r.get("runtime.host")
-            moid = getattr(ref, "_moId", None) if ref is not None else None
-            vms.append({"name": str(r.get("name") or ""), "host": by_moid.get(str(moid or ""), ""),
-                        "power_state": str(r.get("runtime.powerState") or "")})
+        def placed(some: Any) -> List[Dict[str, Any]]:
+            return [{"name": str(r.get("name") or ""), "host": by_moid.get(str(getattr(r.get("runtime.host"), "_moId", None) or ""), ""),
+                     "power_state": str(r.get("runtime.powerState") or "")} for r in some or []]
+        vms, templates = placed(raw_vms), placed(templates)
         target = (name or name_in_sentence(request) or "").strip()
         want = target.lower()
         for h in hosts:
@@ -3319,16 +3961,39 @@ class ToolService:
         per_host: Dict[str, int] = {}
         for v in vms:
             per_host[v["host"]] = per_host.get(v["host"], 0) + 1
+        # A host with templates alone is drawn like an empty one, "VM 0(켜짐 0)": said under the picture, which is what the user sees, and in its cell.
+        unplaced = sum(not v["host"] for v in placed(raw_vms))
+        missing = _more_may_be_there(unplaced, "호스트")
+        only = {h["name"]: told for h in sorted(hosts, key=lambda r: r["name"]) for told in [self._templates_told(
+            {}, per_host.get(h["name"], 0), [t["name"] for t in templates if t["host"] == h["name"]], "topology", h["name"], "VM", missing)] if told.get("headline")}
+        asides = [next(iter(only.values()))["headline"]] if len(only) == 1 else []
+        if only:
+            # Of several hosts, or where the names do not fit: how many.
+            some = [f"{n}({told['templates'].split('(')[0].replace('템플릿 ', '')})" for n, told in only.items()]
+            asides.append(f"VM 은 0대이고 템플릿만 있는 호스트: {', '.join(some[:5])}{f' 외 {len(some) - 5}대' if len(some) > 5 else ''}.{f' {missing}' if missing else ''}")
+            asides.append(f"템플릿만 있는 호스트 {len(only)}대.")
+        drawn = {h["name"] for h in hosts}
+        beside = len(templates) if not target else 0 if vms and target.lower() == vms[0]["name"].lower() else sum(t["host"] in drawn for t in templates)
+        if beside and vms:
+            # The first to go where there is little room: the picture's numbers are of the VMs, and the hosts with templates alone are said after it.
+            both = f"템플릿 제외 VM {len(vms)}대, 템플릿 {beside}개입니다."
+            asides = [f"{both}\n{asides[0]}" if asides else both, *(asides or [""])]
+        cells = {n: f"0 ({told['templates'].split('(')[0]})" for n, told in only.items()}
         lines = ["| cluster | host | VMs | GPU |", "|---|---|---|---|"]
-        lines += [f"| {h['cluster'] or '(standalone)'} | {h['name']} | {per_host.get(h['name'], 0)} | {h['gpu']} |"
+        lines += [f"| {h['cluster'] or '(standalone)'} | {h['name']} | {cells.get(h['name'], per_host.get(h['name'], 0))} | {h['gpu']} |"
                   for h in sorted(hosts, key=lambda r: (r["cluster"], r["name"]))]
         cap = int(self.config.max_response_chars)
-        out = topology_chart_result(root, hosts, vms, envelope,
-                                    lambda r: wire_len(slim_result(dict(r))) <= cap,
-                                    table="\n".join(lines), target=target, mode=mode,
-                                    clusters=clusters)
+        out = None
+        for aside in asides or [""]:
+            out = out or topology_chart_result(root, hosts, vms, envelope,
+                                               lambda r: wire_len(slim_result(dict(r))) <= cap,
+                                               table="\n".join(lines), target=target, mode=mode,
+                                               clusters=clusters, aside=aside)
         if out is None:
             return None
+        show("cluster", clusters)
+        show("host", (h["name"] for h in hosts))
+        show("vm", (v["name"] for v in vms))
         self._chart_legend = list(out.pop("_legend", []) or [])
         self._chart_at = time.time()
         self._chart_is_last = True
@@ -3523,6 +4188,8 @@ class ToolService:
             "headline": f"{vm['name']} 토폴로지 (포트그룹·NSX 세그먼트·데이터스토어)",
             "next": [f"{vm['name']} 정보 전부 알려줘"] + ([f"{short_host} 구성도"] if short_host else []),
         }
+        if (_SHORT_ASKED.get() or ("", ""))[1]:
+            envelope["assumed"] = _SHORT_ASKED.get()[1]
         cap = int(self.config.max_response_chars)
         out = vmtopology.chart_result(vm, envelope,
                                       lambda r, reserve: wire_len(slim_result(dict(r))) + reserve <= cap,
@@ -3531,7 +4198,17 @@ class ToolService:
             return None
         # Numbers on an older chart do not point into this one.
         self._chart_legend = []
+        show("vm", [vm["name"]])
+        show("host", [vm["host"]])
+        show("cluster", [vm["cluster"]])
+        show("datastore", vm["datastores"])
         return out
+
+    def _pictured(self, drawn: Dict[str, Any]) -> None:
+        """"이 VM" after one VM's picture is the VM drawn (TurnMemory.point_at); an answer with no picture moves nothing."""
+        shown = drawn.get("vm_topology") if isinstance(drawn.get("vm_topology"), dict) else {}
+        if shown.get("vm"):
+            self.turns.point_at(str(shown["vm"]), "/api/vcenter/vm")
 
     async def _consolidation_needed(self, request: str, name: str) -> Optional[Dict[str, Any]]:
         """The VMs with runtime.consolidationNeeded, or None when the SDK path
@@ -3541,12 +4218,15 @@ class ToolService:
         try:
             raw = await self.vim.collect(self.vim_type("VirtualMachine"),
                                          ["name", "runtime.consolidationNeeded", "runtime.host",
-                                          "runtime.powerState", "snapshot", "datastore"])
+                                          "runtime.powerState", "snapshot", "datastore", "config.template"])
             hosts = await self.vim.collect_map(self.vim_type("HostSystem"), ["name"])
             stores = await self.vim.collect_map(self.vim_type("Datastore"), ["name"])
         except Exception as exc:                       # noqa: BLE001
             log.info("consolidation: sweep failed (%s)", exc)
             return None
+        templates: List[Dict[str, Any]] = []
+        if not (name or name_in_sentence(request) or "").strip():
+            raw, templates = self._no_templates(raw, request)
 
         def moid(ref: Any) -> str:
             return str(getattr(ref, "_moId", "") or "") if ref is not None else ""
@@ -3591,14 +4271,19 @@ class ToolService:
                     "next": [f"{r['vm']} 스냅샷 보여줘", "디스크 통합이 필요한 VM 있어?"]}
         needed = [r for r in rows if r["consolidation_needed"]]
         needed.sort(key=lambda r: (r["host"], r["vm"]))
+        told = self._templates_told({"used": {"source": "vsphere-sdk", "query": "vm_consolidation"}}, len(needed),
+                                    [str(t.get("name") or "") for t in templates if needed or t.get("runtime.consolidationNeeded")], "vm_consolidation", what="디스크 통합이 필요한 VM")
+        if told.get("headline"):
+            return dict(told, headline=f"{ro}{told['headline']}")
+        aside = {"templates_left_out": len(templates)} if templates else {}
         if not needed:
-            return {"ok": True, "status": 200, "data": [],
+            return {**aside, "ok": True, "status": 200, "data": [],
                     "headline": f"{ro}디스크 통합이 필요한 VM 은 없습니다 (VM {total}대의 runtime.consolidationNeeded 를 읽음).",
                     "note": "Every VM was read; none needs consolidation. Reply with `headline` only.",
                     "used": {"source": "vsphere-sdk", "query": "vm_consolidation"},
                     "next": ["스냅샷 있는 VM 이름이랑 며칠 됐는지 한 표로", "vCenter 알람 보여줘"]}
         shown = [dict(r, consolidation_needed="예") for r in needed]
-        out = {"ok": True, "status": 200, "data": shown,
+        out = {**aside, "ok": True, "status": 200, "data": shown,
                "headline": f"{ro}디스크 통합이 필요한 VM {len(needed)}대 (VM {total}대 중): "
                            + ", ".join(r["vm"] for r in needed[:5]) + ("…" if len(needed) > 5 else "") + ".",
                "note": ("runtime.consolidationNeeded is true for these VMs: a snapshot delete or "
@@ -4284,6 +4969,79 @@ class ToolService:
                            + decision.detail),
                 "request": prepared.describe()}
 
+    def _table_by_version_or_pool(self) -> List[str]:
+        """The tables that the answer right before was made of where it is one of VMs by their hardware version or pool, else none."""
+        key = self.turns.recall_fleet()
+        tables = [key, *filter(None, [self.turns.recall_fleet_args().get("also")])] if key else []
+        between = ContextBox.BOUNDARY.get()
+        right_before = bool(_call().joined_was) or self._asked_last()[0] == self.turns.recall_fleet_request()
+        return tables if {"vm_hardware_version", "vm_resource_pool"} & set(tables) and right_before and not self.handoff.other_answered_later() \
+            and not (between is not None and between.answered_since(self.turns.target)) else []
+
+    async def _some_of_the_table(self, request: str, limit: int) -> Optional[Dict[str, Any]]:
+        """"5개만", "메모리 큰 순으로" under such a table ("vmx-21 인 올해 만든 VM"): of two joined the first alone was asked again, and the year and the version went without a
+        word. Where it has no column of the order all of it comes, and that is said, as of the VMs with a GPU."""
+        tables, asked = self._table_by_version_or_pool(), vm_period.only_so_many(request)
+        said = self._said_of_the_table() if tables and asked is not None else None
+        if said is None:
+            return None
+        order, many = asked
+        whole = vm_period.of_any_number(self.turns.recall_fleet_request())
+        # Not by the first line: where every VM is of the version it says "188대 중 15대를 표시합니다", as of a table cut by nothing (#1241 r3). Two tables are joined for what the
+        # sentence says beside the version ("올해 만든 VM 하드웨어 버전"), and are asked again as they are.
+        if len(tables) == 1 and not self._version_line[3] or not {"vm_hardware_version", "vm_resource_pool"} & {f.key for f in match_fleet_queries(whole)}:
+            return None                                    # "리소스 풀별 VM 수": cut by nothing. "10개씩 보여줘": does not say of which, and asked again it is this follow-up once more
+        _call().going_on = True
+        # How many as a value: beside "CPU 8개인 것" the first number of the sentence was the 8.
+        out = await self._query_turn(whole, "", None, "", limit, order, many)
+        if not self._of_those(out, tables):
+            self.turns.remember_unpaged()
+            return None
+        self._joined_now = (self.turns.session_key(), _call().joined_was or whole)
+        if order:
+            said = [note for note in said if note != vm_scope.UNSORTED] + [vm_scope.UNSORTED] * bool(out.get("sort_not_applied"))
+        return self._still_said(out, said)
+
+    # (whose, the request, its first line, _Call.of_which) of the last answer that was a table of VMs by their hardware version or pool.
+    _version_line: Tuple[str, str, str, bool] = ("", "", "", False)
+
+    def _said_of_the_table(self) -> Optional[List[str]]:
+        """What the answer right before said its table was not cut by. None where that line is not known here (another conversation's came since, or a restart): nothing goes on
+        from it then, for "메모리 16GB 이상 vmx-21 인 최근 만든 VM" was followed by those that are off, of 8 and 12 GB, without a word (#1241 r2)."""
+        whose, of, line, _which = self._version_line
+        if (whose, of) != (self.turns.session_key(), self.turns.recall_fleet_request()):
+            return None
+        return [s for s in re.split(r"(?<=\.)\s+", line) if re.search(r"적용하지 않|정렬하지 못|빼지 못한 이름|고른 목록이 아닙니다", s) and not s.startswith("앞에서 보던")]          # that one is said behind every answer (_query_named)
+
+    def _still_said(self, out: Dict[str, Any], said: List[str]) -> Dict[str, Any]:
+        """Of a part of that table it is as true, and nothing else says it: the sentence that asked for it is not the user's."""
+        for note in said:
+            if note == vm_scope.UNSORTED and not row_count(out.get("data")):
+                continue                                   # none of them is in no order
+            if note not in str(out.get("headline") or korean_headline(out) or ""):
+                self._with_place_note(out, note)
+        return out
+
+    @staticmethod
+    def _of_those(out: Any, tables: List[str]) -> bool:
+        """Whether `out` is an answer of the same tables."""
+        return isinstance(out, dict) and bool(out.get("ok")) and not out.get("error") and (out.get("used") or {}).get("query") == "+".join(tables)
+
+    async def _those_in_the_state(self, request: str, limit: int) -> Optional[Dict[str, Any]]:
+        """"꺼진 것만" that no reader before took, of the table on screen where that is one of VMs by their hardware version or pool, with their creation or without. "vmx-21 인 올해 만든 VM", whose table is two joined, was gone with it (159, 12-27)."""
+        tables = self._table_by_version_or_pool()
+        said = self._said_of_the_table() if tables else None
+        if said is not None:
+            before = _call().joined_was or self.turns.recall_fleet_request()
+            joined, _call().going_on = vm_conditions.in_that_state(before, request), True
+            out = await self._query_turn(joined, "", None, "", limit) if joined else None
+            if self._of_those(out, tables) and "생성일 조건으로 적용하지 않았습니다" not in str(out.get("headline") or ""):          # "올해 만든 VM 중 백업 안 된 것": those that are off of any year
+                self._joined_now = (self.turns.session_key(), before)
+                return self._still_said(out, said)
+            if out is not None:
+                self.turns.remember_unpaged()              # "나머지 보여줘" is not of a table that was not shown
+        return None
+
     async def _same_list_again(self, request: str,
                                limit: int) -> Optional[Dict[str, Any]]:
         """직전에 훑은 컬렉션을 이번 조건으로 다시 답한다.
@@ -4459,13 +5217,23 @@ class ToolService:
         # "여유 20% 미만": keep the rows under the line here. Left to the
         # model, the answer was every datastore, called "the ones under 20%".
         matched = ""
+        matched_by = ""
         filter_note = ""
         filtered_on: List[str] = []
+        power_unread = 0
         if request and isinstance(payload, list):
             before = len(payload)
             notes: List[str] = []
+            # "연결 끊긴 호스트 있어?" (QA of #1158) got the whole list, with no word that it was not filtered.
+            payload, matched_by = host_connection.keep(payload, request)
+            if matched_by:
+                notes.append(f"connection: {len(payload)} of {before}")
             # "꺼져 있는 VM": the power word is a filter here too.
             kept = power_filter(payload, request)
+            if op.full_path == "/api/vcenter/host":
+                # vCenter gives no power state for a host it lost: counted as one that is not off, it was "0대" (#1195).
+                silent = [dict(h, power_state="") for h in payload if isinstance(h, dict) and str(h.get("power_state") or "").lower() in ("", "unknown")]
+                power_unread = len(silent) if silent and len(kept) != len(payload) and not power_filter(silent, request) else 0
             if len(kept) != len(payload):
                 notes.append(f"power: {len(kept)} of {len(payload)}")
                 payload = without_constant_power(kept, request, int(self.config.max_response_chars))
@@ -4490,7 +5258,22 @@ class ToolService:
         sort_note = ""
         datastore_list = (bool(request) and op.full_path == "/api/vcenter/datastore"
                           and isinstance(payload, list))
-        fullest = ""
+        fullest = reach_note = ""
+        local = asked_plainly.local_asked(request) if datastore_list and payload else None
+        if local is not None:
+            before_reach = len(payload)
+            payload, reach_note = await self._by_reach(payload, local)
+            if len(payload) != before_reach:
+                matched = f"{len(payload)} of {before_reach}"
+        by_figure, largest_first = asked_plainly.datastore_order(request) if datastore_list else ("", False)
+        if by_figure:
+            sort = ""                                      # the sentence says it all; the sort read off it was the id column
+        if datastore_list and sort:
+            # The kind of thing listed is no column to sort by: "데이터스토어 용량 큰 순으로" was "datastore_capacity_size", and that went by the id column `datastore`.
+            words = sort.split()
+            kept_words = [w for w in words[0].split("_") if w.lower() not in ("datastore", "datastores", "store", "local")]
+            sort = " ".join(["_".join(kept_words), *words[1:]]) if kept_words else sort
+        all_free = asked_plainly.free_total(payload, request) if datastore_list else ""
         if datastore_list:
             ranked = sort_rows([r for r in payload if isinstance(r, dict)
                                 and isinstance(r.get("free_pct"), (int, float))], "free_pct asc")
@@ -4500,7 +5283,7 @@ class ToolService:
             # datastore that needs attention wherever vCenter listed it.
             # free_pct ascending is used_pct descending; ties keep vCenter's
             # order, and "나머지 보여줘" re-runs this with the same empty sort.
-            payload = sort_rows(payload, "free_pct asc")
+            payload = asked_plainly.in_datastore_order(payload, by_figure, largest_first) if by_figure else sort_rows(payload, "free_pct asc")
         if datastore_list and sort and not re.search(r"여유|free|capacity|용량", sort, re.I) and (
                 re.search(r"사용률|사용율|used|usage|utili", sort, re.I)
                 or (re.search(r"사용률|사용율", request or "")
@@ -4534,6 +5317,7 @@ class ToolService:
                              "call them the top or bottom of anything.")
                 top = 0
         showing = ""
+        raw_rows = payload
         total_rows = len(payload) if isinstance(payload, list) else 0
         if page_offset and isinstance(payload, list):
             # "나머지 보여줘": the same list, from the row the last page
@@ -4609,6 +5393,10 @@ class ToolService:
             if not request:
                 # query() drops this line; measuring it there cost a row.
                 out = {"request": prepared.describe(), **out}
+            elif order_refused(request):
+                # "전원 on 인 VM 전부 꺼줘" (#953 C-18): the list, and the line that says no VM was switched -- in the
+                # result the fit measures, as the fleet answers carry it (_finish_query moves it into the headline).
+                out["refused_order"] = order_refused(request, vm=op_id == "get_api_vcenter_vm")
             if showing:
                 out["showing"] = showing
             if page_offset and row_count(data):
@@ -4618,6 +5406,10 @@ class ToolService:
             if matched:
                 out["matched"] = matched
                 out["filter"] = filter_note
+                if matched_by:
+                    out["matched_by"] = matched_by                 # what the first line calls them (korean_headline)
+                if power_unread:
+                    out["power_unread"] = power_unread             # said behind it
             # The paging offer is part of the answer, so it is measured with
             # it -- added afterwards it pushed a fitted answer over the cap.
             # Offer the rest when this page came up short of what was
@@ -4693,6 +5485,10 @@ class ToolService:
         # stopped at, so the next turn's "나머지 보여줘" continues it instead
         # of searching for an API called "나머지". Only a query() list is
         # paged: a bare invoke_api call is the model's own business.
+        if request and not total_rows and isinstance(raw_rows, list) and result.get("ok"):
+            # None is an answer too, and there is nothing after it: "VM 목록" -> "연결 끊긴 호스트 있어?" (0대) -> "나머지 보여줘" went on
+            # with the VMs of two answers back (QA of #1174, H1). The usual answer to such a question is none.
+            self.turns.remember_unpaged()
         if request and total_rows and result.get("ok"):
             delivered = page_offset + row_count(result.get("data"))
             # Remembered whenever the collection has rows beyond what was
@@ -4709,6 +5505,10 @@ class ToolService:
         # 없이 조건만 말해도 같은 컬렉션에 다시 물을 수 있어야 한다.
         if request and result.get("ok") and total_rows:
             self.turns.remember_last_list(op_id)
+        if all_free and result.get("ok"):
+            result["free_total"] = all_free
+        if reach_note and result.get("ok"):
+            result["reach_note"] = reach_note              # said once the answer has its first line (query)
         if datastore_list and result.get("ok") and fullest:
             self._keep_space_subject(fullest, from_list=True)
         return result
@@ -4724,6 +5524,9 @@ class ToolService:
             breakdown.
         """
         info: Dict[str, Any] = {
+            # First, so it is read before the rest: "vCenter 서비스 상태 보여줘" was answered with this page as the services' state (158, 12-28).
+            "note": ("이 MCP 서버 자신의 정보(색인·접속·정책)이며 vCenter 서비스 상태가 아닙니다. 서비스 상태는 vcenter_query 에 "
+                     "\"vCenter 서비스 상태 보여줘\" 로 조회하세요. (This MCP server's own info, not vCenter's service status.)"),
             # 서버가 실제로 적재한 소스의 지문. 배포가 됐는지 여기서 확인한다.
             "build": source_hash(),
             "spec_index": self.index.stats(),
@@ -4772,6 +5575,46 @@ class ToolService:
         if size(info) > cap:
             info["spec_index"].pop("specs", None)
         return info
+
+    async def _by_reach(self, rows: List[Any], local: "asked_plainly.Local") -> Tuple[List[Any], str]:
+        """(the datastores that are one host's own, or those that are not, what is said of the cut). Which is which is the SDK's to say; not read, the list stays whole and
+        the line says so -- "로컬 데이터스토어 빼고" listed them with no word."""
+        what = "로컬(호스트 한 대에만 연결된) 데이터스토어"
+        try:
+            if self.vim is None or not VIM_AVAILABLE:
+                raise RuntimeError("no SDK")
+            mounts = await self.vim.collect(self.vim_type("Datastore"), ["name", "host"]) or []
+            hosts = await self.vim.collect_map(self.vim_type("HostSystem"), ["name"]) or {}
+            # By the id: two datastores of two datacenters may have one name. By the name where the row has no id, and then only one that is alone.
+            on: Dict[str, List[str]] = {}
+            for m in mounts:
+                at = [str(getattr(getattr(h, "key", None), "_moId", "") or "") for h in m.get("host") or []]
+                on[str(m.get("_moid") or "")] = at
+                on["name:" + str(m.get("name"))] = [] if "name:" + str(m.get("name")) in on else at
+            def mounted(r: Dict[str, Any]) -> List[str]:
+                moid = str(r.get("datastore") or r.get("_id") or "")
+                return on.get(moid) or [] if moid in on else on.get("name:" + str(r.get("name"))) or []
+            unread = [r for r in rows if not mounted(r)]
+            here = {first_label(str(h.get("name") or "")) for h in hosts.values()}
+            if local.hosts and (not here or "" in here):
+                raise RuntimeError("no names of hosts")
+            if len(unread) == len(rows):
+                raise RuntimeError("no mounts")
+        except Exception as exc:                           # noqa: BLE001
+            log.warning("mounts of datastores not read (%s)", scrub_text(exc, self.config.vc_user, self.config.vc_password))
+            return rows, "어느 데이터스토어가 로컬인지 읽지 못해, '로컬' 은(는) 조건으로 적용하지 않았습니다."
+        lost = [h for h in local.hosts if first_label(h) not in here]
+        nobody = f"이름이 '{', '.join(lost)}' 인 호스트를 찾지 못했습니다(호스트 {len(hosts)}대 확인)." if lost else ""
+        if lost and len(lost) == len(local.hosts):
+            return (rows if local.out else []), nobody
+        wanted = {first_label(h) for h in local.hosts}
+        def its_own(r: Dict[str, Any]) -> bool:
+            at = mounted(r)
+            return len(at) == 1 and (not wanted or first_label(str((hosts.get(at[0]) or {}).get("name") or "")) in wanted)
+        kept = [r for r in rows if r in unread or not its_own(r)] if local.out else [r for r in rows if its_own(r)]
+        whose = ", ".join(h for h in local.hosts if h not in lost)
+        said = " ".join(filter(None, (nobody, f"{whose + ' 의 ' if whose else ''}{what}{'를 뺐습니다' if local.out else '만입니다'}.")))
+        return kept, said + (f" {len(unread)}개는 연결된 호스트를 읽지 못했습니다." if unread else "")
 
     def _reads_storage_policies(self) -> bool:
         """Whether the loaded spec has the storage-policy list (GET /api/vcenter/storage/policies)."""
@@ -5119,6 +5962,1406 @@ class ToolService:
         instead of continuing a stale list of this one; every real answer
         notes itself so the next "나머지" finds its way back.
         """
+        marked = isinstance(request, str) and (VKS_PRESENCE_MARK in request or request.startswith(LOG_PLACE_MARK)
+                                               or vmtopology.PROBE_MARK in request)
+        if marked:                                         # the gateway's own look-ups: not a turn of the conversation
+            return await self._query_turn(request, name, query, select, limit, sort, top)
+        if isinstance(request, str) and not (name or query) and not plainask.list_instead(request):
+            # "클러스터 목록 말고 데이터스토어 용량" (#1213). Before every reader: a pointer in the second half ("… 말고 이 호스트 VM 목록"), the last
+            # question, the count line and "나머지 보여줘" are then the second kind's too. "X 목록 말고 Y 목록" is list_instead's (K-76).
+            request = vm_conditions.instead_of(request) or request
+        request = asked_plainly.spelled(request)
+        known = asked_plainly.known_as(request, name) if not (query or select) else None
+        if known is not None:
+            request = known.request
+            if known.kind == "given_disk":
+                sort, top = "", 0                          # the model's own guess at a column, for the list the sentence came to before
+        if isinstance(request, str) and not query:
+            others = uplinks.of_the_rest(request)
+            if others and [f.key for f in match_fleet_queries(others)][:1] == ["host_uplinks"]:
+                request = others                           # before every reader of a next page
+            last, at, _, _ = self._asked_last()
+            if not name and snapshot_ask.next_ones(request) and self.turns.recall_fleet() == "vm_snapshots" and last \
+                    and (asks_for_rest(last) or last == self.turns.recall_fleet_request()) and time.time() - at <= LAST_QUESTION_TTL and not self.handoff.other_answered_later():
+                request = "나머지 보여줘"
+            of_them = vm_conditions.no_gpu_of(last, request) if last and not name and time.time() - at <= LAST_QUESTION_TTL and not self.handoff.other_answered_later() else ""
+            # "GPU 없는 것만" under a list of VMs: of those. It was the VMs with one, of every host.
+            request = of_them if of_them and vm_conditions.wants_no_gpu(of_them) else request
+            request = vm_conditions.as_without_gpu(request) or vm_conditions.as_placed_version(request) or request
+            if not name:
+                same = last and self.turns.recall_fleet() == "vm_datastore" and time.time() - at <= LAST_QUESTION_TTL and not self.handoff.other_answered_later()
+                request = same and vm_scope.so_many_given_disk(last, request) or vm_scope.by_given_disk(request) or manual_ask.in_the_manuals_words(request) or request
+        if SHOWN.get() is not None:                        # a question of this service's own, inside an answer
+            return await self._answer_one(request, name, query, select, limit, sort, top)
+        # Whether the answer right before this one was a place's VMs (_query_named). A next page is still that list.
+        call = _Call()
+        placed = getattr(self, "_place_now", None)
+        call.place_was, self._place_now = placed, placed if isinstance(request, str) and asks_for_rest(request) else None
+        call.period_was, self._period_now = getattr(self, "_period_now", None), None
+        whose, of = getattr(self, "_joined_now", None) or ("", "")
+        call.joined_was, self._joined_now = of if whose == self.turns.session_key() else "", None
+        call.by_value = getattr(self, "_by_value", False)
+        # Of this conversation and not older than its last question: with VC_TURN_MEMORY=session another user's place was named in the note.
+        whose, noted_at, cut = getattr(self, "_cut_now", None) or ("", 0.0, "")
+        call.cut_was = cut if whose == self.turns.session_key() and time.time() - noted_at <= LAST_QUESTION_TTL else ""
+        self._cut_now = self._cut_now if call.cut_was and isinstance(request, str) and asks_for_rest(request) else None     # what the list on screen was said not to be cut by
+        turn, held_turn = ContextBox.BOUNDARY.get(), getattr(self, "_turn_seen", None)
+        held_turn = held_turn[1:] if held_turn is not None and held_turn[0] == self.turns.session_key() else None
+        call.list_was = None
+        if turn is not None and (held_turn is None or turn is not held_turn[0]):
+            # A new question of the user's. Where the one before was answered by the gateway or another product out of questions of its own ("esx11 원인 분석해줘"), those are
+            # no list the user saw: what was on screen before them is still what "3개만" is after.
+            if held_turn is not None and not turn.gave_at(held_turn[0], self.turns.target):
+                call.place_was, call.period_was, call.list_was, call.cut_was, call.by_value = held_turn[1:]
+            self._turn_seen = (self.turns.session_key(), turn, call.place_was, call.period_was, call.list_was or self._asked_last()[:2], call.cut_was, call.by_value)
+        rest = isinstance(request, str) and asks_for_rest(request)
+        held = self._not_applied
+        call.not_applied = held if rest else (("", ""), "")
+        boundary = ContextBox.BOUNDARY.get()
+        if self.handoff.other_answered_later():
+            self.turns.saw(lambda held: ({}, ()))          # another server's answer this one knows nothing of
+        for said in boundary.since(self.turns.target) if boundary is not None else ():
+            self.turns.saw(lambda held, said=said: (after(held, said, own=False), ()))
+        token, places, of_call = SHOWN.set({}), _PLACES_READ.set({}), _CALL.set(call)
+        try:
+            that_vm = self._vm_before_the_list(request, name) if not query else ""
+            result, asked_as = await self._pointed_answer(request, name, query, select, limit, sort, top)
+            if that_vm:
+                self._say_which_vm(result, that_vm)
+            of_reach, all_free = (result.pop("reach_note", ""), result.pop("free_total", "")) if isinstance(result, dict) else ("", "")
+            if of_reach:
+                self._with_place_note(result, of_reach)
+            if all_free:
+                result["headline"] = f"{all_free} {result.get('headline') or korean_headline(result) or ''}".strip()
+                self._within_the_cap(result)
+            if known is not None and known.kind and isinstance(result, dict) and result.get("ok"):
+                self._say_over(result, known.kind)
+            await self._say_no_such_cluster(result)
+            left_out = result.pop("templates_left_out", 0) if isinstance(result, dict) else 0
+            if left_out:
+                self._say_the_templates(result, left_out)
+            self._say_gpu_order(result, vm_scope.order(str(request)))
+            if call.left_in and isinstance(result, dict) and result.get("templates") and (result.get("used") or {}).get("query") != "vm_placement":      # that one reads the names itself
+                self._with_place_note(result, vm_conditions.not_left_out(call.left_in))
+            if isinstance(result, dict) and result.get("templates") and _NOT_CUT.search(str(result.get("headline") or "")):
+                # Behind all that says so: they fit what was applied, and that is not all that was asked.
+                result["headline"] = re.sub(r"조건에 맞는 (?=VM|템플릿)", "적용한 조건으로 고른 ", result["headline"])
+            if rest:
+                self._say_again_what_was_not_applied(result)
+            elif not call.not_applied[1] and (not isinstance(result, dict) or self._list_key(result) != held[0] or result.get("resolved_name")):
+                call.not_applied = held                   # an answer in between that is no such list: the next page is still of the one before it
+            self._not_applied = call.not_applied
+            if not rest and isinstance(result, dict) and {"vm_hardware_version", "vm_resource_pool"} & set(str((result.get("used") or {}).get("query") or "").split("+")):
+                self._version_line = (self.turns.session_key(), self.turns.recall_fleet_request(), str(result.get("headline") or korean_headline(result) or ""), call.of_which)
+            if not rest and isinstance(result, dict) and result.get("ok") and not result.get("error"):
+                # Under one that was not, "이름순으로" is not either: the sentence it is kept as has lost the pool by then.
+                self._by_value = vm_scope.of_a_value(result.get("used") or {}, self._asked_last()[0] or "", str(request)) and (call.by_value or not vm_period.asks_of_the_last(str(request)))
+            said = digest(result, *asked_as, _ROW_KINDS, SHOWN.get() or {})
+            shown = [k for k, n in (said.get("shown") or {}).items() if len(n) == 1]
+            last_vm = self.turns.recall() if said.get("vms") == "many" else None
+            of_vm = last_vm.name if last_vm is not None and last_vm.leaf == "vm" else ""
+            self.turns.saw(lambda held: (after(held, said, own=True, vm=of_vm), [*shown, *(OWNERS + k for k in shown), *([MANY] if of_vm else [])]))
+        finally:
+            SHOWN.reset(token)
+            _PLACES_READ.reset(places)
+            _CALL.reset(of_call)
+        if boundary is not None:
+            boundary.answered.add(self.turns.target)
+        return result
+
+    def _say_over(self, result: Dict[str, Any], kind: str) -> None:
+        """What a sentence asked in other words still wants said over the answer (asked_plainly.known_as)."""
+        if kind == "who":
+            self._with_place_note(result, asked_plainly.WHO_LINE)
+        elif kind == "backup" or kind.startswith("two:"):
+            head = str(result.get("headline") or korean_headline(result) or "")
+            one, _, other = kind[4:].partition("|")
+            if head and not result.get("redirect"):
+                result["headline"] = f"{asked_plainly.BACKUP_LINE if kind == 'backup' else asked_plainly.two_lists_line(one, other)} {head}"
+                if other:
+                    result["next"] = [f"{other} 보여줘", *(n for n in result.get("next") or [])][:3]
+                self._within_the_cap(result)
+            elif kind == "backup" and result.get("reply"):
+                # A host by that name: its card came with no word on the backup asked of.
+                result["reply"] = f"{asked_plainly.BACKUP_LINE.partition(' 아래는')[0]}\n\n{result['reply']}"
+        elif kind != "given_disk":
+            data = result.get("data")
+            # By its rows: `truncated` is set where a column was dropped for the cap as well.
+            whole = not result.get("showing") and isinstance(data, dict) and str(data.get("_note") or "").startswith("all ")
+            line = asked_plainly.host_with(str(result.get("table") or ""), kind) if kind in ("fewest", "most") else \
+                (asked_plainly.over_the_table if not kind.startswith("state:") else lambda k, t: asked_plainly.cluster_state_line(k[6:], t))(kind, str(data.get("table") or "") if isinstance(data, dict) and whole else "")
+            head = str(result.get("headline") or korean_headline(result) or "")
+            if line and head:
+                result["headline"] = f"{line} {head}"
+                self._within_the_cap(result)
+
+    def _vm_before_the_list(self, request: Any, name: Any) -> str:
+        """The VM that "그 VM 사양" is answered with though a list of several VMs came after it (158, 12-29: 40 of "seg-test 에 붙은 VM", and the page of
+        a VM asked about long before); "" for any other sentence. "이 VM" does go on through a list (admin's QA of #1178, second round), so it is said."""
+        if not isinstance(request, str) or not one_of_the_vms(name if isinstance(name, str) else "", request):
+            return ""
+        last, held = self.turns.recall(), self.turns.recall_seen(MANY)
+        return held if last is not None and held and last.leaf == "vm" and last.name == held else ""
+
+    def _say_which_vm(self, result: Any, vm: str) -> None:
+        """In the first line, in place of `assumed`, which is not always given ("bvx-mcp에는 스냅샷이 없습니다") and not always printed."""
+        if not isinstance(result, dict) or not result.get("ok") or result.get("error") or result.get("redirect") or not same(str(result.get("resolved_name") or ""), vm):
+            return
+        head, text = str(result.get("headline") or korean_headline(result) or ""), str(result.get("reply") or "")
+        room = max(int(self.config.max_response_chars), wire_len(slim_result(copy.deepcopy(result))))
+        for line in (f"앞의 목록이 아니라 그 전에 다룬 VM {vm} (으)로 읽었습니다. 다른 VM 이면 이름을 알려주세요.", f"앞의 목록이 아니라 그 전에 다룬 VM {vm} 입니다."):
+            told = dict(result, headline=f"{line} {head}".strip())
+            told.pop("assumed", None)
+            if text:
+                told["reply"] = f"{line} {text}" if head and text.startswith(head) else f"{line}\n\n{text}"
+            if wire_len(slim_result(copy.deepcopy(told))) > room:
+                told["next"] = (told.get("next") or [])[:1]
+            if wire_len(slim_result(copy.deepcopy(told))) <= room:
+                result.pop("assumed", None)
+                result.update(told)
+                return
+        # No room for it: `assumed` stands as it was, and no row of the answer goes for the line.
+
+    async def _pointed_answer(self, request: str, name: str, query: Any, select: str, limit: int, sort: str,
+                              top: int) -> Tuple[Dict[str, Any], Tuple[str, str]]:
+        """The answer, with "이 호스트", "이 클러스터", "이 데이터스토어", "이 네트워크" read as the one of that kind just shown (pointing.py; "이 VM"
+        is _query_body's, as ever), and the question as it was asked then. Asked back when there is none, when the sentence is about something beside it, and when the answer turns
+        out not to be about it: a list of everything under one object's name is a wrong answer."""
+        def as_asked(result: Any) -> Tuple[Any, Tuple[str, str]]:
+            return result, (request if isinstance(request, str) else "", "" if is_pointer(name) else name)
+        async def plain() -> Dict[str, Any]:
+            return await self._answer_one(request, name, query, select, limit, sort, top)
+        if isinstance(request, str) and not (query or select or sort or top) and self.vim is not None and VIM_AVAILABLE:
+            vm, of_host, sure = host_of_asked(request, name)
+            on_it = await self._host_of_vm(request, vm, of_host, sure, limit) if vm else None
+            of_cluster = await self._hosts_of_a_cluster(request, name, limit) if on_it is None else None
+            if of_cluster is not None:
+                return of_cluster, (request, name)
+            by = subject_by.asked(request, name)
+            if on_it is not None and by is not None and by.kind == "vm" and (on_it[0].get("used") or {}).get("op_id") == "get_api_vcenter_host":
+                on_it = None                               # its bare record, with nothing of what was asked ("메모리은?"): read by the older rule
+            if on_it is not None:
+                return on_it[0], (f"{on_it[1]} 호스트 {of_host}" if on_it[1] else request, on_it[1])
+            theirs = await self._of_its_object(request, by, limit) if by else None
+            if theirs is not None:
+                # Kept as asked of the object: "이 호스트" and "이 VM" after it are that one.
+                if theirs[1] and by.kind in ("address", "name"):
+                    self.turns.point_at(theirs[1], "/api/vcenter/vm")
+                return theirs[0], (by.again.format(theirs[1]) if theirs[1] and by.again not in SHORT_ASKS else request, theirs[1])
+        if isinstance(name, str) and re.fullmatch(r"(?:이|그|저|해당)\s*호스트(?:의|은|는)?", name.strip()):
+            name = "이 호스트"                              # "이호스트", "이 호스트의" were looked for as names
+        if isinstance(request, str):
+            # "ks-vcs9-mgmt 의 이 호스트 버전": this vCenter's own name in front of the pointer is where, not another host.
+            where = re.match(r"\s*([A-Za-z0-9][\w.-]*)\s*(?:(?:에서|의|에\s*있는)\s+)(?=(?:이|그|저|해당)\s*\S)", request)
+            request = request[where.end():] if where and self._is_this_vcenter(where.group(1)) else request
+        kind = pointed(name, request) if isinstance(request, str) and not query else ""
+        if isinstance(request, str) and not query and not _call().no_vm and pointed("", request) == "host" and self.vim is not None and VIM_AVAILABLE:
+            who = owner_named(request, "host")             # "rainbow-sr01-ds-01 구동 중인 그 호스트 뭐야?", which host_of_asked does not read
+            # Only where being a place would change whose host is meant: of "esx10 의", "rainbow-cluster 의" the particle says it already.
+            vms = await self._vm_names() if who and not owner_named(request, "host", no_vm=who) else None
+            if vms and who.lower() not in {v.lower() for v in vms}:
+                await self._is_a_place(request, who)
+        if not kind and name and isinstance(request, str) and not query:
+            # "bvx-testvm01 이 있는 그 호스트 버전" with name=esx10: the model filled in the host shown last, whoever's.
+            said_kind = pointed("", request)
+            last_one = self.turns.recall_seen(said_kind) if said_kind else ""
+            if last_one and same(name, last_one) and owner_named(request, said_kind, last_one, owners_of({OWNERS + said_kind: self.turns.recall_seen(OWNERS + said_kind)}, said_kind), _call().no_vm):
+                return as_asked(dict(_NO_PREVIOUS))
+        if not kind or asks_for_solution(request) or asks_for_rest(request):
+            return as_asked(await plain())
+        documents = wants_kb(request) and not (kind == "datastore" and asks_datastore_space_users(request))
+        if documents:
+            answered = await plain()
+            if not isinstance(answered, dict) or not answered.get("ok") or answered.get("redirect") or answered.get("error") \
+                    or "kb" in (answered.get("source"), (answered.get("used") or {}).get("source")):
+                return as_asked(answered)                  # a document; anything live is of every object, and asked again below
+        found = self.turns.recall_seen(kind)
+        found = "" if names_another(request, kind, found, owners_of({OWNERS + kind: self.turns.recall_seen(OWNERS + kind)}, kind), _call().no_vm) else found
+        if not found:
+            if unsupported_topic(request) is not None:
+                # "이 호스트 CPU 사용률": another product's question, and that product's to ask back.
+                handed = await plain()
+                if isinstance(handed, dict) and handed.get("redirect"):
+                    return as_asked(handed)
+            return as_asked(dict(_NO_PREVIOUS))
+        log.info("pointer: %r is %s %r", name or request, kind, found)
+        if kind == "host" and self.vim is not None and VIM_AVAILABLE and subject_by.only_uptime(without_it(request, kind) if pointed("", request) else request):
+            # The host's state came, with no uptime in it.
+            note = f"직전에 다룬 {found} 를 가리키는 것으로 보고 답했습니다. 다른 대상이면 이름을 알려주세요."
+            return dict(await self._uptime_of(request, found), assumed=note), (with_name(request, kind, found), found)
+        in_name = kind in ("host", "cluster") or asks_vcenter_alarms(request)
+        # vCenter's alarms are read by the name beside a sentence that has none; with one in it the sentence is Operations'.
+        said = request if asks_vcenter_alarms(request) else with_name(request, kind, found)
+        last, named = self.turns.recall(), self._named_last
+        was = (last.name, last.collection, last.identifier) if last is not None else ("", "", "")
+        _SWEPT.set(None)
+        # "ks-mgmt-cl01 클러스터 호스트 정보" is the older rules', whose table has the builds: "이 클러스터 호스트 정보" was that, and "ks-mgmt-cl01 호스트 정보" the hosts' own (T-09).
+        of_it = said.replace(f"{found} 클러스터", found, 1) if kind == "cluster" else said
+        of_it = of_it if kind == "cluster" and cluster_hosts_asked(of_it, found)[1] == "info" else said
+        result = await self._hosts_of_a_cluster(of_it, found, limit) if kind == "cluster" and not (select or sort or top) else None       # "이 클러스터 호스트 목록"
+        if result is None and kind == "host" and asked_plainly.host_size(request) and not (select or sort or top):
+            sized = await self._answer_one(f"{found} 정보", "", None, "", limit, "", 0)
+            result = sized if isinstance(sized, dict) and sized.get("ok") and not sized.get("error") and is_about(sized, found) else None
+        if result is None:
+            result = await self._answer_one(said, found if in_name else "", None, select, limit, sort, top)
+        # "이 VM" after it is the VM before it, not this host: the REST lookup of a host takes the object's place in the memory.
+        self.turns.put_object_back(*was)
+        self._named_last = named
+        if isinstance(result, dict) and result.get("ok") and not result.get("error") and not result.get("redirect"):
+            of = _call().hosts_of if kind == "cluster" and (result.get("used") or {}).get("query") == "cluster_hosts" else {found}
+            if not is_about(result, found) or not all(same(c, found) for c in of):          # "ESXi 호스트 34대 — 클러스터 11개(…, PROD, …)" has the name, and is of them all
+                state, swept = vm_conditions.only_a_state(without_it(request, kind)), _SWEPT.get()
+                if not state or not swept or not str(result.get("matched") or "").startswith("0 of "):
+                    return as_asked(dict(_NO_PREVIOUS))
+                # "이 데이터스토어에 꺼진 VM 있어?": no row to have its name. What was looked for is said, and what was not read.
+                total, unread = swept
+                result["headline"] = (f"{found}: {state} 이 없습니다(VM {total}대 확인)." if not unread else
+                                      f"{found} 에서 {state} 을 찾지 못했습니다. VM {total}대 중 {unread}대는 {KIND_WORD[kind]}나 전원 상태를 읽지 못해, 없다고 할 수 없습니다.")
+            note = f"직전에 다룬 {found} 를 가리키는 것으로 보고 답했습니다. 다른 대상이면 이름을 알려주세요."
+            if "assumed" not in result and wire_len(slim_result(dict(result, assumed=note))) <= int(self.config.max_response_chars):
+                result["assumed"] = note
+        return result, (said, found)
+
+    async def _of_its_object(self, request: str, by: "subject_by.Asked", limit: int) -> Optional[Tuple[Dict[str, Any], str]]:
+        """(the answer about the VM with that address or name, or the host that VM runs on; the object's name), None to leave the sentence as it was."""
+        if by.kind == "address":
+            try:
+                raw = await self._read_ip_owners()
+                found = ip_owner.find(raw, by.who)[0]
+            except Exception as exc:                       # noqa: BLE001
+                log.warning("vm of an address: SDK read failed (%s)", scrub_text(exc, self.config.vc_user, self.config.vc_password))
+                return await self._ip_owner(request, by.who), ""       # reads again, and says what it could not
+            if len(found) != 1 or found[0]["kind"] != "VM":
+                # None, a host's vmk, or several: whose it is, and no VM is chosen for the user.
+                out = await self._ip_owner(request, by.who, raw)
+                if len({r["name"] for r in found if r["kind"] == "VM"}) > 1:
+                    out["headline"] = f"{out['headline']}\nVM 을 하나로 정할 수 없어 물으신 내용은 답하지 않았습니다. VM 이름으로 다시 물어 주세요."
+                return out, ""
+            who, line = str(found[0]["name"]), f"IP {by.who} 는 VM {found[0]['name']} 의 주소입니다. {by.aside}".strip()
+        elif by.kind == "name":
+            who, line = vmnamed.resolve(await self._vm_names() or [], by.who), ""
+            if not who:
+                return None
+        else:
+            try:
+                vms = await self.vim.collect(self.vim_type("VirtualMachine"), ["name", "runtime.host"]) or []
+                hosts = await self.vim.collect_map(self.vim_type("HostSystem"), ["name"]) or {}
+            except Exception as exc:                       # noqa: BLE001
+                log.warning("host of a VM: SDK read failed (%s)", scrub_text(exc, self.config.vc_user, self.config.vc_password))
+                return None
+            vm = vmnamed.resolve([str(v.get("name") or "") for v in vms], by.who)
+            on = {str((hosts.get(getattr(v.get("runtime.host"), "_moId", None)) or {}).get("name") or "") for v in vms if vm and v.get("name") == vm}
+            who = next(iter(on)) if len(on) == 1 else ""   # two VMs of one name (two folders) may be on two hosts
+            if not who:
+                return None
+            # "… 이 있는 호스트는?" is answered as _say_which_host says it, and with what the host is.
+            line = f"{vm} 은(는) {who} 에 있습니다." if which_host(request, vm) and pointed("", request) != "host" else f"VM {vm} 은(는) 호스트 {who} 에 있습니다."
+        log.info("asked of %s: %r", who, request)
+        if by.again == "host uptime":
+            return await self._uptime_of(request, who, line), who
+        if by.again in SHORT_ASKS:
+            token = _SHORT_ASKED.set((by.again, ""))
+            try:
+                # Its page itself first: a sentence with a name like "esx09-holodeck-911b", a VM's, is sent to the hosts' routes.
+                page = await self._vm_detail(who)
+                if page is not None:
+                    self._begin_question(request, who)
+                    out = self._finish_query(self._account(page), request, False, False)
+                else:
+                    out = await self._query_turn(SHORT_ASKS[by.again], who, None, "", limit, "", 0)
+            finally:
+                _SHORT_ASKED.reset(token)
+        else:
+            out = await self._answer_one(by.again.format(who), "" if "{}" in by.again else who, None, "", limit, "", 0)
+        if by.kind == "vm" and isinstance(out, dict) and out.get("error") == "not_found":
+            return self._host_alone(request, who, line, "그 호스트의 정보는"), who          # "… esx09 에 있습니다. 'esx09' 이라는 이름의 호스트가 없습니다"
+        if isinstance(out, dict) and (out.get("ok") or out.get("error") == "not_found"):
+            head, text = str(out.get("headline") or korean_headline(out) or ""), str(out.get("reply") or "")
+            out["headline"] = f"{line} {head}".strip()
+            if by.kind == "vm" and head and text.startswith(head):
+                # `reply` is what is printed: without the line there the user was not told whose host it is.
+                whole = dict(out, reply=f"{line} {text}")
+                fits = wire_len(slim_result(dict(whole, used=dict(out.get("used") or {})))) <= int(self.config.max_response_chars)
+                out = whole if fits else out
+        return out, who
+
+    def _host_alone(self, request: str, who: str, line: str, unread: str) -> Dict[str, Any]:
+        """Which host a VM is on, where nothing more of that host could be read. The question was begun by the read that failed."""
+        show("host", [who])
+        out = {"ok": True, "status": 200, "data": [], "resolved_name": who, "used": {"source": "vsphere-sdk", "query": "vm_placement"},
+               "note": "Reply with `headline` only.", "headline": f"{line} {unread} 읽지 못했습니다."}
+        return self._finish_query(self._account(out), request, False, False)
+
+    async def _uptime_of(self, request: str, who: str, line: str = "") -> Dict[str, Any]:
+        """One host's uptime, as the address's answer says it."""
+        try:
+            said = ip_owner.host_uptime(await self._read_ip_owners(), who)
+        except Exception as exc:                           # noqa: BLE001
+            log.warning("host uptime: SDK read failed (%s)", scrub_text(exc, self.config.vc_user, self.config.vc_password))
+            said = ""
+        self._begin_question(request, who)
+        show("host", [who])
+        self.turns.remember_unpaged(ip_owner.NO_MORE)
+        out = {"ok": True, "status": 200, "data": [], "resolved_name": who, "used": {"source": "vsphere-sdk", "query": "ip_owner", "owner": "host"},
+               "note": "Reply with `headline` only.", "headline": f"{line} {said or '그 호스트의 업타임은 읽지 못했습니다.'}".strip()}
+        return self._finish_query(self._account(out), request, False, False)
+
+    async def _answer_one(self, request: str, name: str, query: Any, select: str, limit: int, sort: str, top: int) -> Dict[str, Any]:
+        """One question, a short one ("IP는?") as the VM's just answered (vm_detail.short_ask)."""
+        box = CONTEXT_BOX.get()
+        if box is None or "object" not in box.read:
+            # A server of its own, or the ledger's follow off or only watched: as it was before short questions (CLAUDE.md,
+            # the ledger's context, condition 2). What the user saw last is the gateway's to know.
+            return await self._query_named(request, name, query, select, limit, sort, top)
+        asked = "" if query or select or sort or top else short_ask(request if isinstance(request, str) else "")
+        vm = self._the_vm_just_answered(box) if asked else ""
+        if vm and (not name or name.strip().lower() == vm.lower()):
+            token = _SHORT_ASKED.set((asked, "" if name else _ASSUMED_VM.format(vm)))
+            try:
+                result = await self._query_turn(SHORT_ASKS[asked], vm, None, "", limit, "", 0)
+            finally:
+                _SHORT_ASKED.reset(token)
+        else:
+            result = await self._query_named(request, name, query, select, limit, sort, top)
+        if isinstance(result, dict) and result.get("ok") and not result.get("error") and not result.get("redirect"):
+            box.answered.add(self.turns.target)
+        shown = self._one_vm_of(result)
+        box.one_vm = (self.turns.target, shown) if shown else ("", "")
+        if shown:
+            last = self.turns.recall()
+            if last is None or (last.name, last.collection) != (shown, "/api/vcenter/vm"):
+                # A sweep narrowed to one VM ("<VM> 스냅샷 있어?") remembered none: "이 VM NIC 상태" after it had no VM, or an older one.
+                self.turns.point_at(shown, "/api/vcenter/vm")
+        return result
+
+    async def _query_named(self, request: str, name: str, query: Any, select: str, limit: int, sort: str, top: int) -> Dict[str, Any]:
+        """_query_read, and where it found no read for the sentence, the page of the VM the sentence names."""
+        placed, instead = asked_plainly.where_of(request) if not (query or select or sort or top) else ("", "")
+        if placed and self.vim is not None and VIM_AVAILABLE and (not name or name.strip().lower() == placed.lower()) and vmnamed.resolve(await self._vm_names() or [], placed):
+            request = instead
+        first = asked_plainly.page_first(request) if not (query or select or sort or top) else ""
+        page = await self._page_of_the_named(first, name) if first else None
+        if page is not None:
+            return page
+        out = await self._query_read(request, name, query, select, limit, sort, top)
+        if query or select or sort or top or not isinstance(out, dict) or out.get("error") not in ("no_match", "needs_identifiers"):
+            return out
+        page = await self._page_of_the_named(request, name)
+        return out if page is None else page
+
+    async def _page_of_the_named(self, request: Any, name: Any) -> Optional[Dict[str, Any]]:
+        """"bvx-mcp IP", "bvx-mcp 의 OS 는?", "bvx-mcp": the page of that VM, what was asked in its first line. The search knows no such word,
+        so "찾을 수 없습니다" was said of a VM that is there (158, 12-28). Asked only where the answer was to be that nothing matched, and only of
+        a name the inventory has whole (vmnamed.asked_of_one); a host's name keeps what it had."""
+        if self.vim is None or not VIM_AVAILABLE or not isinstance(request, str) or not isinstance(name or "", str) or is_pointer(name or ""):
+            return None
+        found = vmnamed.asked_of_one(await self._vm_names() or [], request, name or "")
+        if found is None or await self._is_a_host(found[0]):
+            return None
+        token = _SHORT_ASKED.set((found[1], "")) if found[1] else None
+        try:
+            page = await self._vm_detail(found[0])
+        finally:
+            if token is not None:
+                _SHORT_ASKED.reset(token)
+        if page is None:
+            return None
+        self._begin_question(request, found[0])
+        return self._finish_query(self._account(page), request, False, False)
+
+    async def _query_read(self, request: str, name: str, query: Any, select: str, limit: int, sort: str, top: int) -> Dict[str, Any]:
+        """_query_turn, for a sentence whose object is said in a way the routes below lost and listed everything for (#1135):
+        a VM's own datastore or network."""
+        plain = isinstance(request, str) and self.vim is not None and VIM_AVAILABLE and not (query or select)
+        if not plain:
+            return await self._query_turn(request, name, query, select, limit, sort, top)
+        store = change_orders.datastore_mode(request)
+        if store:
+            # A datastore's own mode: the notice, and that datastore -- the sentence as it is lists the VMs on it.
+            of = change_orders.subject(request, name)
+            out = await self._query_turn(f"{of} 데이터스토어 용량 보여줘" if of else "데이터스토어 목록 보여줘", "", None, "", limit, sort, top)
+            if isinstance(out, dict) and not out.get("redirect"):
+                out["headline"] = f"{_READ_ONLY_ANY} {out.get('headline') or out.get('suggested_reply') or korean_headline(out) or ''}".strip()
+                if out.get("suggested_reply"):
+                    out["suggested_reply"] = out["headline"]
+            return out
+        if not name:
+            from .vim_client import _local_now
+            both = subject_by.of_several(vm_scope.without_order(request))
+            if both and vm_scope.order(request):
+                # "10.50.0.1, 10.50.0.2 VM 메모리 큰 순": the guest table has no memory, and every VM of the vCenter came.
+                return self._with_place_note(await self._query_turn(both, "", None, "", limit, "", 0), vm_scope.UNSORTED)
+            instead, unknown = vm_dropped.never(request)
+            if instead:
+                return self._with_place_note(await self._query_turn(instead, "", None, "", limit, sort, top), unknown)
+            added = vm_scope.of_no_value(request) and "추가된" in request      # "prod 리소스 풀의 올해 추가된 VM": the pools' table has the pool
+            request = both or not added and vm_age.as_made(request, _local_now()) or vm_dropped.oldest(request) or request
+            gone = vm_dropped.history(request) or vm_dropped.events(request) or vm_period.planned(request) or asked_plainly.not_read(request)
+            if gone:
+                self._begin_question(request, "")
+                self.turns.remember_rest_page(None)
+                return self._finish_query(self._account({"ok": True, "status": 200, "data": [], "headline": gone, "used": {"source": "vcenter"},
+                                                         "note": "Reply with `headline` only. No list was read."}), request, False, False)
+        else:
+            gone = vm_dropped.events(request) or asked_plainly.not_read(request, name)
+            if gone:
+                return self._finish_place({"ok": True, "status": 200, "data": [], "headline": gone, "used": {"source": "vcenter"},
+                                           "note": "Reply with `headline` only. No list was read."}, request)
+        plainly = await self._asked_plainly(request, name)
+        if plainly is not None:
+            return plainly
+        if not (sort or top):
+            undated = await self._no_creation_date(subject_by.creation_date_of(request, name))
+            if undated:
+                return self._finish_place({"ok": True, "status": 200, "data": [], "headline": undated, "used": {"source": "vsphere-sdk", "query": "vm_created"},
+                                           "note": "Reply with `headline` only."}, request)
+        if change_orders.maintenance(request) and not asks_for_vsan_precheck(request):      # a pre-check asked beside the order comes first
+            return await self._maintenance_ordered(request, name)
+        who, attribute = vm_conditions.vm_attribute_asked(request, name) if not (sort or top) else ("", "")
+        if who and (not name or any(f.key in ("vm_datastore", "vm_network") for f in match_fleet_queries(request))):
+            vm = vmnamed.resolve(await self._vm_names() or [], who)
+            if vm:
+                token = _SHORT_ASKED.set((attribute, ""))
+                try:
+                    return await self._query_turn(SHORT_ASKS[attribute], vm, None, "", limit, "", 0)
+                finally:
+                    _SHORT_ASKED.reset(token)
+        box = CONTEXT_BOX.get()
+        elsewhere = box is not None and box.last_of and box.last_of != {self.turns.target}      # what is on screen is another vCenter's
+        bounds = "" if name or elsewhere or sort or top else ", ".join(vm_counts.only_bounds(request))
+        if bounds:
+            # "메모리 32GB 이상인 것만" under "VM 목록" or "꺼진 VM 목록": of those (under the Windows VMs, _query_body's).
+            last, at, _, _ = self._asked_last()
+            before = vm_counts.asked(last) if last and time.time() - at <= LAST_QUESTION_TTL else None
+            if before is not None and before.kind == "vm" and not before.system and before.want != vm_counts.CONFIRM:
+                request = f"{bounds}인 {vm_counts.phrase(before)} 목록"
+        of_kind = vm_scope.vms_of_a_kind(request) if name else ""
+        if name and not elsewhere and not is_pointer(name) and name.lower() not in request.lower() and not self._is_this_vcenter(name) \
+                and (of_kind or vm_scope.lists_all_of(request, name) or vm_scope.ordered(request) or vm_scope.by_disk(request) or vm_scope.counts_them(request)):
+            # "꺼진 VM" sent with name="esx08" was all 63 that are off, "메모리 큰 순으로 VM" all 188: of that host, as the sentence with its name in it is.
+            vms = await self._vm_names()
+            there = (await self._place_of(name))[0] if vms and not vmnamed.resolve(vms, name) else []
+            if len(there) == 1 and there[0].kind in ("cluster", "host", "datastore", "network") and of_kind in ("", there[0].kind):
+                request, name = f"{name} {vm_scope.KINDS[there[0].kind][1]}의 {'VM 목록' if of_kind else request}", ""
+        aside = vm_conditions.left_out(request)
+        if aside is None and not name and not elsewhere:
+            # "꺼진 것만 보여줘", "총 몇 대야?" under "esx08 빼고 VM 목록": without esx08 still.
+            last, at, _, _ = self._asked_last()
+            more, state = vm_conditions.vms_asked(request) or (None, "")
+            held = vm_conditions.left_out(last) if last and more is not None and not more.kind and time.time() - at <= LAST_QUESTION_TTL else None
+            kept, of = (vm_conditions.vms_asked(held.rest) if held is not None else None) or (None, "")
+            if held is not None and kept is not None and kept.kind == "vm" and not kept.system and more.want != vm_counts.CONFIRM:
+                kept, of = (kept, of) if not (more.power or state) else (kept._replace(power=more.power), state)
+                aside = held._replace(rest=f"{vm_counts.phrase(kept)} 목록" + (f" 중 {of}" if of else ""))
+        if aside is not None and uplinks.left_out(request) and [f.key for f in match_fleet_queries(request)][:1] == ["host_uplinks"]:
+            aside = None                                   # that table leaves them out itself
+        if aside is not None and (not name or name in aside.names) and not (vm_conditions.several_places(request)[0] and vm_scope.beside_a_version(request) is not None) \
+                and await self._place_without_gpu(request, name) is None:
+            answered = await self._all_but(aside, limit, sort, top)
+            if answered is not None:
+                return answered
+        period_before, was_of, asked_as = "", "", request
+        if not name and not elsewhere:
+            # "꺼진 것만", "메모리 큰 순으로" right under "mgmt-cluster 의 VM 목록": of that cluster still. Not by the sweep's memory, which outlives
+            # a list asked for in between ("VM 목록 보여줘"), nor by the last question alone, which "<ds> 여유 공간은?" does not become.
+            last, at, _, _ = self._asked_last()
+            right_before = _call().place_was is not None and _call().place_was == self.turns.session_key()
+            if right_before and _call().list_was is not None:
+                last, at = _call().list_was
+            if not right_before and _call().period_was is not None and _call().period_was[0] == self.turns.session_key():
+                # A follow-up of the VMs of a period that was not read stood between: "꺼진 것만" after it gave every VM that is off, with no word on
+                # the period (QA of 4ce095b4).
+                right_before, last, at = True, _call().period_was[1], _call().period_was[2]
+                _call().by_value = True
+            then = vm_scope.joint_refined(last, request) if right_before and last and time.time() - at <= LAST_QUESTION_TTL and not self.handoff.other_answered_later() else ""
+            if then:
+                request, right_before = then, False
+            if right_before and last and time.time() - at <= LAST_QUESTION_TTL:
+                from .vim_client import _local_now
+                # Not once another server has answered since: "몇 개야?" under Operations' alerts counted the VMs of the period before them. Nor by what the
+                # VMs use, which is Operations'. The gateway keeps no hand-off files; what was answered since is in its Boundary.
+                between = ContextBox.BOUNDARY.get()
+                others = bool(self.handoff.other_answered_later() or between is not None and between.answered_since(self.turns.target))
+                by_value = _call().by_value
+                if by_value and not others and vm_period.in_order_of_use(request) and not wants_kb(request):
+                    # Where Operations has no answer either, "꺼진 것만" after it is of these still; an answer of its ends them (`others`).
+                    self._period_now = (self.turns.session_key(), last, at) if vm_period.parse(last, _local_now()) is not None else None
+                    return self._account(roadmap_result(unsupported_topic("CPU 사용률 높은 순으로")))
+                theirs = others or vm_period.by_use(request)
+                next_ = vm_period.changed(last, request, _local_now()) if not theirs and (by_value or not vm_period.another_time(request)) else None
+                answered = await self._period_listed(next_, limit) if next_ is not None else None
+                if answered is not None:
+                    return answered
+                same_ = vm_period.same_unsorted(last, request, _local_now()) if not theirs else None
+                answered = await self._period_listed(same_, limit) if same_ is not None else None
+                if answered is not None:
+                    return self._with_place_note(answered, vm_scope.UNSORTED)
+                if by_value and (others or not theirs) and vm_period.asks_of_the_last(request):
+                    of_a_period = vm_period.parse(last, _local_now()) is not None
+                    was_of = vm_period.was_cut_by(last, _local_now()) if not asks_for_rest(request) else ""      # the next page of it is cut by all it was cut by
+                    period_before = was_of if of_a_period or vm_period.cuts_the_last(request) else ""
+                    # Not past one that says another time ("재작년 것은 어때?"): "꺼진 것만" after it is not of the period before that.
+                    self._period_now = (self.turns.session_key(), last, at) if of_a_period and not others and not vm_period.says_a_time(request) and not re.search(r"목록|리스트|현황", request) else None
+                if not by_value and not theirs and not re.search(rf"{snapshot_ask._VM}|스냅|호스트|클러스터", request, re.I):
+                    of = vm_period.parse(last, _local_now())
+                    period_before = re.sub(r"[(].*", "", of.made.said) if of is not None else ""
+                refined_ = vm_scope.refined(last, request, own=False) if not by_value else \
+                    not others and vm_period.newest_in_a_state(last, request) or vm_period.rewritten(last, request, _local_now()) or vm_scope.refined(last, request)
+                request, period_before, was_of = refined_ or request, "" if refined_ else period_before, "" if refined_ else was_of
+            if not (was_of or period_before) and request == asked_as and vm_period.asks_of_the_last(request):
+                was_of = _call().cut_was
+                period_before = was_of if vm_period.cuts_the_last(request) else ""             # "처음 5개만", then "top 5": still not of esx08
+        joint = await self._joint_place(request) if not name or name.strip().lower() in request.lower() else None
+        if joint is not None:
+            answered = await self._vms_listed(joint[0], joint[1], request, limit, sort, top)
+            self._place_now = self.turns.session_key()
+            return self._with_place_note(answered, f"문장의 '{', '.join(joint[2])}' 은(는) 조건으로 적용하지 않았습니다.") if joint[2] else answered
+        if not name and vm_scope.by_use(request) and not wants_kb(request):     # "… 높은 순으로 보는 방법" is the documents'
+            return self._account(roadmap_result(unsupported_topic("CPU 사용률 높은 순으로")))
+        from .vim_client import _local_now
+        at, of_it = vm_period.of_a_place(asked_as, _local_now()) if not (sort or top) else ("", "")
+        at = (at or name).strip() if not name or not at or name.strip().lower() == at.lower() else ""
+        if at and of_it:
+            answered = await self._made_in_a_place(asked_as, at, of_it, limit)
+            if answered is not None:
+                return answered
+        on_address = vm_scope.on_an_address(request, name)
+        if on_address is not None:
+            answered = await self._vms_on_the_address(request, on_address[0], "", False, limit=limit, sort=sort, top=top, more=on_address[1])
+            if answered is not None:
+                return answered
+        period = vm_period.parse(request, _local_now())
+        if period is not None and period.place:
+            period = vm_period.parse(vm_period.running(request), _local_now()) or period
+        if period is not None and period.place and (not name or name.strip().lower() == period.place.lower()):
+            answered = await self._period_listed(period, limit)
+            if answered is not None:
+                return answered
+        scope = vm_scope.asked(request)
+        if scope is not None:
+            self._place_now = self.turns.session_key()
+        sized = subject_by.sizes_of(request) if scope is None and not name else ""
+        if sized and not self._is_this_vcenter(sized):
+            # "esx08 VM 메모리": the host's list, which has no such column.
+            vms, there = await self._vm_names(), (await self._place_of(sized))[0]
+            if vms and not vmnamed.resolve(vms, sized) and len(there) == 1:
+                kept = f"{sized} {vm_scope.KINDS[there[0].kind][1]}의 VM 목록"
+                listed = vm_scope.asked(kept)
+                if listed is not None:
+                    answered = await self._vms_listed(listed, there[0], kept, limit, sort, top)
+                    self._place_now = self.turns.session_key()
+                    return answered
+        if scope is None and not name:
+            period = vm_period.asked(request, _local_now())
+            answered = await self._period_listed(period, limit) if period is not None else None
+            if answered is not None:
+                return answered
+            whole = vm_scope.ordered(request) or vm_scope.by_disk(request)
+            if whole is not None and self.turns.recall_fleet() == "vm_guest_os" and vm_counts.guest_of(self._asked_last()[0] or "") is not None:
+                whole = None                               # "꺼진 VM만 이름순으로" under the Windows VMs: of those (_query_turn)
+            if whole is not None and whole.order == "created desc" and not whole.bounds and infer_sort_top(request, "", 0)[1] and not re.search(r"상위|top", request, re.I) and not vm_scope._ORDER.search(vm_scope.in_columns(request)) \
+                    and [f.key for f in match_fleet_queries(request)][:1] == ["vm_created"] and vm_age.of_the_table(request, _local_now()) is None:
+                whole = None                               # "최신 VM 5개": the table of creation dates has them all in that order, and their age; it reads no number behind "상위"
+            if whole is not None:
+                answered = await self._vms_listed(whole, vm_scope.EVERYWHERE, request, limit, sort, top)
+                if not answered.get("error"):
+                    self._place_now = self.turns.session_key()
+                    return answered
+        if scope is not None and (not name or name.strip().lower() == scope.place.lower()):
+            answered = await self._vms_in_place(scope, request, limit, sort, top, name)
+            if answered is not None:
+                return answered
+        result = self._of_what_was_asked(await self._query_turn(request, name, query, select, limit, sort, top), request)
+        self._say_which_host(result, request)
+        if scope is None and not name:
+            await self._say_place_not_applied(result, request)
+            if isinstance(result, dict) and result.get("ok") and (result.get("used") or {}).get("op_id") == "get_api_vcenter_vm" and (vm_scope.plain_list(request) or vm_period.newest(request)):
+                self._place_now = self.turns.session_key()
+            if isinstance(result, dict) and result.get("ok") and (result.get("used") or {}).get("query") == "vm_created" and (vm_period.newest(request) or vm_period.parse(request, _local_now()) is not None):
+                self._place_now = self.turns.session_key()
+            used = result.get("used") or {} if isinstance(result, dict) else {}
+            every = used.get("query") == "vm_created" or used.get("op_id") == "get_api_vcenter_vm" and not result.get("resolved_name")
+            if not (every or isinstance(result, dict) and result.get("error") in ("no_match", "needs_identifiers")):
+                self._period_now = None                    # answered, of something else: the next "꺼진 것만" is not of those VMs
+            tabled = str(used.get("query") or "").startswith("vm_") and not result.get("resolved_name") and (result.get("templates") or re.match(r"전체 |VM \d+대를 표시", str(result.get("headline") or korean_headline(result) or "")))
+            if isinstance(result, dict) and result.get("error") in ("no_match", "needs_identifiers"):
+                self._cut_now = (self.turns.session_key(), time.time(), was_of)                     # nothing was shown: "vCPU 4개 넘는 거", then "처음 5개만" is still under the list of esx08
+            elif not asks_for_rest(request):
+                self._cut_now = (self.turns.session_key(), time.time(), period_before if every or tabled else "")
+            by_period = _call().applied.made if used.get("op_id") != "get_api_vcenter_vm" else None
+            if period_before and (every or tabled) and not (by_period is not None and by_period.picks):
+                # A follow-up vm_period does not read, answered with every VM.
+                self._with_place_note(result, f"앞에서 보던 '{period_before}' 은(는) 조건으로 적용하지 않았습니다.")
+            self._say_order_not_applied(result, request)
+            before = _call().not_applied
+            self._say_not_cut_by(result, request)
+            if _call().not_applied == before or (result.get("used") or {}).get("op_id") != "get_api_vcenter_vm":      # the plain list's own words for it
+                self._say_what_was_not_applied(result, request)
+        elif not name and isinstance(result, dict) and (result.get("used") or {}).get("op_id") == "get_api_vcenter_vm" and not result.get("resolved_name"):
+            # "CPU 8개 메모리 32GB인 VM 목록", "web 메모리 8GB인 VM": the first word read as a place that is none, and the whole list came without its note.
+            before = _call().not_applied
+            self._say_not_cut_by(result, request)
+            if _call().not_applied == before:
+                self._say_what_was_not_applied(result, request)
+        await self._say_joint_not_applied(result, request)
+        return result
+
+    def _of_what_was_asked(self, result: Any, request: str) -> Any:
+        """The answer, and not the appliance's own health or clock in answer to a question of a cluster or of the last 24 hours: "green" was the whole answer to
+        "ks-mgmt-cl01 메모리 버틸 수 있어?". An empty list of backup jobs is said to be that."""
+        op = (result.get("used") or {}).get("op_id") if isinstance(result, dict) and result.get("ok") and not result.get("error") else None
+        if op and asked_plainly.of_the_appliance_alone(request, op):
+            return self._account({"error": "no_match", "detail": f"{op} is the vCenter appliance's own, which the sentence does not ask of", "suggested_reply": asked_plainly.NOT_THE_APPLIANCE})
+        if op == "get_api_appliance_recovery_backup_job" and result.get("data") == []:
+            result["headline"] = asked_plainly.NO_BACKUP
+        return result
+
+    async def _asked_plainly(self, request: str, name: str) -> Optional[Dict[str, Any]]:
+        """The sum of what a host's VMs were given, two VMs side by side, and a VM's reservation (asked_plainly); None for any other sentence, for a name that is not
+        here, and where it could not be read -- the routes below have their own words for that."""
+        of_host, kind = asked_plainly.sum_on_host(request)
+        two = asked_plainly.compared(request) if not name else ()
+        vm, reserved = asked_plainly.reservation_of(request)
+        filed = asked_plainly.folder_of(request)
+        if not (of_host or two or vm or filed) or name and name.strip().lower() not in (of_host.lower(), vm.lower(), filed.lower()) and not (of_host and first_label(name.strip()) == first_label(of_host)):
+            return None
+        if two:
+            # The comparison there is already, which the documents took this sentence from. Of two VMs that are here, by their whole names.
+            here = {n.lower(): n for n in await self._vm_names() or []}
+            both = [here.get(n.lower(), "") for n in two]
+            return self._finish_place(await self._compare_vms(request, both), request) if all(both) else None
+        used = {"source": "vsphere-sdk", "query": "vm_detail" if vm else "vm_sizes"}
+        try:
+            if vm:
+                detail = await self.vim.collect_vm_detail(vm)
+                if not isinstance(detail, dict) or detail.get("found") != 1:
+                    return None
+                return self._finish_place({"ok": True, "status": 200, "data": [], "resolved_name": vm, "headline": asked_plainly.reservation_line(vm, reserved, detail),
+                                           "note": "Reply with `headline` only.", "used": used}, request)
+            if filed:
+                its = [r for r in await self.vim.collect(self.vim_type("VirtualMachine"), ["name", "parent"]) or [] if str(r.get("name") or "").lower() == filed.lower()]
+                folders = {str(f.get("_moid") or ""): str(f.get("name") or "") for f in await self.vim.collect(self.vim_type("Folder"), ["name", "parent"]) or []}
+                if len(its) != 1:
+                    return None                            # two VMs of one name are in two folders
+                at = folders.get(str(getattr(its[0].get("parent"), "_moId", "") or ""))
+                return self._finish_place({"ok": True, "status": 200, "data": [], "resolved_name": filed, "note": "Reply with `headline` only.", "used": {"source": "vsphere-sdk", "query": "vm_folder"},
+                                           "headline": f"{filed} 은(는) VM 폴더 '{at}' 에 있습니다." + (" 데이터센터의 맨 위 폴더로, 따로 만든 폴더에 넣지 않은 VM 입니다." if at == "vm" else "") if at else
+                                           f"{filed} 의 폴더는 읽지 못했습니다(vApp 안의 VM 이거나 폴더를 볼 권한이 없을 수 있습니다)."}, request)
+            rows = await self.vim.collect(self.vim_type("VirtualMachine"), ["name", "runtime.host", "runtime.powerState", "config.hardware.numCPU", "config.hardware.memoryMB", "config.template"]) or []
+            hosts = await self.vim.collect_map(self.vim_type("HostSystem"), ["name"]) or {}
+        except Exception as exc:                           # noqa: BLE001
+            log.warning("sizes of VMs: SDK read failed (%s)", scrub_text(exc, self.config.vc_user, self.config.vc_password))
+            return None
+        def host_of(r: Dict[str, Any]) -> str:
+            return str((hosts.get(getattr(r.get("runtime.host"), "_moId", None)) or {}).get("name") or "")
+        there = sorted({str(h.get("name")) for h in hosts.values() if first_label(str(h.get("name") or "")) == first_label(of_host)})
+        if len(there) != 1:
+            return None
+        on_it = [{"on": str(r.get("runtime.powerState") or "") == "poweredOn", "cpu": r.get("config.hardware.numCPU"), "memory": r.get("config.hardware.memoryMB")}
+                 for r in rows if host_of(r) == there[0] and not r.get("config.template")]
+        show("host", there)
+        return self._finish_place({"ok": True, "status": 200, "data": [], "resolved_name": there[0], "headline": asked_plainly.sum_line(there[0], kind, on_it),
+                                   "note": "Reply with `headline` only.", "used": used}, request)
+
+    def _say_which_host(self, result: Any, request: str) -> None:
+        """"bvx-testvm01 이 떠 있는 호스트 뭐야?": the first line of its one row was "전체 188대 중 1대가 해당합니다.", and named no host."""
+        data = result.get("data") if isinstance(result, dict) and result.get("ok") and (result.get("used") or {}).get("query") == "vm_placement" else None
+        table = str(data.get("table") or "").splitlines() if isinstance(data, dict) else []
+        if len(table) != 3:
+            return
+        row = dict(zip((tabledeco.column_of(c.strip()) for c in table[0].strip("| ").split("|")), (c.strip() for c in table[2].strip("| ").split("|"))))
+        if row.get("name") and row.get("host") and which_host(request, row["name"]):
+            result["headline"] = f"{row['name']} 은(는) {row['host']} 에 있습니다."
+
+    def _say_not_cut_by(self, result: Any, request: str) -> None:
+        """"백업 안 된 VM", "30일 이상 꺼져 있는 VM": what the plain list was not cut by (vm_dropped.note). Behind every reader that says its own."""
+        if not isinstance(result, dict) or not result.get("ok") or result.get("error") or result.get("redirect") or not _lists_any(result):
+            return
+        used = result.get("used") or {}
+        plain = used.get("op_id") == "get_api_vcenter_vm"
+        known = asked_plainly.over_a_list(request, "" if plain else str(used.get("query") or "-")) if not result.get("resolved_name") else ""
+        if known:
+            self._with_place_note(result, known)
+            return
+        if not (used.get("op_id") == "get_api_vcenter_vm" and not result.get("resolved_name") or used.get("query") == "vm_placement" and vm_dropped.of_a_place(request)):
+            return
+        line = str(result.get("headline") or korean_headline(result) or "")
+        if not line or re.search(r"읽기 전용", line):
+            return
+        # Not "vCenter 10.0.0.10 의 VM 목록": every VM of it may be just what was asked for.
+        lost = [ip for ip in re.findall(rf"(?<!vcenter )(?<!vcsa ){subject_by._ONE_IP}", request, re.I)
+                if used.get("op_id") and ip_owner.address(ip) is not None and ip not in line and not self._is_this_vcenter(ip)]
+        address = f"문장의 '{lost[0]}' 은(는) 조건으로 적용하지 않았습니다." if lost else ""
+        if re.search(r"거르지 않|못했습니다|순입니다|생성일 조건으로", line):
+            if address:
+                self._with_place_note(result, address)
+            return
+        since = vm_dropped.since_when(request, placed=used.get("query") == "vm_placement") or vm_dropped.only_a_time(request, placed=used.get("query") == "vm_placement")
+        by, _ = infer_sort_top(request, "", 0)
+        columns = [r for r in as_records(result.get("data")) or [{"name": "", "power_state": "", "cpu_count": 0, "memory_GiB": 0.0}] if isinstance(r, dict)][:1]
+        said = since or ("" if by and resolve_sort_key(columns, by)[0] else vm_dropped.unread(request, "해당합니다" in line))
+        if lost and lost[0] not in said:
+            said = f"{said} {address}".strip()
+        if said:
+            self._with_place_note(result, said)
+
+    async def _no_creation_date(self, who: str) -> str:
+        """What "esx09 생성일" is told, which was every VM's: the only creation date read here is a VM's. "" for a VM, or where the names were not read."""
+        vms = await self._vm_names() if who and not self._is_this_vcenter(who) else None
+        if not vms or vmnamed.resolve(vms, who):
+            return ""
+        found, _unread = await self._place_of(who)
+        if found:
+            return f"{found[0].said}의 생성일은 이 서버가 읽지 않아 답할 수 없습니다. 생성일은 VM 과 스냅샷의 것만 읽습니다."
+        return f"이름이 '{who}' 인 VM 을 찾지 못했습니다(VM {len(vms)}대 확인). 이름을 확인해 주세요."
+
+    async def _place_of(self, place: str, said: str = "") -> Tuple[List["vm_scope.Placed"], List[str]]:
+        """(what this vCenter has by that name, the kinds whose names could not all be read). `said`: the kind the sentence gives it."""
+        read, wanted = _PLACES_READ.get(), place.strip().lower()
+        if read is None or (wanted, said) not in read:
+            got = await self._place_read(place, said)
+            if read is None:
+                return got
+            read[(wanted, said)] = got
+        found, unread = read[(wanted, said)]
+        return list(found), list(unread)
+
+    async def _beside_the_version(self, scope: "vm_scope.Scope") -> Optional["vm_scope.Placed"]:
+        """Where the VMs of a hardware version are asked of; None where that is no one host, cluster, datastore or network here, and the first line says that it was not applied."""
+        if scope.places:
+            each = [found[0] for one in scope.places for found in [(await self._place_of(one))[0]] if len(found) == 1 and found[0].kind in ("host", "cluster", "datastore", "network")]
+            return vm_scope.together(each, scope.out) if each else vm_scope.EVERYWHERE if scope.bounds else None
+        if not scope.place:
+            return vm_scope.EVERYWHERE
+        if self._is_this_vcenter(scope.place):
+            return vm_scope.EVERYWHERE if scope.bounds else None
+        found, _unread = await self._place_of(scope.place, scope.kind)
+        return found[0] if len(found) == 1 and found[0].kind in vm_scope._PROP and found[0].kind != "pool" else None
+
+    async def _place_without_gpu(self, request: str, name: str) -> Optional["vm_scope.Placed"]:
+        """The one host, cluster, datastore or network whose VMs without a GPU are asked for; None for any other sentence, or one sent with the name of something else."""
+        out = vm_conditions.places_out_of_no_gpu(request)
+        if out:
+            each = [found[0] for one in out for found in [(await self._place_of(one))[0]] if len(found) == 1 and found[0].kind in ("host", "cluster", "datastore", "network")]
+            return vm_scope.together(each, True) if len(each) == len(out) and (not name or name in out) else None
+        place = vm_conditions.place_of_no_gpu(request)[0]
+        if not place or name.strip().lower() not in ("", place.lower()):
+            return None
+        found = [p for p in (await self._place_of(place))[0] if p.kind in ("host", "cluster", "datastore", "network")]
+        return found[0] if len(found) == 1 else None
+
+    async def _placed_by(self, scope: "vm_scope.Scope") -> Tuple["vm_scope.Placed", List[str]]:
+        """(where a scope of one place, of more than one, or of a host and a pool is, the names that are no one place here)."""
+        names = scope.places or ((scope.place,) if scope.place and not self._is_this_vcenter(scope.place) else ())
+        each: List["vm_scope.Placed"] = []
+        lost: List[str] = []
+        for one, kind in [*((n, "" if scope.places else scope.kind) for n in names), *([(scope.pool, "pool")] if scope.pool else [])]:
+            found, _unread = await self._place_of(one, kind)
+            each += found if len(found) == 1 else []
+            lost += [] if len(found) == 1 else [one]
+        if scope.pool and len(each) == 2:
+            return vm_scope.in_both(*each), lost
+        return vm_scope.EVERYWHERE if not each else each[0] if len(each) == 1 and not scope.out else vm_scope.together(each, scope.out), lost
+
+    async def _joint_place(self, request: str) -> Optional[Tuple["vm_scope.Scope", "vm_scope.Placed", List[str]]]:
+        """The value of "esx08 과 esx09 의 VM", "esx08 의 dev 리소스 풀 VM" and where that is; None for any other sentence, for VMs called so, and where nothing of it is here."""
+        scope = vm_scope.joint(request)
+        if scope is None:
+            return None
+        vms = await self._vm_names()
+        if vms is None or {n.lower() for n in scope.places} & {v.lower() for v in vms}:
+            return None
+        there, lost = await self._placed_by(scope)
+        # A host that is not here is said to be none by the routes below; of a pool that is not, that the list is of the host alone.
+        return None if not there.kind or scope.pool and lost else (scope, there, lost)
+
+    async def _place_read(self, place: str, said: str) -> Tuple[List["vm_scope.Placed"], List[str]]:
+        wanted, found, unread = place.strip().lower(), [], []
+        tables: Dict[str, Dict[str, Dict[str, Any]]] = {}
+
+        async def rows(kind: str) -> Dict[str, Dict[str, Any]]:
+            """{id: row} of a kind, read once."""
+            if kind not in tables:
+                type_name = self.vim_type(vm_scope.KINDS[kind][0])
+                got = (await self.vim.collect_map(type_name, ["name", "parent"]) if kind == "host" else await self.vim.collect_map(type_name, ["name"])
+                                if kind in ("datastore", "network") else {str(r.get("_moid") or ""): r for r in await self.vim.collect(type_name, ["name", "parent"]) or []}) or {}
+                # A datastore cluster (StoragePod) is a Folder to the collector, and no VM is in one: "VM 이 없습니다" would be said of it.
+                tables[kind] = {m: r for m, r in got.items() if not m.startswith("group-p")} if kind == "folder" else got
+            return tables[kind]
+        for kind, (type_name, label, _words) in vm_scope.KINDS.items():
+            if said and kind != said:
+                continue
+            try:
+                table = await rows(kind)
+                if not all(str(r.get("name") or "").strip() for r in table.values()) or not table and kind in ("host", "pool", "folder", "datacenter"):
+                    unread.append(label)                   # every vCenter with a VM has one of these: an empty list was not read
+                tops = {moid for moid, r in table.items() for n in [str(r.get("name") or "").lower()]
+                        if n == wanted or kind == "host" and first_label(n) == wanted}
+                if not tops:
+                    continue
+                names = sorted({str(table[m].get("name")) for m in tops})
+                above: Dict[str, Tuple[str, str]] = {}
+                for k in {"cluster": ("host",), "folder": ("folder", "datacenter"), "datacenter": ("folder", "datacenter")}.get(kind, (kind,)):
+                    for moid, r in (await rows(k)).items():
+                        above[moid] = (k, str(r.get("_cluster") or "") if k == "host" else str(getattr(r.get("parent"), "_moId", "") or ""))
+                twins = len(tops)
+                if kind == "cluster":
+                    tops = {moid for moid, (_k, cluster) in above.items() if cluster in names}
+                found.append(vm_scope.placed(names[0] if len(names) == 1 else place, kind, frozenset(tops), above, twins))
+            except Exception as exc:                       # noqa: BLE001 - one kind unread is said, not read as "no such name"
+                log.warning("%s names not read: %s", type_name, scrub_text(exc, self.config.vc_user, self.config.vc_password))
+                unread.append(label)
+        return [p._replace(unread=tuple(u for u in unread if u != vm_scope.KINDS[p.kind][1])) for p in found], unread
+
+    def _is_this_vcenter(self, word: str) -> bool:
+        """This vCenter's own name: VC_HOST, whole or its first label, or with a domain where VC_HOST has none."""
+        host = re.sub(r":\d+$", "", str(getattr(self.config, "vc_host", "") or "").strip().lower().split("://", 1)[-1].split("/", 1)[0])
+        word = word.strip().lower()
+        return bool(host) and (word in (host, first_label(host)) or "." not in host and first_label(word) == host)
+
+    async def _vms_in_place(self, scope: "vm_scope.Scope", request: str, limit: int, sort: str, top: int, name: str = "") -> Optional[Dict[str, Any]]:
+        """The answer to "mgmt-cluster 에서 꺼진 VM 목록" (vm_scope). None where the routes below read the place and the condition, or
+        say themselves that they did not: a host's or a datastore's VMs by power alone, snapshots beside a host or a cluster."""
+        if self._is_this_vcenter(scope.place):
+            if self._made_and_ordered(scope):
+                return await self._period_listed(scope._replace(place="", kind=""), limit)
+            vms = await self._vm_names() if name else None
+            if vms is None or scope.place.lower() in {v.lower() for v in vms}:
+                return None
+            return await self._query_turn(request, "", None, "", limit, sort, top)      # lifted into `name`, it was "no object of that name"
+        found, unread = ([], []) if scope.whole else await self._place_of(scope.place, scope.kind)
+        used = {"source": "vsphere-sdk", "query": "vm_in_place"}
+        if not found:
+            host_like = scope.place.lower().startswith("esx") and not scope.kind
+            if not vm_scope.looks_named(scope) or host_like and scope.snapshots is None and "호스트" not in unread:
+                return None                                # the routes below say that no host has the name
+            vms = await self._vm_names()
+            if vms is None or scope.place.lower() in {v.lower() for v in vms}:
+                return None                                # one VM's own question
+            if name and not scope.kind and not host_like and not unread:
+                return None                                # looked for as an object by `name`, and said below to be none
+            if not scope.kind and not host_like:
+                # It may be this vCenter's own name, which only the gateway knows ("ks-m01 의 VM 목록"): the whole list as before, and said
+                # to be that. "그 이름이 없습니다" was the answer to the default domain's (code review and QA of 708f7a0e).
+                if scope.place.lower() in ("gpu", "vgpu"):
+                    # "GPU VM 목록", then "CPU 많은 순으로": of the four with a GPU, whose table has no such column. "'GPU' 은(는) 이름을 찾지 못해"
+                    # stood over every VM of the vCenter. Only what that table is cut by: "메모리 1TB 이상만" and "스냅샷 있는 것만" were all four, with no word on it (#1241 r1).
+                    out = await self._query_turn(f"{scope.place} {scope.rest}", "", None, "", limit, sort, top) if vm_scope.by_power_alone(scope) else None
+                    if isinstance(out, dict) and (out.get("error") or (out.get("used") or {}).get("query") == "vm_vgpu"):
+                        self._say_gpu_order(out, scope.order)
+                        return out                         # a read that failed is that, and not a name that was not found
+                whole = vm_scope.ordered(scope.rest)
+                # "메모리 큰 순으로" goes on with the table before it, which the note says it is not: "gpu-node VM" has "gpu" in it, and the four with a GPU came.
+                alone = re.sub(r"(?<=순)으로", " ", scope.rest)
+                # "ks-vcs9 의 최근 만든 VM 메모리 큰 순 3개": the table of creation dates has no such column, and all of them came with no word on the order.
+                out = await (self._period_listed(scope._replace(place="", kind=""), limit) if self._made_and_ordered(scope) else self._query_turn(alone, "", None, "", limit, sort, top) if whole is None else self._vms_listed(whole, vm_scope.EVERYWHERE, scope.rest, limit, sort, top))
+                return self._with_place_note(out, vm_scope.not_applied(scope.place, scope.whole, tuple(unread)))
+            what = vm_scope.KINDS[scope.kind or "host"][1]
+            line = (f"'{scope.place}' 이라는 이름을 찾지 못했습니다. {what} 목록을 다 읽지 못해, 없다고 할 수 없습니다." if what in unread else
+                    f"'{scope.place}' 이라는 이름의 {what}{'이' if what.endswith('풀') else '가'} 없습니다. 이름을 확인해 주세요.")
+            return self._finish_place({"status": 404, "ok": False, "error": "not_found", "detail": f"no {scope.kind or 'host'} named {scope.place!r}", "headline": line,
+                                       "suggested_reply": line, "note": "Reply with `suggested_reply` only.", "used": used, "next": ["VM 목록 보여줘"]}, request)
+        if len(found) > 1:
+            kinds = [vm_scope.KINDS[p.kind][1] for p in found]
+            return self._finish_place({"status": 200, "ok": True, "data": [], "used": used, "note": "Reply with `headline` only.",
+                                       "headline": f"'{found[0].name}' 이라는 이름이 {'·'.join(kinds)}에 모두 있습니다. 어느 것인지 붙여서 물어 주세요.",
+                                       "next": [f"{found[0].name} {k}의 {scope.said}" for k in kinds[:3]]}, request)
+        place = found[0]
+        by_more = scope.beyond_power or scope.made is not None or place.kind in ("host", "datastore", "network") and scope.states is not None and scope.ask.want == vm_counts.COUNT or scope.order not in ("", "name asc") or scope.order and re.search(r"상위|top", request, re.I)      # those sweeps have no memory, CPU or disk to go by
+        # The host sweep reads a host's name off the sentence by its shape: one registered as "ks-host-07" or by its address was "no VM named
+        # 'ks-host-07'", and every VM of the vCenter under "10개만". The inventory has said that it is a host.
+        if place.kind == "cluster" and scope.snapshots is not None \
+                or place.kind == "host" and (not by_more or scope.snapshots is not None) and host_ip.host_shaped(place.name) \
+                or place.kind in ("datastore", "network") and not by_more \
+                or place.kind == "pool" and scope.kind == "pool" and not by_more:
+            return None
+        return await self._vms_listed(scope, place, request, limit, sort, top)
+
+    @staticmethod
+    def _made_and_ordered(scope: "vm_scope.Scope") -> bool:
+        """Whether it is the VMs of a creation period in another order than newest first, which the table of creation dates always has."""
+        return scope.made is not None and scope.ask.want == vm_counts.LIST and scope.order not in ("", "created desc")
+
+    async def _made_in_a_place(self, request: str, at: str, of_it: str, limit: int) -> Optional[Dict[str, Any]]:
+        """"신규 VM", "오래된 VM 5개", "작년에 만든 VM" of esx08 or 192.168.110.10, said in the sentence or as `name`; None where `at` is a VM or no place."""
+        from .vim_client import _local_now
+        if ip_owner.address(at) is not None:
+            return await self._vms_on_the_address(request, at, "", False, limit=limit, sort="", top=0, more=of_it)
+        vms = await self._vm_names()
+        a_vm = bool(vms and vmnamed.resolve(vms, at))
+        said = vm_scope._PLACE.match(" ".join(request.split()))
+        there, unread = await self._place_of(at, next((k for k in vm_scope.KINDS if said and said.group(k)), "")) if vms and not a_vm else ([], [])
+        behind = " ".join(request.split())[len(at):].strip()
+        if vms and not there and vm_period._OF_A_PLACE.match(request) is None and (host_ip.host_shaped(at) or vm_age.with_no_length(behind) or vm_period._NEWEST.fullmatch(behind)):
+            # "ks-host-07 최근 만든 VM", "esx99 최근 만든 VM 3개": a word in front with no particle may be no place at all, and the routes below know what to say of
+            # it. Only of what was not read here before: "ks-vcs9-mgmt 최근 만든 VM 메모리 큰 순 3개" is answered below, with its order, its number and the note.
+            return None
+        if vms and not a_vm and not there and vm_scope._is_a_name(at, request) and not self._is_this_vcenter(at) and vm_period.parse(request, _local_now()) is None:
+            # "no-such 의 신규 VM" listed every VM with no word on the name.
+            return self._with_place_note(await self._query_named(of_it, "", None, "", limit, "", 0), vm_scope.not_applied(at, False, tuple(unread)))
+        # "최근 만든 VM" has no length of time of its own, and is read with "… 의" in front of it too: a period that is said there keeps the answer it has.
+        whole = vm_period.parse(request, _local_now()) if a_vm else None
+        unsaid = whole is None or vm_age.with_no_length(vm_scope.without_order(vm_period._FEW.sub(" ", whole.rest)))
+        ordered = vm_period.parse(of_it, _local_now(), behind=False) if a_vm and unsaid else None
+        if ordered is not None and ordered.order not in ("", "created desc") and ordered.ask.want == vm_counts.LIST:
+            # "ks-vcs9-mgmt 최근 만든 VM 메모리 큰 순 3개" where the vCenter's own VM has its name (159): no list is of one VM, and the order and the number went. The gateway,
+            # which knows the vCenter's names, takes the note out where it is one.
+            answered = await self._period_listed(ordered, limit)
+            return answered if answered is None or self._is_this_vcenter(at) else self._with_place_note(answered, vm_scope.not_applied(at))
+        if len(there) != 1:
+            return None
+        kept = f"{at} {vm_scope.KINDS[there[0].kind][1]}의 {of_it}"
+        period = vm_period.parse(of_it, _local_now(), behind=False)
+        if period is not None:
+            return await self._period_listed(period._replace(place=at, kind=there[0].kind), limit, there[0])
+        scope = vm_scope.asked(kept)
+        if scope is None:
+            return None
+        answered = await self._vms_listed(scope, there[0], kept, limit, "", 0)
+        self._place_now = self.turns.session_key()
+        return answered
+
+    async def _period_listed(self, scope: "vm_scope.Scope", limit: int, place: Optional["vm_scope.Placed"] = None) -> Optional[Dict[str, Any]]:
+        """The VMs of a creation period by that value (vm_period), kept as the sentence it is written out as."""
+        if not scope.order and scope.ask.want == vm_counts.LIST:
+            # The newest first, as the table of creation dates has them, whichever way the sentence came here: "최근 만든 VM 3개" was any three by name.
+            scope = scope._replace(order="created desc")
+        sentence = vm_period.written(scope)
+        if place is None and scope.place:
+            answered = await self._vms_in_place(scope, sentence, limit, "", 0)
+        else:
+            answered = await self._vms_listed(scope, place or vm_scope.EVERYWHERE, sentence, limit, "", scope.few)
+        if answered is not None and not answered.get("error"):
+            self._place_now = self.turns.session_key()
+        return answered
+
+    async def _vms_listed(self, scope: "vm_scope.Scope", place: "vm_scope.Placed", request: str, limit: int, sort: str, top: int) -> Dict[str, Any]:
+        """The VMs of a place, or of the whole vCenter, by the conditions and in the order of the sentence."""
+        # Of a creation period how many is a value already; "CPU 8개인" is no number of rows.
+        first = scope.few if scope.made is not None else infer_sort_top(vm_scope.sizes(vm_scope.in_columns(request).lower())[1], sort, top)[1]
+        fleet = next(f for f in FLEET_QUERIES if f.key == "vm_in_place")
+        self._begin_question(request, "")
+        out = await self._fleet_query(fleet, request, "", scope.order, top or first, limit=limit, in_place=(scope, place))
+        if out.get("error"):
+            return out
+        self._list_last = (self.turns.session_key(), True)
+        return self._finish_query(self._account(out), request, False, False)
+
+    def _say_gpu_order(self, result: Any, order: str) -> None:
+        """"GPU VM 목록 메모리 큰 순으로": the table of the VMs with a GPU has none of these columns, and came as if it were in that order."""
+        if isinstance(result, dict) and result.get("ok") and not result.get("error") and (result.get("used") or {}).get("query") == "vm_vgpu" \
+                and row_count(result.get("data")) and order not in ("", "name asc") and not (order.split()[0] in ("cpu_count", "memory_GiB") and vm_conditions.wants_no_gpu(self.turns.recall_fleet_request())) and vm_scope.UNSORTED not in str(result.get("headline") or ""):
+            self._with_place_note(result, vm_scope.UNSORTED)
+
+    def _say_order_not_applied(self, result: Any, request: str) -> None:
+        """"꺼진 VM 중요도 순으로": no column is that order, and the list came with no word on it."""
+        if not isinstance(result, dict) or not result.get("ok") or result.get("error") or vm_scope.UNSORTED in str(result.get("headline") or ""):
+            return
+        used = result.get("used") or {}
+        if used.get("op_id") == "get_api_vcenter_vm" and vm_scope.unread_order(request) \
+                or used.get("query") == "vm_placement" and "생성일 조건으로" in str(result.get("headline") or "") and vm_scope.order(request) not in ("", "name asc"):
+            self._with_place_note(result, vm_scope.UNSORTED)
+
+    def _say_what_was_not_applied(self, result: Any, request: str) -> None:
+        """The one place that says which of the period, the sizes and the order asked for the list was not cut by (vm_period.not_among)."""
+        used = result.get("used") or {} if isinstance(result, dict) else {}
+        plain = used.get("op_id") == "get_api_vcenter_vm" and not result.get("resolved_name")
+        read = str(_call().applied.tables if isinstance(result, dict) and result.get("templates") and _call().applied.tables else used.get("query") or "")
+        if not isinstance(result, dict) or not result.get("ok") or result.get("error") or result.get("redirect") or not _lists_any(result) \
+                or not (plain or read.startswith(("vm_created", "vm_in_place", "vm_placement", "vm_tools", "vm_guest+", "vm_name_search", "vm_datastore", "vm_hardware_version", "vm_resource_pool"))):
+            return
+        from .vim_client import _local_now
+        applied = _call().applied
+        if plain:
+            # The REST list has these two orders and these bounds by itself, and says its own order (unread_order).
+            applied = vm_period.Applied(None, vm_scope.order(request), tuple(b.said for b in vm_counts._bounds(vm_scope.in_columns(request).lower())[0].values()), states=True)
+        tables = read.split("+")
+        applied = applied._replace(joined=len(tables) > 1 and bool({"vm_tools", "vm_hardware_version", "vm_resource_pool"} & set(tables)))      # "vmx-21 인 것" was said not to be applied over rows that all are
+        line = str(result.get("headline") or korean_headline(result) or "")
+        note = vm_period.not_among(request, applied, _local_now(), line)
+        note = note if row_count(result.get("data")) else note.replace(vm_scope.UNSORTED, "").strip()       # no VM of them is in no order
+        if not note and read.startswith(("vm_hardware_version", "vm_resource_pool")):
+            # Beside something turned down ("dev 리소스 풀 빼고 메모리 16GB 이상 VM") a size is read by nobody, and went without a word.
+            said = [" ".join(m.group().split()) for m in re.finditer(vm_scope._OF_SIZE, f"{request} ", re.I)]
+            said = [s for s in said if s.lower().replace(" ", "") not in line.lower().replace(" ", "")]
+            note = f"문장의 '{', '.join(dict.fromkeys(said))}' 은(는) 조건으로 적용하지 않았습니다." if said else ""
+        if note and note not in str(result.get("headline") or ""):
+            self._with_place_note(result, note)
+
+    def _finish_place(self, out: Dict[str, Any], request: str) -> Dict[str, Any]:
+        self._begin_question(request, "")
+        self.turns.remember_rest_page(None)
+        return self._finish_query(self._account(out), request, False, False)
+
+    async def _say_place_not_applied(self, result: Any, request: str) -> None:
+        """"mgmt-cluster 의 Tools 꺼진 VM": a condition vm_scope does not read kept the sentence, and the cluster was dropped. Said, where the
+        name is one this vCenter has and the sweeps do not read (a host and a datastore they do)."""
+        if isinstance(result, dict) and result.get("ok") and not result.get("error") and str((result.get("used") or {}).get("query") or "").startswith("vm_hardware_version") and _lists_any(result):
+            # "esx08 의 백업 안 된 vmx-21 VM": all 167 of the version, on any host.
+            names, out, _rest = vm_conditions.several_places(request)
+            if names:
+                line = str(result.get("headline") or korean_headline(result) or "").lower()
+                lost = [n for n in names if n.lower() not in line and not self._is_this_vcenter(n)]
+                if lost:
+                    self._with_place_note(result, vm_conditions.not_left_out(lost) if out else f"문장의 '{', '.join(lost)}' 은(는) 조건으로 적용하지 않았습니다.")
+                return
+            at, line = vm_scope.place_beside_a_version(request), str(result.get("headline") or korean_headline(result) or "")
+            # By what the rows were cut by and not by the letters of the line: it has no name of a network that the joined table took them by, nor of a host with templates alone.
+            applied, tables = _call().applied, str(result["used"]["query"]).split("+")
+            by = [n for n in (applied.place, *applied.at) if n]
+            if at and line and at.lower() not in line.lower() and not any(same_object_name(n, at.lower()) for n in by) and not self._is_this_vcenter(at):
+                found, unread = await self._place_of(at)
+                if not (any(p.kind == "pool" for p in found) and "vm_resource_pool" in tables):          # the pools' table reads that
+                    self._with_place_note(result, vm_scope.not_applied(found[0].name if len(found) == 1 else at, bool(found), tuple(unread)))
+            return
+        beside = subject_by.beside_vm(request)             # "no-such VM 메모리", "rainbow-cluster VM 메모리": no VM, and every VM's came
+        place = vm_scope.place_beside_vms(request) or beside
+        if not place or not isinstance(result, dict) or not result.get("ok") or result.get("error") or result.get("redirect") or result.get("resolved_name") \
+                or (result.get("used") or {}).get("source") == "knowledge-base" or result.get("source") == "kb" or self._is_this_vcenter(place):
+            return
+        line = str(result.get("headline") or korean_headline(result) or "")
+        if not line or place.lower() in json.dumps([line, result.get("data"), result.get("table"), result.get("reply")], ensure_ascii=False, default=str).lower():
+            return
+        found, unread = await self._place_of(place)
+        if beside and not found:
+            # Not "no VM by that name": the gateway takes this very note out where the name is this vCenter's own.
+            self._with_place_note(result, vm_scope.not_applied(place, False, tuple(unread)))
+            return
+        if len(found) != 1 or found[0].kind not in ("cluster", "pool", "folder", "datacenter"):
+            return
+        self._with_place_note(result, vm_scope.not_applied(found[0].name))
+
+    async def _say_joint_not_applied(self, result: Any, request: str) -> None:
+        """"esx08 과 esx09 의 VM 이름", "esx08 의 dev 리소스 풀 VM 삭제해줘": of a sentence _joint_place does not read whole, the places that the list was not cut by."""
+        used = result.get("used") or {} if isinstance(result, dict) else {}
+        if not isinstance(result, dict) or not result.get("ok") or result.get("error") or result.get("redirect") or not vm_scope._VM.search(request):
+            return
+        line = str(result.get("headline") or korean_headline(result) or "")
+        if not line or "적용하지 않" in line:
+            return
+        lost: List[str] = []
+        if used.get("query") == "vm_placement":
+            lost = [f"{p} 리소스 풀" for p in vm_conditions.pools_beside(request) if p.lower() not in line.lower()]
+        elif used.get("op_id") == "get_api_vcenter_vm" and not result.get("resolved_name"):
+            names, out, _rest = vm_conditions.several_places(request)
+            names = () if out or any(n.lower() in line.lower() for n in names) else names
+            known = [n for n in names if re.match(r"esxi?-?\d", n, re.I) or (await self._place_of(n))[0]]      # "ks-vcs7 과 ks-vcs9 의 VM": of two vCenters, which the gateway knows
+            lost = list(names) if known else []
+        if lost:
+            self._with_place_note(result, f"문장의 '{', '.join(lost)}' 은(는) 조건으로 적용하지 않았습니다.")
+
+    def _say_the_templates(self, result: Dict[str, Any], templates: int) -> None:
+        """How many VMs without the templates, and how many templates, in the first line. Its room is made as a note's is (_with_place_note)."""
+        line = str(result.get("headline") or korean_headline(result) or "")
+        if line:
+            result["headline"] = vm_conditions.with_templates(line, templates, not str((result.get("used") or {}).get("query") or "").startswith("host"))
+            self._within_the_cap(result)
+
+    def _with_place_note(self, result: Any, note: str) -> Any:
+        """The note behind the first line of a list, said on its next pages too; the follow-ups give way to it under the cap. Of this vCenter's own
+        name, which only the gateway knows, the gateway takes it out of each page (fleet.without_own_name_note)."""
+        if not isinstance(result, dict) or not result.get("ok") or result.get("error") or result.get("redirect") or not (result.get("headline") or korean_headline(result)):
+            return result
+        result["headline"] = f"{result.get('headline') or korean_headline(result)} {note}"
+        if re.search(r"적용하지 않|정렬하지 못", note):
+            call = _call()
+            before = call.not_applied[1]
+            call.not_applied = (self._list_key(result), f"{before} {note}".strip() if note not in before else before)
+        self._within_the_cap(result)
+        return result
+
+    def _within_the_cap(self, result: Dict[str, Any]) -> None:
+        cap = int(getattr(self.config, "max_response_chars", 0) or 0)
+        while cap and result.get("next") and wire_len(slim_result(dict(result))) > cap:
+            result["next"] = result["next"][:-1]
+
+    # What the list on screen was not cut by, for its next pages: they came without it, as if the rest were what was asked for.
+    _not_applied: Tuple[Tuple[str, str], str] = (("", ""), "")
+
+    def _list_key(self, result: Dict[str, Any]) -> Tuple[str, str]:
+        used = result.get("used") or {}
+        return self.turns.session_key(), str(used.get("query") or used.get("op_id") or "")
+
+    def _say_again_what_was_not_applied(self, result: Any) -> None:
+        of, note = _call().not_applied
+        if note and isinstance(result, dict) and result.get("ok") and row_count(result.get("data")) and self._list_key(result) == of \
+                and note not in str(result.get("headline") or ""):
+            self._with_place_note(result, note)
+
+    async def _maintenance_ordered(self, request: str, name: str) -> Dict[str, Any]:
+        """"esx08 유지보수 모드로 바꿔줘": that nothing was changed, and what the host is in now. The mode was read as a filter, and
+        the answer was "전체 4대 중 0대가 해당합니다" (#1214)."""
+        used = {"source": "vsphere-sdk", "query": "host_state"}
+        self._begin_question(request, name)
+        try:
+            raw = await self.vim.collect(self.vim_type("HostSystem"), ["name", "runtime.powerState", "runtime.connectionState", "runtime.inMaintenanceMode"])
+        except Exception as exc:                       # noqa: BLE001 - the notice is true whether or not the state was read
+            log.warning("host maintenance state not read: %s", scrub_text(exc, self.config.vc_user, self.config.vc_password))
+            raw = []
+        state = {str(r.get("name")): r for r in raw or [] if r.get("name")}
+        named, unknown = change_orders.hosts_named(state, request, "" if is_pointer(name) else name)
+        cluster, members = await self._hosts_of_a_cluster_named(request) if state and not named else ("", set())
+        others = []
+        if unknown and not cluster and not named:          # a datastore, a cluster of that name, or lists that were not read
+            for word in unknown[:3]:
+                missed: List[str] = []
+                kind = await self._other_kind_named(word, missed)
+                others += [f"'{word}' 은(는) 호스트가 아니라 {kind[0]}입니다."] if kind else [
+                    f"'{word}' 라는 이름의 호스트는 찾지 못했습니다({'·'.join(missed)} 목록은 읽지 못했습니다)."] if missed else []
+        if cluster:
+            state, unknown = {h: r for h, r in state.items() if h in members}, [w for w in unknown if w.lower() != cluster.lower()]
+        if cluster and not state:
+            said, shown = f"{cluster} 클러스터에서 호스트를 찾지 못했습니다.", []
+        elif not state:
+            said, shown = "호스트의 지금 상태는 읽지 못했습니다.", []
+        elif others:
+            said, shown = " ".join(others), named
+        elif unknown:
+            said, shown = f"'{', '.join(unknown)}' 라는 이름의 호스트는 찾지 못했습니다.", named
+        elif named:
+            said, shown = "", named
+        else:
+            modes = [r.get("runtime.inMaintenanceMode") for r in state.values()]
+            unread = sum(1 for m in modes if m is None)
+            said = f"{cluster + ' 클러스터의 ' if cluster else ''}호스트 {len(state)}대 중 지금 유지보수 모드인 호스트는 {sum(1 for m in modes if m)}대입니다" + (f"({unread}대는 읽지 못함)." if unread else ".")
+            shown = [h for h, r in state.items() if r.get("runtime.inMaintenanceMode")]
+        if named:
+            more = [f"외 {len(named) - 5}대는 표에 있습니다."] if len(named) > 5 else []
+            said = " ".join([*(change_orders.state_line(h, state[h].get("runtime.inMaintenanceMode"), str(state[h].get("runtime.connectionState") or "")) for h in named[:5]),
+                             *more, *([said] if said else [])])
+        left = change_orders.asked_beside(request)
+        if left:
+            said = f"{said} 함께 물으신 '{left}' 은(는) 답하지 않았습니다 — 따로 물어 주세요."
+        out: Dict[str, Any] = {"ok": True, "status": 200, "data": [
+            {"name": h, "power_state": str(state[h].get("runtime.powerState") or ""), "connection_state": str(state[h].get("runtime.connectionState") or ""),
+             "maintenance_mode": state[h].get("runtime.inMaintenanceMode")} for h in shown[:20]],
+            "headline": f"{_READ_ONLY_ANY} {said}", "note": "Start with `headline` word for word: nothing was changed.", "used": used}
+        if len(named) == 1 and not unknown:
+            out["resolved_name"] = named[0]
+        self.turns.remember_rest_page(None)
+        return self._finish_query(self._account(out), request, False, False)
+
+    async def _hosts_of_a_cluster_named(self, request: str) -> Tuple[str, set]:
+        """(the cluster the sentence names, its hosts), ("", set()) when it names none or the clusters were not read."""
+        try:
+            clusters = [str(r.get("name") or "") for r in await self.vim.collect(self.vim_type("ClusterComputeResource"), ["name"]) or []]
+            said = vm_conditions.said_names(clusters, request)
+            hosts = await self.vim.collect_map(self.vim_type("HostSystem"), ["name", "parent"]) or {} if said else {}
+        except Exception as exc:                       # noqa: BLE001
+            log.warning("clusters not read: %s", scrub_text(exc, self.config.vc_user, self.config.vc_password))
+            return "", set()
+        return (said[0], {str(h.get("name") or "") for h in hosts.values() if str(h.get("_cluster") or "") == said[0]}) if said else ("", set())
+
+    async def _what_is_named(self, name: str) -> str:
+        """What this vCenter has by the name an order gives ("bvx-testvm00 삭제해줘"): the notice alone did not say whether it was found."""
+        vms = await self._vm_names()
+        if vms and name.lower() in {v.lower() for v in vms}:
+            return f"{name}: 이 vCenter 에 있는 VM 입니다."
+        unread: List[str] = [] if vms is not None else ["VM"]
+        other = await self._other_kind_named(name, unread) if self.vim is not None and VIM_AVAILABLE else None
+        if other:
+            return f"{name}: 이 vCenter 에 있는 {other[0]}입니다."
+        return f"{name}: {'·'.join(unread)} 목록을 읽지 못해 있는지 확인하지 못했습니다." if unread else f"'{name}' 이라는 이름은 이 vCenter 에서 찾지 못했습니다."
+
+    async def _host_of_vm(self, request: str, said: str, asked: str, sure: bool, limit: int) -> Optional[Tuple[Dict[str, Any], str]]:
+        """(the answer, the host) to "bvx-testvm01 돌고 있는 호스트 버전": of the host that VM is on. "no host named 'bvx-testvm01'" was the answer, or
+        the whole list of VMs. None leaves the sentence the reading it had: no VM's name, or a VM whose host is not known.
+
+        Args:
+            request: The sentence.
+            said: The VM as typed.
+            asked: What is asked of the host ("버전 알려줘").
+            sure: The sentence says that the name is a VM's, so that one no VM has is said to be missing.
+        """
+        try:
+            rows = await self.vim.collect(self.vim_type("VirtualMachine"), ["name", "runtime.host"])
+            hosts = await self.vim.collect_map(self.vim_type("HostSystem"), ["name", "parent"])
+        except Exception as exc:                           # noqa: BLE001
+            log.info("the host of a VM not read: %s", scrub_text(exc, self.config.vc_user, self.config.vc_password))
+            return None
+        names = [str(r.get("name") or "").strip() for r in rows or []]
+        vm = vmnamed.resolve([n for n in names if n], said)
+        if not vm:
+            if not sure or not names or not all(names) or any(same_object_name(str((h or {}).get("name") or ""), said.lower()) for h in (hosts or {}).values()) \
+                    or await self._is_a_place(request, said):
+                return None
+            if self._is_this_vcenter(said) and asked != "uptime" and pointed("", request) != "host" \
+                    and not re.search(r"(?<![a-z])vms?(?![a-z])|가상\s*머신|virtual\s*machine", re.split(r"호스트|(?<![a-z])hosts?(?![a-z])", request, 1, re.I)[0], re.I):
+                # "ks-vcs9-mgmt 실행 중인 호스트 유지보수 모드야?": the hosts this vCenter runs, where it is no VM of its own inventory. "No VM of
+                # that name" was the answer (#1195 T-02). Asked without the name, which as a filter left none of the hosts, and said to be
+                # all of them. Whatever that answer is, it is the answer: one that is asked and thrown away took the list before it out of
+                # "나머지 보여줘" (QA of #1251). So "업타임", which has nothing but the hosts' bare list, is not asked: it keeps the reading it
+                # had, as does "… 실행 중인 그 호스트" (one host, the pointer's own rules) and "ks-vcs9-mgmt VM 이 실행 중인 호스트", which
+                # says it is a VM.
+                again = await self._query_turn(f"호스트 {asked}", "", None, "", limit, "", 0)
+                if isinstance(again, dict) and again.get("ok") and not again.get("error") and not again.get("redirect") \
+                        and str((again.get("used") or {}).get("query") or "").startswith("host_") and (again.get("headline") or korean_headline(again)):
+                    again["headline"] = f"이 vCenter({said}) 의 호스트 전체: {again.get('headline') or korean_headline(again)}"
+                    self._within_the_cap(again)
+                return again, ""
+            line = f"'{said}' 이라는 이름의 VM 이나 클러스터가 없습니다. 이름을 확인해 주세요."       # the clusters were read (_is_a_place)
+            return self._account({"status": 404, "ok": False, "error": "not_found", "detail": f"no VM or cluster named {said!r}", "headline": line, "suggested_reply": line,
+                                  "note": "Reply with `suggested_reply` only.", "used": {"source": "vsphere-sdk", "query": "vm_placement"}}), ""
+        on = {str(((hosts or {}).get(str(getattr(r.get("runtime.host"), "_moId", "") or "")) or {}).get("name") or "") for r, n in zip(rows, names) if n == vm}
+        if len(on) != 1 or "" in on:
+            return None                                    # two VMs of the name on two hosts, or a host this account does not see
+        host = on.pop()
+        if asked == "uptime":
+            result = await self._uptime_of(request, host)
+        else:
+            result = await self._query_turn(f"{host} 호스트 {asked}", host, None, "", limit, "", 0)
+        if isinstance(result, dict) and result.get("error") in ("vim_request_failed", "vim_unavailable", "not_found") and not result.get("redirect"):
+            # Which host it is on was read, and went with what was not: "… 이 있는 호스트 NIC" had been answered with the host alone.
+            self.turns.point_at(vm, "/api/vcenter/vm")
+            return self._host_alone(request, host, f"{vm} 은(는) {host} 에 있습니다.", "NIC 상태는" if asked == "NIC 상태" else "그 호스트에 대해 물으신 내용은"), host
+        if not isinstance(result, dict) or not result.get("ok") or result.get("error") or result.get("redirect") or not is_about(result, host):
+            return result, host
+        show("vm", [vm])
+        show("host", [host])
+        show("cluster", objects_of(result, request, host, _ROW_KINDS, {}).get("cluster", ()))      # of its table, which nothing reads once the kinds above are said: "이 클러스터" was asked back
+        self.turns.point_at(vm, "/api/vcenter/vm")         # "이 VM" after it is the VM that was asked by
+        first, line = str(result.get("headline") or korean_headline(result) or ""), f"{vm} 은(는) {host} 에 있습니다."
+        text = str(result.get("reply") or "")
+        head = f"{line} {first}".strip()
+        whole = dict(result, headline=head, **({"reply": text.replace(first, head, 1) if first and first in text else f"{line}\n\n{text}"} if text else {}))
+        measured = dict(whole, used=dict(result.get("used") or {}))                 # slim_result takes words out of `used` itself
+        return (whole if wire_len(slim_result(measured)) <= int(self.config.max_response_chars) else result), host
+
+    async def _hosts_of_a_cluster(self, request: str, name: str, limit: int) -> Optional[Dict[str, Any]]:
+        """The answer to "ks-mgmt-cl01 호스트 버전", where a cluster has that very name: every host of the vCenter came, with no word of the name. The name is handed to the table as it
+        is: said again in the sentence, or guessed from its shape, it moved the documents, the counts and the hosts that stand alone. None for all else, which is as it was:
+        a VM of the name, and lists that were not read."""
+        who, table = cluster_hosts_asked(request, name)
+        shaped = cluster_name_in_request(who) == who
+        if not who or self._is_this_vcenter(who) or shaped and re.search(r"cluster|클러스터", request, re.I):
+            return None                                    # the older rules have the last kind ("mgmt-cluster 호스트 목록")
+        try:
+            clusters = [str(r.get("name") or "").strip() for r in await self.vim.collect(self.vim_type("ClusterComputeResource"), ["name"]) or []]
+        except Exception as exc:                           # noqa: BLE001
+            log.info("the clusters not read: %s", scrub_text(exc, self.config.vc_user, self.config.vc_password))
+            return None
+        cluster = next((c for c in clusters if c.lower() == who.lower()), "")
+        if not cluster and not (shaped and clusters and all(clusters)):
+            return None
+        vms = await self._vm_names()
+        if vms is None or who.lower() in {v.lower() for v in vms}:
+            return None
+        if not cluster:
+            _call().no_cluster = who
+            return None
+        if table == "info":
+            out = await self._host_info(request, "", by_inventory=True, cluster=cluster)
+        else:
+            out = await self._fleet_query(next(f for f in FLEET_QUERIES if f.key == "cluster_hosts"), request, "", "", 0, limit=limit, cluster=cluster)
+        if out is None or out.get("error"):
+            return None
+        self._begin_question(request, "")
+        if table == "info" or not row_count(out.get("data")):
+            self.turns.remember_unpaged()                  # one answer, no pages: "나머지" and "이름순으로" were of the list before it
+            self.turns.forget_fleet()
+            show("cluster", [cluster])
+        return self._finish_query(self._account(out), request, False, False)
+
+    async def _say_no_such_cluster(self, result: Any) -> None:
+        """"ks-mgmt-cl99 호스트 목록" is every host of the vCenter where no cluster has the name, and nothing said so (159, 12-27). The rows stay."""
+        who = _call().no_cluster
+        if not who or not isinstance(result, dict) or result.get("resolved_name") or result.get("matched"):
+            return                                         # one host, or some of them: something in the sentence was applied ("ks-prod-cl11-esx01 호스트 버전")
+        try:
+            hosts = await self.vim.collect_map(self.vim_type("HostSystem"), ["name"]) or {}
+        except Exception as exc:                           # noqa: BLE001
+            log.info("the hosts not counted: %s", scrub_text(exc, self.config.vc_user, self.config.vc_password))
+            return
+        cut = re.fullmatch(r"\d+ of (\d+)", str(result.get("showing") or ""))
+        if (int(cut.group(1)) if cut else row_count(result.get("data"))) < max(1, len(hosts)):
+            return
+        found, unread = any(same_object_name(str(h.get("name") or ""), who.lower()) for h in hosts.values()), []
+        for kind in vm_scope.KINDS:
+            if kind not in ("cluster", "host"):            # read already
+                there, missed = await self._place_of(who, kind)
+                found, unread = found or bool(there), unread + missed
+        self._with_place_note(result, vm_scope.not_applied(who, found, tuple(unread)))
+
+    async def _is_a_place(self, request: str, said: str) -> bool:
+        """Whether `said`, which no VM is named, is a cluster, or any other place beside "그 호스트": the older rules' to answer. "rainbow-cluster 실행 중인
+        호스트 버전" is of that cluster's hosts, and "no VM of that name" was the answer. Without "그 호스트" they have nothing of the hosts of a datastore,
+        a folder or a data center: it was the VMs on it, or every host here. Clusters that were not read count, as the name may be one's.
+        `no_vm` keeps it for the pointer's own check of whose host is meant."""
+        found, unread = await self._place_of(said, "" if pointed("", request) == "host" else "cluster")
+        if not found and vm_scope.KINDS["cluster"][1] not in unread:
+            return False
+        _call().no_vm = said
+        return True
+
+    async def _all_but(self, aside: "vm_conditions.LeftOut", limit: int, sort: str, top: int) -> Optional[Dict[str, Any]]:
+        """The answer to "esx08 빼고 VM 목록". VMs: those that are not the one named, nor on it (host, cluster). Another list, or one
+        with more conditions: as it is without the names, and said to have them in it. None leaves the sentence the reading it had."""
+        rest = aside.rest
+        by_name = re.sub(r"이름\s*순(?:서)?(?:으로|대로)?", " ", rest)
+        ask, of = vm_conditions.vms_asked(by_name) or (None, "")
+        if ask is None and (wants_kb(rest) or unsupported_topic(rest) is not None or _says_an_order(rest) or orders_the_power_of(rest, "")):
+            return None                                    # a whole question about VMs is none of these ("안 켜진 것" is a symptom to wants_kb)
+        if aside.instead:
+            return await self._query_turn(rest, "", None, "", limit, sort, top)
+        but = f"{', '.join(aside.names)} 빼고 {vm_counts.phrase(ask)} 목록" + (f" 중 {of}" if of else "") if ask is not None else ""
+        # Written so, a hardware version is no name that this table leaves out, and it would not say so.
+        if ask is not None and ask.kind == "vm" and not ask.system and ask.want != vm_counts.CONFIRM and vm_conditions.left_out(but) is not None:
+            fleet = next(f for f in FLEET_QUERIES if f.key == "vm_placement")
+            out = await self._fleet_query(fleet, but, "", sort or ("name asc" if by_name != rest else ""), top or infer_sort_top(rest, "", 0)[1], limit=limit)
+            if not out.get("error"):
+                # Finished as every answer is: the question before it was still "the last one", and "꺼진 것만" after this was of its list.
+                self._begin_question(but, "")
+                self._list_last = (self.turns.session_key(), True)
+                return self._finish_query(self._account(out), but, False, False)
+        out = await self._query_turn(rest, "", None, "", limit, sort, top)
+        if not isinstance(out, dict) or not out.get("ok") or out.get("error") or out.get("redirect") \
+                or not (_lists_any(out) or "|---" in str(out.get("reply") or "")):
+            return None
+        still = [n for n in aside.names if n.lower() not in _call().gone]      # a template asked to be left out is, with the others
+        if out.get("templates"):
+            _call().left_in = tuple(still)                 # another reader may leave them out ("esx08 에서 작년에 만든 VM 중 esx08 빼고"); said where none does (query)
+            return None
+        if not still:
+            return out
+        first, line, text = str(out.get("headline") or korean_headline(out) or ""), vm_conditions.not_left_out(still), str(out.get("reply") or "")
+        for head in (f"{first} {line}".strip(), line):     # the host overview is one text: under a cap it fills, the line takes the figures' place
+            said = dict(out, headline=head, **({"reply": text.replace(first, head, 1) if first and first in text else f"{head}\n\n{text}"} if text else {}))
+            if not text or wire_len(slim_result(said)) <= int(getattr(self.config, "max_response_chars", 0) or 0):
+                break
+        return said
+
+    def _the_vm_just_answered(self, box: Any) -> str:
+        """The one VM the answer the user got right before this one was about, by the gateway's word (ContextBox.last_vm) and
+        only while the conversation still remembers it; "" after any other answer, and after another vCenter's."""
+        target, name = box.last_vm or ("", "")
+        last = self.turns.recall() if name and target == self.turns.target else None
+        return last.name if (last is not None and last.collection == "/api/vcenter/vm"
+                             and last.name.lower() == name.lower()) else ""
+
+    def _one_vm_of(self, result: Any) -> str:
+        """The VM's name when `result` is an answer about one VM. By the reads that take nothing but a VM's name: the other
+        sweeps of VMs are narrowed by a host's or a datastore's name as well, under the same `resolved_name`."""
+        if not isinstance(result, dict) or not result.get("ok") or result.get("error") or result.get("redirect"):
+            return ""
+        name, used = str(result.get("resolved_name") or ""), result.get("used") or {}
+        if not name:
+            return ""
+        if used.get("query") in ("vm_detail", "vm_topology", "vm_snapshots") or used.get("owner") == "vm":
+            return name
+        last = self.turns.recall() if used.get("op_id") else None
+        return name if last is not None and last.collection == "/api/vcenter/vm" and last.name == name else ""
+
+    async def _query_turn(
+        self,
+        request: str,
+        name: str = "",
+        query: Any = None,
+        select: str = "",
+        limit: int = 20,
+        sort: str = "",
+        top: int = 0,
+    ) -> Dict[str, Any]:
+        """One question of `query`, which keeps what the answer before it was about."""
         # "KB 344682 전문 보여줘" with name="344682": the model lifts the article number into `name`, and
         # the named-object path looked it up as a cluster ("no object named '344682' in /api/vcenter/cluster",
         # 159 10-31 02:08) -- the model then re-asked without the 전문 word and the first page came. A KB
@@ -5126,7 +7369,54 @@ class ToolService:
         asked_list = False
         if isinstance(request, str):
             request = fold_blank_runs(request)   # #627: no long blank run reaches the sentence patterns
+            of_ip = ip_owner.asked(request, name) if not query and not _ROLE_LEFT.get() else ""
+            if of_ip:
+                return await self._ip_owner(request, of_ip)
+            on_it = ip_owner.on_a_host_asked(request, name) if not query else None
+            if on_it is not None:
+                answered = await self._vms_on_the_address(request, *on_it, limit=limit, sort=sort, top=top)
+                if answered is not None:
+                    return answered
+            own_ip = host_ip.asked(request, name) if not query and self.vim is not None and VIM_AVAILABLE else None
+            assumed = self._host_just_answered() if own_ip is None and not (name or query) and self.vim is not None and VIM_AVAILABLE \
+                and host_ip.of_the_last(request) else ""
+            if assumed:
+                own_ip = host_ip.asked(request, assumed)
+            if own_ip is not None:
+                answered = await self._host_address(request, own_ip, select, sort, top, limit)
+                if answered is not None and assumed:
+                    answered["assumed"] = f"직전에 다룬 {assumed} 를 가리키는 것으로 보고 답했습니다. 다른 대상이면 이름을 알려주세요."
+                if answered is not None:
+                    return answered
+            in_mode = maintenance_state.asked(request, name) if not (query or _MODE_OF_ALL.get()) and self.vim is not None and VIM_AVAILABLE else ""
+            if in_mode:
+                answered = await self._in_maintenance(request, in_mode)
+                if answered is not None:
+                    return answered
+                token = _MODE_OF_ALL.set(True)
+                try:
+                    answered = await self._query_turn(request, name, query, select, limit, sort, top)
+                finally:
+                    _MODE_OF_ALL.reset(token)
+                return self._not_of_the_name(answered, in_mode)
             if not name and not query:
+                # "호스트는 필요 없어, 데이터스토어 여유": the declined clause goes before any route reads the sentence --
+                # every route below met its subject first (#848 K-76, R921-1).
+                # A gateway mark ("[log-place] …") stays on the sentence it came with (review R921-6).
+                if not request.lstrip().startswith("["):
+                    request = declined_rest(request) or request
+                if self.vim is not None and not request.lstrip().startswith("["):
+                    role, plain = plainask.role_before_address(request)
+                    said_ip = GUEST_IP_ASKED.search(plain)
+                    by_address = vm_address_sentence(plain, said_ip.group(0)) if said_ip else ""
+                    if by_address:
+                        # "10.0.0.10 VM 상태": the address was dropped without a word and all 188 VMs listed (#953 C-13).
+                        token = _ROLE_LEFT.set(role)
+                        try:
+                            return await self._query_turn(by_address, "", None, select, limit, sort, top)
+                        finally:
+                            _ROLE_LEFT.reset(token)
+                request = plainask.list_instead(request) or request
                 asked, request = request, plain_english_list(request)
                 asked_list = request != asked
         if name and self.kb is not None and re.sub(r"\D", "", name) \
@@ -5138,6 +7428,29 @@ class ToolService:
             # The question itself copied into `name` is no name (#632): the sentence decides the route.
             log.info("name %r is the whole sentence; dropped", name)
             name = ""
+        if isinstance(request, str) and not query:
+            of_its_hosts = host_connection.without_own_vcenter(request, name, str(getattr(self.config, "vc_host", "") or ""))
+            if of_its_hosts:
+                log.info("%r is this vCenter's own name beside its hosts, not the VM it runs in; dropped", name or request)
+                own = host_connection.own_name_with_domain(request, name, str(self.config.vc_host))
+                if own:
+                    # Reached by a short name, whose domain is not known here: "ks-vcs9-mgmt.other.lab" may be another one.
+                    answered = await self._query_turn(of_its_hosts, "", None, select, limit, sort, top)
+                    if isinstance(answered, dict) and answered.get("ok"):
+                        head = str(answered.get("headline") or korean_headline(answered) or "")
+                        answered["headline"] = f"이 서버의 vCenter({own}) 기준: {head}".strip()
+                    return answered
+                request, name = of_its_hosts, ""
+        if isinstance(request, str) and not query:
+            # After the line above: the whole sentence sent as `name` is no name.
+            as_state = plainask.fine_as_state(request, name)
+            if as_state:
+                answered = await self._query_turn(as_state, name, None, select, limit, sort, top)
+                if not (isinstance(answered, dict) and answered.get("error") in ("not_found", "no_match")):       # no_match: _what_it_is found it
+                    return answered
+                # The state is read of a VM, a host or a cluster. A datastore, a port group, a switch or an NSX object by that
+                # name was told not to exist (QA of #953 K-59): the sentence goes on as it was said, to where it went before.
+                log.info("%r: no VM, host or cluster of that name; asked as it was said", as_state)
         if isinstance(request, str) and not name and not query and asks_eos_hosts(request):
             # The table is fitted to the cap less the line's room, and the sweep hands over every host it read (the
             # table keeps a page of them) -- reviews R843-2·3. On a copy of this service: swapping the shared config
@@ -5203,6 +7516,8 @@ class ToolService:
             drawn = await self._vm_topology(clean, name, probe=True)
             if drawn is None or not drawn.get("vm_topology"):
                 return not_a_vm
+            # Drawn: the answer the user gets, not a check -- "이 VM" is this VM from here on (#953 C-09).
+            self._pictured(drawn)
             self.handoff.note_answer()
             return self._account(drawn)
         # "sc-nfs01-ds 에 있는 VM 목록" with name=sc-nfs01-ds (the model fills
@@ -5226,8 +7541,13 @@ class ToolService:
         # The datastore the previous answer was about, for a nameless "왜
         # 공간이 부족해?" -- valid for this one question only.
         space_subject = self._take_space_subject()
-        if not query and not page_chip and asks_datastore_space_users(request or ""):
-            users = await self._datastore_space_users(request or "", name, space_subject, top)
+        room_of = "" if query or page_chip else ds_room.named(request or "", name)
+        space_users = not query and not page_chip and asks_datastore_space_users(request or "")
+        if room_of or space_users:
+            # "<ds> 데이터스토어 여유 공간은?": the same answer, its first line being the room (ds_room.py).
+            users = await self._datastore_room(request or "", room_of, top) if room_of else None
+            if users is None and space_users:
+                users = await self._datastore_space_users(request or "", name, space_subject, top)
             if users is not None:
                 # A "나머지 보여줘" after this (or after a document asked next)
                 # must not continue the list from before it: the 19-datastore
@@ -5257,7 +7577,7 @@ class ToolService:
                         "next": ["vSphere 구성도 그려줘"],
                         "used": {"source": "vsphere-sdk", "query": "topology"}})
         # Not a page chip whose title has a paging word: "Next Steps After Upgrading VMware Tools (p.70) 보여줘" is a page.
-        if not name and not query and not page_chip and asks_for_rest(request or ""):
+        if not name and not query and not page_chip and self._rest_of_what_is_open(request or ""):
             other = self.handoff.other_answered_later()
             if other:
                 log.info("handoff: %r -> %s (it answered after this server)", request, other)
@@ -5301,7 +7621,12 @@ class ToolService:
             # Answered here and only here: the REST path has no pre-check, and a
             # host table in its place would read as an answer it is not. A
             # failed check comes back as the failure, never as "0 GB".
-            result = await self.vsan.precheck(request or "", name=name)
+            # "사전 점검하고 유지보수 모드로 전환해줘": the check, and that the host is not put into the mode.
+            refused = _READ_ONLY_ANY if change_orders.maintenance(request) else ""
+            result = await self.vsan.precheck(request or "", name=name, **({"lead": refused} if refused else {}))
+            for key in ("reply", "suggested_reply"):
+                if refused and isinstance(result.get(key), str) and not result[key].startswith(refused):
+                    result[key] = f"{refused} {result[key]}"
             if result.get("ok"):
                 self.handoff.note_answer()
             self._vsan_answered = self._turn_key()
@@ -5312,9 +7637,9 @@ class ToolService:
         followup = bool(not name and not query and not page_chip and asks_for_solution(request or "")
                         and not asks_document_inventory(request or ""))
         # "왜 실패했어?" right after the failed-task table: the cause as the record has it (Q777r4-2).
-        why, noted = getattr(self, "_why_reply", ("", 0.0))
+        _last, at, _fixed, why = self._asked_last()
         if (not followup and why and not name and not query and not page_chip and vmotion_tasks.asks_why(request or "")
-                and noted == self._last_question[1] and time.time() - noted <= LAST_QUESTION_TTL):
+                and time.time() - at <= LAST_QUESTION_TTL):
             followup = True
         if followup:
             other = self.handoff.other_answered_later()
@@ -5331,6 +7656,10 @@ class ToolService:
                 }
             result = self._solution_for_last(request or "")
         else:
+            # "power off bvx-testvm01 vm" with no name in the call: the "vm" behind the name asked for all 188.
+            name = name or ("" if query or page_chip else _name_in_english(request or ""))
+            _call().a_vm = "" if query or page_chip else await self._vm_called_like_a_host(request or "", name)
+            name = _call().a_vm or name
             self._begin_question(request, name)
             result = await self._query_body(request, name=name, query=query, select=select,
                                             limit=limit, sort=sort, top=top, page_chip=page_chip,
@@ -5340,7 +7669,332 @@ class ToolService:
             if isinstance(result, dict) and (result.get("showing") or result.get("matched") or (
                     isinstance(result.get("data"), list) and len(result["data"]) > 1)):
                 self._list_last = (self.turns.session_key(), True)
+            result = await self._power_order_answered(result, request or "", name)
         return self._finish_query(result, request, followup, page_chip)
+
+    async def _with_every_address(self, rows: List[Dict[str, Any]], every: List[Dict[str, Any]], request: str) -> Tuple[List[Dict[str, Any]], bool, bool, str]:
+        """(`rows` and the VMs that have an asked address on another NIC, whether every address was read, whether that added any, which of the
+        asked is a host's): the table holds the one address Tools calls primary, and the Avi members'
+        VM column, which asks it ("IP 가 10.2.0.2 인 VM"), had "—" for them. Read only for an address no row has."""
+        have = {ip_owner.address(str(r.get("ip") or "")) for r in rows}
+        missing = [a for a in guest_ips_asked(request) if not hasattr(a, "network_address") and a not in have]
+        if not missing:
+            return rows, False, False, ""
+        try:
+            raw = await self._read_ip_owners()
+            found, a_hosts = ip_owner.by_any_address(raw, missing), ip_owner.hosts_with(raw, missing)
+        except Exception as exc:                       # noqa: BLE001 - the table as it was
+            log.info("guest addresses not read (%s)", type(exc).__name__)
+            return rows, False, False, ""
+        shown = {str(r.get("name") or "") for r in rows}
+        more = [dict(r, ip=found[str(r.get("name") or "")]) for r in every if str(r.get("name") or "") in found and str(r.get("name") or "") not in shown]
+        return rows + more, True, bool(more), a_hosts
+
+    async def _read_ip_owners(self) -> Dict[str, Any]:
+        """Every vmk and guest address (VimClient.collect_ip_owners), with a line on how long it took: one read of a whole vCenter for one
+        address, measured where it runs."""
+        began = time.monotonic()
+        raw = await self.vim.collect_ip_owners()
+        log.info("ip owner read: %d ms, %d hosts, %d VMs", round((time.monotonic() - began) * 1000), len(raw.get("hosts") or []), len(raw.get("vms") or []))
+        return raw
+
+    async def _ip_owner(self, request: str, ip: str, raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Whose address it is -- a host's vmk or a VM's guest -- with the uptime and the usage (ip_owner.py)."""
+        self._begin_question(request, "")
+        out: Dict[str, Any] = {"ok": True, "status": 200, "data": [], "used": {"source": "vsphere-sdk", "query": "ip_owner"},
+                               "note": "Reply with `headline` only."}
+        vcenter = str(getattr(self.config, "vc_host", "") or "")
+        if ip_owner.address(ip) is None:
+            out["headline"] = f"'{ip}' 은(는) IP 주소·대역이 아닙니다. 주소를 확인해 주세요."
+        else:
+            try:
+                if self.vim is None or not VIM_AVAILABLE:
+                    # Said, and not left to the routes below: they list every VM, and the gateway has sent the sentence here.
+                    raise VimUnavailable("the SDK path is off")
+                raw = raw or await self._read_ip_owners()
+                cap = int(self.config.max_response_chars)
+                out = ip_owner.answer(raw, ip, vcenter, request, lambda r: wire_len(slim_result(dict(r))) <= cap)
+            except VimUnavailable:
+                out["headline"] = f"IP {ip} 를 확인하지 못했습니다. 이 서버는 vSphere SDK 조회를 쓸 수 없어 호스트의 vmk 주소와 VM 의 게스트 주소를 읽지 못합니다."
+            except Exception as exc:                       # noqa: BLE001
+                # Not "not found": nothing was looked at.
+                log.warning("ip owner: SDK read failed (%s)", scrub_text(exc, self.config.vc_user, self.config.vc_password))
+                out["headline"] = f"IP {ip} 를 확인하지 못했습니다. vCenter{' ' + vcenter if vcenter else ''} 에서 호스트와 VM 의 주소를 읽지 못했습니다."
+        self.turns.remember_unpaged(ip_owner.NO_MORE)
+        # "이 VM" after it is the VM just said, "이 호스트" the host: each has a memory of its own, and a host put into the VM's (point_at)
+        # made "이 VM 상태" the host's (code review of 437a8b95).
+        for kind, names in (out.pop("_shown", None) or {}).items():
+            show(kind, names)
+        if out.get("resolved_name") and out["used"].get("owner") == "vm":
+            self.turns.point_at(str(out["resolved_name"]), "/api/vcenter/vm")
+            self._named_last = (self.turns.session_key(), str(out["resolved_name"]))
+        return self._finish_query(self._account(out), request, False, False)
+
+    async def _own_address(self, ip: str) -> bool:
+        """Whether the address is this vCenter's own: "10.0.0.10 에 있는 VM" is then every VM it has, the list as it was."""
+        host = str(getattr(self.config, "vc_host", "") or "").strip().split("://", 1)[-1].split("/", 1)[0]
+        for written in (host.strip("[]"), re.sub(r":\d+$", "", host).strip("[]")):
+            if ip_owner.address(written) is not None:
+                return ip_owner.address(written) == ip_owner.address(ip)
+        host = re.sub(r":\d+$", "", host)
+        if not host:
+            return False
+        held = getattr(self, "_own_ips", None)
+        if held is None or held[0] != host or time.monotonic() > held[2]:
+            # A failure is kept too, for less: a resolver that does not answer holds a thread long after the wait here is over, one for every
+            # question. Written only when the look-up is over: an empty value put there first was the answer of a second question asked
+            # meanwhile, and stayed for ten minutes when the first was cancelled.
+            try:
+                found = await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(host, None), 2.0)
+                held = (host, frozenset(ip_owner.address(str(f[4][0]).split("%")[0]) for f in found), time.monotonic() + OWN_ADDRESS_TTL)
+            except (OSError, UnicodeError, asyncio.TimeoutError) as exc:
+                log.info("this vCenter's own address not resolved (%s)", type(exc).__name__)
+                held = (host, frozenset(), time.monotonic() + OWN_ADDRESS_RETRY)
+            self._own_ips = held
+        return ip_owner.address(ip) in held[1]
+
+    async def _vms_on_the_address(self, request: str, ip: str, power: str, count: bool, limit: int, sort: str, top: int,
+                                  more: str = "") -> Optional[Dict[str, Any]]:
+        """"10.0.0.21 에 있는 VM 보여줘": the list the host's name gets, with whose address it is; else that no host has it. `more`: the conditions
+        and the order behind the address, asked of that host by vm_scope. None for this vCenter's own address. Every VM of the vCenter used to be listed, with no word on the address."""
+        vcenter = str(getattr(self.config, "vc_host", "") or "")
+        out: Dict[str, Any] = {"ok": True, "status": 200, "data": [], "used": {"source": "vsphere-sdk", "query": "vms_on_address"},
+                               "note": "Reply with `headline` only."}
+
+        def said(line: str, chips: Iterable[str] = ()) -> Dict[str, Any]:
+            self._begin_question(request, "")
+            self.turns.remember_unpaged(ip_owner.NO_MORE)
+            out.update({"headline": line, **({"next": list(chips)} if chips else {})})
+            return self._finish_query(self._account(out), request, False, False)
+        if ip_owner.address(ip) is None:
+            return said(f"'{ip}' 은(는) IP 주소·대역이 아닙니다. 주소를 확인해 주세요.")
+        if self.vim is None or not VIM_AVAILABLE:
+            return said(f"IP {ip} 를 확인하지 못했습니다. 이 서버는 vSphere SDK 조회를 쓸 수 없어 호스트의 vmk 주소를 읽지 못합니다.")
+        try:
+            raw = await self._read_ip_owners()
+        except Exception as exc:                       # noqa: BLE001
+            log.warning("vms on an address: SDK read failed (%s)", scrub_text(exc, self.config.vc_user, self.config.vc_password))
+            return said(f"IP {ip} 를 확인하지 못했습니다. vCenter {vcenter} 에서 호스트와 VM 의 주소를 읽지 못했습니다.")
+        rows, seen = ip_owner.find(raw, ip)
+        hosts = list(dict.fromkeys(r["name"] for r in rows if r["kind"] == "호스트"))
+        if not hosts:
+            if await self._own_address(ip):
+                return None
+            if not seen["hosts"]:
+                return said(f"IP {ip} 를 확인하지 못했습니다. vCenter {vcenter} 에서 호스트를 하나도 읽지 못했습니다(권한 확인 필요).")
+            on = next((r["on"] for r in rows if r.get("on")), "")
+            show("host", (r["on"] for r in rows if r.get("on")))     # the line says it: "이 호스트" after it is that one, not one from before
+            return said(ip_owner.no_host(ip, rows, seen, vcenter), [f"{ip} 는 어떤 VM이야?", *([f"{on} 에 있는 VM 보여줘"] if on else [])] if rows else ())
+        if len(hosts) > 1:
+            return said(f"{ip} 은(는) 호스트 {len(hosts)}대({', '.join(hosts[:4])}{' 등' if len(hosts) > 4 else ''})의 vmk 주소입니다. 어느 호스트인지 이름으로 물어 주세요.",
+                        [f"{h} 에 있는 VM 보여줘" for h in hosts[:3]])
+        host, vmks = hosts[0], ", ".join(dict.fromkeys(r["vmk"] for r in rows if r["kind"] == "호스트" and r["vmk"]))
+        whose = f"{ip} 은(는) 이 호스트의 {vmks + ' ' if vmks else '등록 '}주소입니다."
+        if more:
+            kept = f"{host} 호스트의 {more}"
+            from .vim_client import _local_now
+            period = vm_period.parse(kept, _local_now())
+            scope, (there, _unread) = period or vm_scope.asked(kept), await self._place_of(host, "host")
+            if scope is None or len(there) != 1:
+                return said(f"{whose[:-1].replace('이 호스트', f'호스트 {host}')}. 그 호스트의 VM 목록은 읽지 못했습니다.")
+            answered = await self._period_listed(period, limit, there[0]) if period is not None else await self._vms_listed(scope, there[0], kept, limit, sort, top)
+            self._place_now = self.turns.session_key()
+            show("host", [host])
+            return self._with_place_note(answered, whose)
+        total, matched, templates = ip_owner.on_host(raw, host, power, request)
+        out["resolved_name"] = host
+        unplaced = sum(not getattr(v.get("runtime.host"), "_moId", None) and v.get("config.template") is not True for v in raw.get("vms") or [])
+        none = self._templates_told(out, matched, templates, "ip_owner", host, f"{power} VM".strip(), _more_may_be_there(unplaced, "호스트"))
+        if none.get("headline"):
+            show("host", [host])
+            return said(f"{none['headline']} {whose}")
+        if count or not matched:
+            of = f"{power} VM " if power else "VM "
+            line = (f"{host} 의 {of}{matched}대{f'(VM {total}대 중)' if power else ''}입니다." if matched else
+                    f"{host} 에 {of.strip()} 이 없습니다(이 호스트의 VM {total}대 확인).")
+            answered = said(f"{line} {whose}", [f"{host} 에 있는 VM 보여줘"] if total else ())
+            if none.get("templates_left_out"):
+                answered["templates_left_out"] = none["templates_left_out"]
+        else:
+            # Asked with the host as the filter, not by a sentence with its name: the name readers take an esx shape only.
+            fleet = next(f for f in FLEET_QUERIES if f.key == "vm_placement")
+            by_name = f"{host} 에 있는 {power + ' ' if power else ''}VM 목록"
+            # Remembered with the kind said: what follows is read of it ("꺼진 것만"), and "ks-host-07 에" alone is any name's.
+            kept = f"{host} 호스트의 {power + ' ' if power else ''}VM 목록"
+            self._begin_question(kept, "")
+            listed = await self._fleet_query(fleet, by_name, "", sort, top, limit=limit, host=host, headline_tail=whose)
+            self._place_now = self.turns.session_key()       # "메모리 큰 순으로", "꺼진 것만" right under it are of this host still
+            if not isinstance(listed, dict) or listed.get("error"):
+                return said(f"{whose[:-1].replace('이 호스트', f'호스트 {host}')}. 그 호스트의 VM 목록은 읽지 못했습니다.")
+            answered = self._finish_query(self._account(listed), kept, False, False)
+        show("host", [host])                               # what "이 호스트" is after it; "이 VM" stays the one before
+        return answered
+
+    async def _host_address(self, request: str, want: "host_ip.Asked", select: str, sort: str, top: int, limit: int) -> Optional[Dict[str, Any]]:
+        """"esx08 관리 IP 알려줘": the host's vmk addresses (host_ip.py); every host's as the VMkernel table. None where the name is a VM's."""
+        fleet = next(f for f in FLEET_QUERIES if f.key == "host_vmk")
+        if not want.who:
+            word = f"{want.vmk or {'tep': 'NSX TEP', 'vsan': 'vSAN', 'vmotion': 'vMotion', 'management': 'Management'}.get(want.service, '')} ".lstrip()
+            asked = f"호스트 {word}VMkernel IP 목록"
+            self._begin_question(asked, "")
+            return self._finish_query(self._account(await self._fleet_query(fleet, asked, select, sort, top, limit=limit)), asked, False, False)
+        out: Dict[str, Any] = {"ok": True, "status": 200, "data": [], "used": {"source": "vsphere-sdk", "query": "host_ip"}, "note": "Reply with `headline` only."}
+        asked_of = want.who.split(",")
+        try:
+            every = fleet.shape(await self.vim.collect_vmkernel())
+            rows = [r for who in asked_of for r in maintenance_state.named([dict(r, name=r.get("host")) for r in every], who)]
+        except Exception as exc:                       # noqa: BLE001
+            log.warning("host addresses not read: %s", scrub_text(exc, self.config.vc_user, self.config.vc_password))
+            every, rows = [], []
+        hosts = list(dict.fromkeys(str(r["host"]) for r in rows))
+        lines = [host_ip.line(h, [r for r in rows if r["host"] == h], want) for h in hosts[:5]]
+        for who in asked_of:
+            if maintenance_state.named([{"name": h} for h in hosts], who):
+                continue
+            if len(asked_of) == 1 and "esx" in who.lower():
+                a_vms = await self._a_vm_not_a_host(request, who, "ip")
+                if a_vms is not None:
+                    return a_vms
+            if not want.sure or who.lower() in {v.lower() for v in await self._vm_names() or []}:
+                return None
+            there = every and not await self._is_a_host(who)
+            lines.append(f"'{who}' 라는 이름의 호스트는 찾지 못했습니다." if there else f"{who} 의 vmk 주소를 읽지 못했습니다.")
+        out["headline"] = "\n".join(lines)
+        self._begin_question(request, want.who)
+        if len(hosts) == 1:
+            out["resolved_name"] = hosts[0]
+        self.turns.remember_unpaged(host_ip.NO_MORE)
+        show("host", hosts)
+        return self._finish_query(self._account(out), request, False, False)
+
+    def _host_just_answered(self) -> str:
+        """The host the question before this one was about ("esx08 호스트 정보", then "관리 IP 는?"), "" when it was about anything else."""
+        host = self.turns.recall_seen("host")
+        last, at, _, _ = self._asked_last()
+        recent = host and last and time.time() - at <= LAST_QUESTION_TTL
+        return host if recent and (host.split(".")[0].lower() in last.lower() or "호스트" in last or host_ip.of_the_last(last)) else ""
+
+    async def _a_vm_not_a_host(self, request: str, who: str, attribute: str) -> Optional[Dict[str, Any]]:
+        """The VM's answer where a name that looks like a host's is a VM's ("esx09-holodeck-911b": a nested host runs in one), None when no
+        VM has it. "'…' 라는 이름의 호스트는 찾지 못했습니다" was the whole answer about a VM that is there."""
+        vm = vmnamed.resolve(await self._vm_names() or [], who)
+        if not vm:
+            return None
+        # Its page itself: a sentence with such a name is sent to the hosts' routes.
+        token = _SHORT_ASKED.set((attribute, "")) if attribute else None
+        try:
+            page = await self._vm_detail(vm)
+        finally:
+            if token is not None:
+                _SHORT_ASKED.reset(token)
+        said = f"{vm} 은(는) 호스트가 아니라 VM 입니다." + ("" if attribute else " 유지보수 모드는 호스트의 상태라 VM 에는 없습니다.")
+        if page is None:
+            page = {"ok": True, "status": 200, "data": [], "resolved_name": vm, "used": {"source": "vsphere-sdk", "query": "vm_detail"}, "note": "Reply with `headline` only."}
+            said += " VM 의 정보는 읽지 못했습니다."
+        page["headline"] = f"{said} {page.get('headline') or ''}".strip()
+        self._begin_question(request, vm)
+        self.turns.point_at(vm, "/api/vcenter/vm")
+        return self._finish_query(self._account(page), request, False, False)
+
+    def _not_of_the_name(self, result: Any, who: str) -> Any:
+        """The hosts' answer to "ks-m01 호스트 유지보수 모드 상태", with that it is not ks-m01's: no host and no cluster of this vCenter has the name."""
+        own = str(getattr(self.config, "vc_host", "") or "").lower()
+        if isinstance(result, dict) and result.get("ok") and not result.get("error") and not result.get("redirect") and not result.get("resolved_name") \
+                and who.lower() not in (own, own.split(".")[0]) and who.lower() not in str(result.get("headline") or "").lower():
+            line = str(result.get("headline") or korean_headline(result) or "")
+            result["headline"] = f"{line} '{who}' 은(는) 조건으로 적용하지 않았습니다 — 이 vCenter 의 호스트 전체입니다.".strip()
+        return result
+
+    async def _in_maintenance(self, request: str, who: str) -> Optional[Dict[str, Any]]:
+        """"esx08 유지보수 모드야?": that host's state (maintenance_state.py), or None where the name is no host's and is not said to be one."""
+        out: Dict[str, Any] = {"ok": True, "status": 200, "data": [], "used": {"source": "vsphere-sdk", "query": "host_state"},
+                               "note": "Start with `headline` word for word."}
+        try:
+            raw = await self.vim.collect(self.vim_type("HostSystem"), ["name", "runtime.powerState", "runtime.connectionState", "runtime.inMaintenanceMode"])
+        except Exception as exc:                       # noqa: BLE001
+            log.warning("host maintenance state not read: %s", scrub_text(exc, self.config.vc_user, self.config.vc_password))
+            raw = []
+        hosts, line, cluster = maintenance_state.named(raw or [], who), "", ""
+        if not hosts and raw and ip_owner.address(who) is not None:
+            # "192.168.110.10 호스트 유지보수 모드야?": the host with that vmk.
+            try:
+                owners = await self._read_ip_owners()
+                rows, seen = ip_owner.find(owners, who)
+                its = {r["name"] for r in rows if r["kind"] == "호스트"}
+                hosts = [r for r in raw if str(r.get("name") or "") in its]
+                line = ip_owner.no_host(who, rows, seen, str(getattr(self.config, "vc_host", "") or ""))
+            except Exception as exc:                       # noqa: BLE001
+                log.warning("host of an address not read: %s", scrub_text(exc, self.config.vc_user, self.config.vc_password))
+                line = f"IP {who} 를 확인하지 못했습니다. 호스트의 주소를 읽지 못했습니다."
+        elif not hosts and raw:
+            cluster, members = await self._hosts_of_a_cluster_named(who)
+            if cluster:
+                its = [r for r in raw if str(r.get("name") or "") in members]
+                on, unread = [r for r in its if r.get("runtime.inMaintenanceMode")], sum(1 for r in its if r.get("runtime.inMaintenanceMode") is None)
+                line = (f"{cluster} 클러스터의 호스트 {len(its)}대 중 지금 유지보수 모드인 호스트는 {len(on)}대입니다" + (f"({unread}대는 읽지 못함)." if unread else ".")
+                        if its else f"{cluster} 클러스터에서 호스트를 찾지 못했습니다.")
+            else:
+                a_vms = await self._a_vm_not_a_host(request, who, "") if "esx" in who.lower() else None
+                if a_vms is not None:
+                    return a_vms
+                if not maintenance_state.said_a_host(request, who) and "esx" not in who.lower():
+                    return None
+        self._begin_question(request, who)
+        if cluster:
+            hosts, out["headline"], out["resolved_name"] = on if its else [], line, cluster
+        if hosts:
+            out["data"] = [{"name": str(h["name"]), "power_state": str(h.get("runtime.powerState") or ""), "connection_state": str(h.get("runtime.connectionState") or ""),
+                            "maintenance_mode": h.get("runtime.inMaintenanceMode")} for h in hosts]
+            out["headline"] = line if cluster else " ".join(change_orders.state_line(str(h["name"]), h.get("runtime.inMaintenanceMode"), str(h.get("runtime.connectionState") or ""))
+                                       for h in hosts[:5])
+            if len(hosts) == 1 and not cluster:
+                out["resolved_name"] = str(hosts[0]["name"])
+        elif not cluster:
+            out["headline"] = line or f"'{who}' 라는 이름의 호스트는 찾지 못했습니다." if raw else "호스트의 지금 상태는 읽지 못했습니다."
+        self.turns.remember_unpaged(maintenance_state.NO_MORE)
+        return self._finish_query(self._account(out), request, False, False)
+
+    async def _power_order_answered(self, result: Any, request: str, name: str) -> Any:
+        """An order to switch ONE object ("bvx-testvm01 VM 전원 꺼줘"): what there is to read of it, and the line that nothing was
+        switched. The lists say it since #953 C-18; the named object, the commonest form, was answered {"state":
+        "POWERED_ON"} with no word on the order, and "bvx-testvm01 재부팅해줘" with no_match."""
+        if not isinstance(result, dict) or result.get("refused_order") or result.get("redirect") \
+                or not order_refused(request, name):
+            return result
+        its_power = orders_the_power_of(request, name)
+        if result.get("error") in ("no_match", "needs_identifiers"):
+            who = ordered_name(request, name)
+            if not who:
+                # "esx08 강제로 재부팅해줘", "HA 꺼줘": nothing was read for it, but it is an order, and "this question is not covered"
+                # does not say that it was not carried out.
+                subject = change_orders.subject(request, name) if change_orders.ordered(request, name) else ""
+                known = f" {await self._what_is_named(subject)}" if subject else ""
+                return {"ok": True, "status": 200, "data": [], "headline": f"{order_refused(request, name, vm=False)}{known}",
+                        "note": "Reply with `headline` only: nothing was changed.", "used": {"source": "vcenter"}}
+            # The order's words matched no read: its power state is asked for instead. A host answers it as well as a VM.
+            result = await self._query_body(f"{who} VM 전원 상태", name=who)
+            if not isinstance(result, dict) or result.get("error") not in (None, "", "not_found") or result.get("redirect"):
+                return {"ok": True, "status": 200, "data": [], "headline": f"{_READ_ONLY_POWER} '{who}' 의 상태는 읽지 못했습니다.",
+                        "note": "Reply with `headline` only: nothing was switched.", "used": {"source": "vcenter"}}
+        if result.get("error") == "not_found":
+            said = str(result.get("suggested_reply") or result.get("headline") or "")
+            if not said and (no_vm := re.fullmatch(r"no VM named '(.+)'", str(result.get("detail") or ""))):
+                said = f"'{no_vm.group(1)}' 이라는 이름의 VM 을 찾지 못했습니다."      # the notice alone would hide it (web-01 스냅샷 찍어줘)
+            result["headline"] = result["suggested_reply"] = f"{order_refused(request, name, vm=False)} {said}".strip()
+            return result
+        if not result.get("ok") or result.get("error") or not result.get("resolved_name"):
+            return result
+        who = str(result["resolved_name"])
+        of_a_vm = str((result.get("used") or {}).get("op_id") or "").startswith("get_api_vcenter_vm")
+        result["refused_order"] = order_refused(request, name, vm=of_a_vm)
+        data = result.get("data") if isinstance(result.get("data"), dict) else {}
+        if not result.get("headline") or result["headline"] == profile_headline(data):
+            # The state, and not the profile's own longer line: with the refusal in front that one went over at 1000.
+            state = str(data.get("state") or data.get("power_state") or "")
+            word = _POWER_STATE_SAID.get(state.lower().replace("_", ""), "")
+            result["headline"] = (f"{who} 의 지금 전원 상태: {word}({state})." if word and its_power
+                                  else korean_headline(result) or f"{who} 의 정보입니다.")
+        return result
 
     def _finish_query(self, result: Any, request: str, followup: bool, page_chip: bool) -> Any:
         """The end of every `query` answer: the hand-off note, the last question a remedy follows up, the head line and
@@ -5351,28 +8005,39 @@ class ToolService:
         about, self._solution_about = getattr(self, "_solution_about", ""), ""
         fixed, self._solution_fixed = getattr(self, "_solution_fixed", ""), ""
         why_now, self._solution_why = getattr(self, "_solution_why", ""), ""
+        # "KB 440685 나머지 보여줘" that opened the article instead of paging a list (_rest_of_what_is_open): this call's only.
+        named_article, self._asks_a_named_article = getattr(self, "_asks_a_named_article", False), False
         if isinstance(result, dict) and result.get("ok") and not result.get("redirect") \
                 and not result.get("error"):
             self.handoff.note_answer()
             # "KB 문서 몇 개야?" is about the documents, not a question a
             # later "해결 방법 알려줘" can continue from (QA 2 on #14).
-            if not followup and (page_chip or not asks_for_rest(request or "")) \
+            if not followup and (page_chip or named_article or not asks_for_rest(request or "")) \
                     and not asks_document_inventory(request or ""):
                 self._last_question = (about or request or "", time.time())
                 # What "해결 방법 알려줘" answers after this, when the answer said no document is to be searched.
                 self._solution_reply = (fixed, self._last_question[1]) if fixed else ("", 0.0)
                 self._why_reply = (why_now, self._last_question[1]) if why_now else ("", 0.0)
+                # The same, for the ledger (the group "question"): the conversation's own, and what the user was shown.
+                self.turns.remember_question(self._last_question[0], self._last_question[1], fixed or "", why_now or "")
         elif isinstance(result, dict) and result.get("error") and not followup:
             # A failed answer is the last one: "해결 방법" after "esx99 상태
             # 보여줘" (not_found) opened the remedy of the question before it
             # (QA on #72, N3).
             self._last_question = ("", 0.0)
+            self.turns.remember_question("", 0.0)
         gap, self._host_info_gap = getattr(self, "_host_info_gap", ""), ""
         if isinstance(result, dict):
             if not result.get("headline"):
                 line = korean_headline(result)
+                line = vm_counts.count_line(line, request or "") or line or _power_line(result)
                 if line:
                     result["headline"] = line
+            result.pop("matched_by", None)         # said in the first line; not for the model to read again
+            result.pop("power_unread", None)
+            refused = result.pop("refused_order", "")
+            if refused and result.get("headline"):
+                result["headline"] = f"{refused} {result['headline']}"
             # Only on the REST host list: "esx08 사양" answered by the hardware
             # sweep has model and cores, and the line would be false (QA M4).
             if gap and result.get("ok") and (result.get("used") or {}).get("path") == "/api/vcenter/host":
@@ -5385,12 +8050,17 @@ class ToolService:
             # After the suggestions: placed before, its sentence left no
             # room and the suggestion pass dropped `next` -- the offer the
             # sentence names (QA on #19).
-            note_doc_continues(result, int(getattr(self.config, "max_response_chars", 0) or 0))
-            fold_related(result, request or "", int(getattr(self.config, "max_response_chars", 0) or 0))
+            # With VC_KB_RESPONSE_CHARS unset these lines took back a document answer's next-turn room (#1048 QA P3-1).
+            fitted = doc_cap(self.config, result)
+            note_doc_continues(result, fitted, gate=int(getattr(self.config, "max_response_chars", 0) or 0))
+            fold_related(result, request or "", fitted)
             fold_source_url(result)
+            self._offer_the_rest_again(result, request or "", fitted)
             # Last, on the finished table: labels with units, units in cells,
             # usage marks (admin, 10-26). Off by default; see tabledeco.py.
             self._decorate_tables(result)
+            self._say_connection_unfiltered(result, request or "")
+            self._say_guest_unfiltered(result, request or "")
             # Last of all, and only where it costs nothing (#823 QA F1): placed before the suggestion passes, the
             # line pushed the answer over the cap at 600/800 and took '나머지 보여줘' and other chips at 800-1500 --
             # the same kind as #816 Q816b-1·2. The table and its chips are settled first; the line goes on only if
@@ -5400,15 +8070,17 @@ class ToolService:
             # chips the model copies were gone though `next` was kept. So both answers are finished the lean way and
             # the line stays only when that finish is the same apart from the line.
             cap = int(getattr(self.config, "max_response_chars", 0) or 0)
-            noted = copy.deepcopy(result)
-            note_coming_date(noted, request or "")
-            if noted != result and self._line_is_free(result, noted, request or "", cap):
-                result.clear()
-                result.update(noted)
+            for add in (name_the_list, lambda answer: note_coming_date(answer, request or "")):
+                noted = copy.deepcopy(result)
+                add(noted)
+                if noted != result and self._line_is_free(result, noted, request or "", cap):
+                    result.clear()
+                    result.update(noted)
         return result
 
     def _line_is_free(self, plain: Dict[str, Any], noted: Dict[str, Any], request: str, cap: int) -> bool:
-        """Whether the "미래 시점은 읽지 못함" line costs the answer nothing once it is finished as the lean server does
+        """Whether a line added last -- "미래 시점은 읽지 못함", the name of the list a later page goes on with
+        (name_the_list) -- costs the answer nothing once it is finished as the lean server does
         (server.py: slim_result, suggest.starter, next_into_note): it fits, and the chips and the finished chip lines
         are those of the same answer without the line."""
         if not cap:
@@ -5554,6 +8226,38 @@ class ToolService:
                  else " — 어느 행이 지원 종료 버전인지는 이 표로 알 수 없습니다.")
         result["headline"] = f"{head} {line}".strip()
 
+    def _say_connection_unfiltered(self, result: Dict[str, Any], request: str) -> None:
+        """Under "어제 연결 끊긴 호스트 있어?" the hosts are not picked by their connection: the first line says so
+        (host_connection.UNREAD), where that costs the answer nothing else (_line_is_free)."""
+        used = result.get("used") if isinstance(result.get("used"), dict) else {}
+        if not result.get("ok") or result.get("error") or result.get("redirect") or not row_count(result.get("data")) \
+                or not (used.get("path") == "/api/vcenter/host" or used.get("query") in ("host_builds", "cluster_hosts", "host_state")) \
+                or not host_connection.asked(request) or str(result.get("filter") or "").startswith("connection"):
+            return
+        said = dict(result, headline=f"{result.get('headline') or ''} {host_connection.UNFILTERED}".strip())
+        if self._line_is_free(result, said, request, int(getattr(self.config, "max_response_chars", 0) or 0)):
+            result["headline"] = said["headline"]
+
+    def _say_guest_unfiltered(self, result: Dict[str, Any], request: str) -> None:
+        """Under "윈도우 VM 중 CPU 많은 순" the VMs are not picked by their guest OS: the first line says so (#1147), where that
+        costs the answer nothing else (_line_is_free). A name search says it in its own words (name_search_headline)."""
+        used = result.get("used") if isinstance(result.get("used"), dict) else {}
+        said = str(result.get("headline") or "")
+        counted = used.get("source") == "vm-power-count"   # "윈도우 VM 중 꺼진 건 필요 없고 몇 대야?": every VM's count
+        if not result.get("ok") or result.get("error") or result.get("redirect") or result.get("resolved_name") \
+                or not _lists_any(result) or "게스트 OS 로" in said or name_needle(request) \
+                or not (counted or used.get("path") == "/api/vcenter/vm" or str(used.get("query") or "").startswith("vm_")) \
+                or str(used.get("query") or "").startswith(("vm_guest_os", "vm_in_place")):
+            return
+        lines = [line for line, unread in ((vm_counts.UNREAD_GUEST_COUNT if counted else vm_counts.UNREAD_GUEST, vm_counts.names_a_guest(request) and not _call().system_held),
+                                           (vm_conditions.UNREAD_HARDWARE, not counted and vm_conditions.hardware_version_unread(request)),
+                                           (vm_conditions.UNREAD_STATE, vm_conditions.power_asked(request) == vm_conditions.STATE_UNREAD)) if unread]
+        if not lines:
+            return
+        noted = dict(result, headline=" ".join([said] + lines).strip())
+        if self._line_is_free(result, noted, request, int(getattr(self.config, "max_response_chars", 0) or 0)):
+            result["headline"] = noted["headline"]
+
     def _decorate_tables(self, result: Dict[str, Any]) -> None:
         """tabledeco on the finished answer, backing off (cell units, then labels) when the
         decorated table would push a fitted answer over the cap: the cap was checked before
@@ -5595,6 +8299,20 @@ class ToolService:
         except Exception:                   # noqa: BLE001 - no request context (tests, probes)
             return None
 
+    def _asked_last(self) -> Tuple[str, float, str, str]:
+        """(the last question, when it was answered, the remedy reply, the why reply) a "해결 방법" or "왜?" follows up.
+
+        The ledger's (what the user was shown) when the group "question" is read -- a question the gateway asked and
+        dropped is not in it -- otherwise the attributes this service keeps itself. A reply counts only with the question it
+        was written with, as it always did (its time is the question's)."""
+        if self.turns.reads_question():
+            return self.turns.recall_question()
+        last, at = self._last_question
+        fixed, noted = getattr(self, "_solution_reply", ("", 0.0))
+        why, why_at = getattr(self, "_why_reply", ("", 0.0))
+        self.turns.recall_question()                   # for the shadow comparison only; the answer is the attributes'
+        return last, at, fixed if fixed and noted == at else "", why if why and why_at == at else ""
+
     def _solution_for_last(self, request: str) -> Dict[str, Any]:
         """"구체적인 해결 방법 KB 문서를 확인" -- the remedy for the question
         answered last.
@@ -5605,15 +8323,13 @@ class ToolService:
         document search for that question's remedy. Nothing to refer to ->
         a Korean sentence asking for the problem, not a guess.
         """
-        last, at = self._last_question
-        why, why_at = getattr(self, "_why_reply", ("", 0.0))
-        if why and last and why_at == at and time.time() - at <= LAST_QUESTION_TTL and vmotion_tasks.asks_why(request):
+        last, at, fixed, why = self._asked_last()
+        if why and last and time.time() - at <= LAST_QUESTION_TTL and vmotion_tasks.asks_why(request):
             return {"ok": True, "status": 200, "data": [], "headline": why,
                     # The remedy, then that VM's log lines -- not the generic "VM 목록 보여줘" (QA round 6).
                     "note": "Reply with `headline` only.", "next": ["해결 방법 알려줘"] + list(getattr(self, "_why_next", [])),
                     "used": {"source": "follow-up", "follow_up_of": last}}
-        fixed, noted = getattr(self, "_solution_reply", ("", 0.0))
-        if fixed and last and noted == at and time.time() - at <= LAST_QUESTION_TTL:
+        if fixed and last and time.time() - at <= LAST_QUESTION_TTL:
             # The answer before this one said what its remedy is, or that there is none to look up: a search by its
             # words would open an article that only looks like the remedy.
             return {"ok": True, "status": 200, "data": [], "headline": fixed,
@@ -5642,7 +8358,8 @@ class ToolService:
                     listed["reply"] = said + str(listed["reply"])
                 listed.setdefault("used", {})["follow_up_of"] = last
                 return self._eos_list(listed)
-        wanted = solution_query(last)
+        from .vim_client import _local_now
+        wanted = solution_query(vm_period.subject(last, _local_now()))
         log.info("follow-up: %r -> documents for %r", request, wanted)
         answered = self.kb.answer(wanted, limit=max(1, self.config.kb_passages),
                                   max_chars=self._kb_budget(),
@@ -5740,6 +8457,30 @@ class ToolService:
             "used": {"source": "knowledge-base", "matched_by": "nothing"},
         }
 
+    def _offer_the_rest_again(self, result: Dict[str, Any], request: str, cap: int) -> None:
+        """"나머지 보여줘" back on a document page that goes on, where the finished answer has room for it after all.
+
+        _at_least_two measures the offers before the last lines are folded (the related pages, the source URL). A page
+        that had filled its budget lost every offer there, the continuation first -- and then went out some seventy
+        characters shorter, with the room to spare and the starting questions in it (#1048 post-merge review, P2). Only
+        the continuation, only where `more` says the document goes on and nothing is offered, and only inside `cap`;
+        the note's sentence about it follows the same way (note_doc_continues, with room).
+
+        Args:
+            result: The answer, folded. Changed in place.
+            request: The user's sentence (the offer is in its language).
+            cap: The cap the lines after the fit are measured by (doc_cap).
+        """
+        if not cap or result.get("source") != "kb" or result.get("more") != "yes" or result.get("next"):
+            return
+        offer = "나머지 보여줘" if suggest.wants_korean(request) else "show the rest"
+        trial = _one_tail(dict(result, next=[offer]))
+        if wire_len(slim_result(copy.deepcopy(trial))) > cap:
+            return
+        result.clear()
+        result.update(trial)
+        note_doc_continues(result, cap, gate=int(getattr(self.config, "max_response_chars", 0) or 0))
+
     def _at_least_two(self, result: Dict[str, Any], request: str) -> None:
         """Two things to ask next under every answer, never the one just
         asked. Profile answers and by-number document opens built no
@@ -5807,7 +8548,7 @@ class ToolService:
                                              request=request)
                 picked = suggest.fill_to_two(picked, subject=subject, korean=korean,
                                              request=request, skip=_redraws(result))
-        cap = int(getattr(self.config, "max_response_chars", 0) or 0)
+        cap = doc_cap(self.config, result)
         if result.pop("_whole", False):
             # A whole article (VC_KB_FULL_CHARS) is larger than the cap on purpose; measured against the
             # cap every offer went, "나머지 보여줘" first (QA F2 on #157) -- measure against its own size.
@@ -5822,6 +8563,141 @@ class ToolService:
             _one_tail(result)
         else:
             result.pop("next", None)
+
+    # A number alone that names an article ("440685 나머지 보여줘", "440685번 나머지"): five digits or more, standing by itself,
+    # not a count or an amount ("30000개 더", "10240MB 나머지", "12345번째") and not the tail of a name ("vm-12345"). It counts
+    # only when that article is loaded -- and only where a document is named (_bare_article): at the head of the sentence
+    # or after a word for a document. After any other word it is that thing's number ("VM 312440 나머지 보여줘" opened KB
+    # 312440, QA of #1032 P3). A number the sentence sets aside is not the one asked for ("440685 말고 나머지 보여줘").
+    _BARE_ARTICLE = re.compile(r"(?<![\w.\-])(\d{5,9})(?:번(?!째))?"
+                               r"(?![\d.]|\s*(?:개|대|줄|건|행|번|쪽|페이지|초|분|시간|일|주|달|개월|년|%|퍼센트|[kmgt]?b\b|hz\b)"
+                               r"|\s*(?:은|는|이|가|을|를|도|만)?\s*(?:말고|말구|빼고|빼면|뺀|제외|아닌|아니고|아니라|외에|외의|이외|except\b|but\s+not\b))",
+                               re.I)
+    # Words that only point back at what was read ("아까 440685 나머지", "그 440685", "방금 본 440685", "that 440685"): a head
+    # of the sentence made of these and nothing else is still its head (QA of #1035 P3-1: with a list held, those went on
+    # with the list -- before #1035 they opened the article). An allow-list: one word that is not in it ("아까 VM 440685",
+    # "예전 440685") and the number is not read, as on main. Written together they are the same words ("아까본 440685").
+    _POINTS_BACK = (r"(?:그|이|저|해당|위(?:의|에서)?|앞(?:서|의|에서)|아까|방금|직전(?:에)?|이전(?:에|의)?|전에|(?:조금|좀|방금)\s*전(?:에)?"
+                    r"|지난번(?:에)?|저번(?:에)?|어제|오늘|본|봤던|보던|읽은|읽던|읽었던|연|열었던|말한|말했던|나온|나왔던"
+                    r"|that|this|the|same|earlier|previous|above)")
+    # ... and the English order, where the number comes last: "show me the rest of 440685".
+    _REST_OF = r"(?:(?:show(?:\s+me)?|give\s+me|see)\s+)?(?:the\s+)?(?:rest|remainder|more)\s+of\s+"
+    _BEFORE_A_BARE_ARTICLE = re.compile(rf"(?:^\W*(?:{_REST_OF})?(?:{_POINTS_BACK}\W*)*"
+                                        r"|(?:문서|아티클|기사|article|docs?|document)\s*(?:번호|number|no\.?)?)\W*$", re.I)
+
+    def _bare_article(self, text: str) -> str:
+        """The loaded article a number without "KB" names in the sentence, "" when none does."""
+        for found in self._BARE_ARTICLE.finditer(text):
+            if self._BEFORE_A_BARE_ARTICLE.search(text[:found.start()]):
+                article = self.kb.article_id_in(found.group(1))
+                if article:
+                    return article
+        return ""
+
+    def _named_rest_aside(self, request: str, page: Dict[str, Any], fleet_shown: int) -> Dict[str, Any]:
+        """The cut REST list a fleet answer set aside (TurnMemory.rest_aside), when this continuation names its kind and
+        nothing else on screen is of that kind; else {}. "VM 목록" cut at 15 -> "esx10 vmnic dropped" (a host_pnics table,
+        whole) -> "VM 나머지 보여줘" went on with nothing (#982 F-4). Only a sentence that is the list's word and the
+        continuation and nothing else (_names_only_its_rest); a bare "나머지" keeps main's reading -- the fleet table's next
+        page, or nothing to go on with. A cut REST list still open wins. A fleet table of that kind since -- cut or whole
+        ("VM 목록" -> "vGPU 쓰는 VM" -> "VM 나머지": which VMs cannot be told, #1129 QA r1 R2), or one that names that kind in a
+        column ("데이터스토어 목록" -> "VM별 데이터스토어" -> "데이터스토어 나머지", #1133 QA r1 Q3; _FLEET_SHOWS) -- keeps
+        main's reading too; a table of another kind does not ("VM 목록" -> a cut host table -> "VM 나머지" is the VMs')."""
+        if page.get("shown"):
+            return {}
+        aside = self.turns.recall_rest_aside()
+        if not aside.get("shown") or not aside.get("op_id"):
+            return {}
+        operation = self.index.get(aside["op_id"])
+        leaf = operation.full_path.rstrip("/").rsplit("/", 1)[-1] if operation is not None else ""
+        if not _names_only_its_rest(request, leaf):
+            return {}
+        fleet = next((f for f in FLEET_QUERIES if f.key == self.turns.recall_fleet()), None)
+        # Of that kind: its rows, or a column of it the table joins in ("vm_datastore", VMs with their datastores, then
+        # "데이터스토어 나머지" -- that table's datastores or the list set aside cannot be told, #1133 QA r1 Q3).
+        if fleet is not None and leaf in _FLEET_SHOWS.get(fleet.key, frozenset({_FLEET_LEAF.get(fleet.kind_name)})):
+            return {}
+        return aside
+
+    def _rest_of_what_is_open(self, request: str) -> bool:
+        """Is this "나머지 보여줘" for what is being continued -- the cut list, the page being read?
+
+        Not when the sentence names an article by its number and that article is not the page being read (nor the one just
+        read to its end): "KB 440685 Cause 보여줘" -> "VM 목록 보여줘" -> "KB 440685 나머지 보여줘" came back as rows 16~30 of
+        the VM list -- the user said which document and got the list (#982 G-61 ②). Such a sentence is a question about
+        that document and takes the document path: the article is opened (where its reading stopped went with the list),
+        and one that is not loaded is the usual miss.
+
+        The number without "KB" is the same sentence when it is a loaded article's and stands where a document is named
+        ("440685 나머지 보여줘", "440685번 나머지", QA of #1026 P3 and #1032 P3; "VM 312440 나머지" is the list's rest), also
+        after words that only point back at it ("아까 440685 나머지", QA of #1035 P3-1); a number the sentence sets aside
+        ("440685 말고 나머지") names nothing.
+        A manual page said by its number is the same again ("VCF 9.1 문서 p.529 나머지 보여줘" while KB 440685 is held).
+        And a sentence that names another section of the article than the one being read ("KB 440685 Resolution 나머지" while
+        Cause is read) asks for that section: it went on with Cause.
+        """
+        self._asks_a_named_article = False
+        text = request or ""
+        if not asks_for_rest(text):
+            return False
+        if self.kb is None or not self.kb.available():
+            return True
+        if _PAGE_NUMBER.search(text):
+            # A manual page said by its number ("VCF 9.1 문서 p.529 나머지 보여줘") while another document is what is held:
+            # that page, not the rest of the other one (#982, admin decision of 12-11: the way back to the page read
+            # before the chip). The page being read goes on as before.
+            ref = self.kb.page_ref_in(text, self.turns.recall_kb())
+            if ref:
+                reading = (self.turns.recall_kb_page() or {}).get("kb_id") or self.turns.finished_document()
+                if ref.get("kb_id") == reading:
+                    return True
+                self._asks_a_named_article = True
+                return False
+        by_word = bool(self.kb.article_number_in(text))
+        if by_word:
+            named = self.kb.article_id_in(text)
+        else:
+            named = self._bare_article(text)
+            if not named:
+                return True
+        page = self.turns.recall_kb_page() or {}
+        reading = page.get("kb_id") or self.turns.finished_document()
+        if named and named == reading and not self._names_another_section(text, named, page):
+            return True
+        # A question of its own, for the remedy that may follow it (see _finish_query).
+        self._asks_a_named_article = True
+        return False
+
+    def _names_another_section(self, request: str, kb_id: str, page: Dict[str, Any]) -> bool:
+        """Whether the sentence names a section of the article by its heading ("Resolution", "Cause", "Issue" of
+        "Issue/Introduction") and the reading is not in that section, nor just past its end. Short headings only: a long
+        one is not said in passing. Never fails the answer: unsure, the sentence is the rest of what is open, as before."""
+        try:
+            asked = set()
+            for section in self.kb.sections_of(kb_id):
+                heading = (section.heading or "").strip()
+                if not heading or len(heading.split()) > 3:
+                    continue
+                parts = {heading} | {part.strip() for part in heading.split("/") if len(part.strip()) > 2}
+                if any(re.search(rf"(?<![A-Za-z]){re.escape(part)}(?![A-Za-z])", request, re.I) for part in parts):
+                    asked.add(heading)
+            if not asked:
+                return False
+            if page.get("pos") is None:
+                return True
+            # The page says where the reading goes on. Inside a section named: its rest. At the top of the section after
+            # one named: that one has just been read to its end, and what follows is its rest -- not the section again.
+            pos, positions = int(page["pos"]), self.kb.store.positions(kb_id)
+            heading_at = lambda p: (self.kb.store.section(p).heading or "").strip()         # noqa: E731
+            if heading_at(pos) in asked:
+                return False
+            if not int(page.get("offset") or 0) and pos in positions and len(positions) > 1 \
+                    and heading_at(positions[positions.index(pos) - 1]) in asked:
+                return False
+            return True
+        except Exception:                           # noqa: BLE001
+            log.debug("the section a rest sentence names was not read", exc_info=True)
+            return False
 
     def _names_a_page_chip(self, request: str, name: str, query: Any) -> bool:
         """Does this sentence call a manual page by its number -- a chip ("Assign a Primary License to a vCenter Instance
@@ -5931,6 +8807,7 @@ class ToolService:
             answer for an unreachable topic, or whatever invoke_api, the
             name resolution or the SDK path returned.
         """
+        sent_name = name                         # a host or a cluster is dropped from `name` below; _fleet_query says so
         # query 를 여기서 한 번 푼다. 플랫폼이 중첩 객체를 표현하지 못해 모델은
         # '{"datastores": ["ds-04"]}' 처럼 문자열로 보낸다. 지금까지는 그것을
         # 문자열인 채로 들고 다니다 맨 마지막 invoke_api 에서야 풀었다. 그래서
@@ -5947,6 +8824,13 @@ class ToolService:
             opened = self._open_page_chip(request)
             if opened is not None:
                 return opened
+
+        # VCF's own, before the documents: they have no such notice, and opened a page with the words (vcf_eos.py).
+        vcf_end = vcf_eos.answer(f"{name} {request}" if name and name.lower() not in request.lower() else request) if not query else None
+        if vcf_end is not None:
+            self.turns.remember_unpaged("이어서 보여줄 내용이 없습니다. 직전 답은 VCF 의 지원 종료일이었습니다.")
+            self.turns.forget_kb()
+            return self._account(vcf_end)
 
         # A vSphere release's end of support is the notice, before any route of this environment (#679 R679r2-1):
         # "ESXi 7 지원 언제까지야?" reached the host list and "vSphere 7 지원 종료일 보여줘" / "… 서포트 종료일" the
@@ -5988,7 +8872,7 @@ class ToolService:
         # nothing changes: that name was never this route's.
         by_inventory = (not query and not host_info.asks_host_info(request, target)
                         and host_info.may_name_a_host(request, target))
-        if not query and (by_inventory or host_info.asks_host_info(request, target)):
+        if not query and not _is_the_vm(target) and (by_inventory or host_info.asks_host_info(request, target)):
             answered = await self._host_info(request, target, by_inventory=by_inventory)
             if answered is not None:
                 return self._account(answered)
@@ -6006,6 +8890,12 @@ class ToolService:
         # the sentence, or the answer is twenty rows in inventory order.
         sort, top = infer_sort_top(request, sort, top)
 
+        # "vm 몇 개 있어?", "총 134대라는 거지?", "윈도우 VM 목록" (#1136, #1137, #1147): a number, or the VMs of one guest OS.
+        if not query:
+            counted = await self._counted_or_confirmed(request, name, select, sort, top, limit)
+            if counted is not None:
+                return self._account(counted)
+
         # "ks-translate 토폴로지", "sc-fill01 은 어느 포트그룹·T1·T0 를 통해?":
         # one VM's own picture with its NICs and port groups (159, 2026-10-21).
         # Before the vSphere chart, which drew a named VM as one box under its
@@ -6014,6 +8904,7 @@ class ToolService:
         if not query and asks_vm_topology(request):
             drawn = await self._vm_topology(request, name)
             if drawn is not None:
+                self._pictured(drawn)
                 return self._account(drawn)
 
         # "vSphere 구성도 그려줘": vCenter's own picture, before the roadmap
@@ -6081,7 +8972,7 @@ class ToolService:
             # topology work's (qa/vm-topology), so it is left as it is.
             from_chart = bool(target) and request == f"{target} 정보 전부 알려줘" and any(
                 kind == "vm" and drawn == target for kind, drawn in (self._chart_legend or []))
-            if target and (from_chart or "." in target or re.match(r"esxi?\d", target.lower())
+            if target and (from_chart or ("." in target or re.match(r"esxi?\d", target.lower())) and not _is_the_vm(target)
                            or not asks_vm_detail(request, target)):
                 target = ""
             elif not target and (not name or is_pointer(name)) and not lifted:
@@ -6124,8 +9015,9 @@ class ToolService:
         matched_on = request
         host_filter = ""
         skip_vms: Tuple[str, ...] = ()
+        vcenter_address = ""                     # #953 C-02: an address in `name` not read as a VM's
         named = name or name_in_sentence(request)
-        if (named and "." not in named and not named.lower().startswith("esx")
+        if (named and ("." not in named and not named.lower().startswith("esx") or _is_the_vm(named))
                 and not re.search(r"호스트\s*(?:목록|들)|데이터스토어\s*(?:목록|들)",
                                   request or "")
                 # "mgmt-cluster 클러스터 정보" with name=mgmt-cluster: the "vm" hint excluded the clusters
@@ -6176,7 +9068,7 @@ class ToolService:
         # run the same call again from the row the last page stopped at.
         # Without this the sentence went looking for an API about "나머지",
         # and the turn ended in an error the person could not read.
-        if not name and not query and asks_for_rest(request):
+        if not name and not query and self._rest_of_what_is_open(request):
             # "나머지 보여줘" after a document answer that was cut: the next
             # page of the same document, not a list.
             doc_page = self.turns.recall_kb_page() if self.kb.available() else {}
@@ -6187,6 +9079,9 @@ class ToolService:
                 if continued is not None:
                     self.turns.remember_kb(doc_page.get("kb_id", ""),
                                            continued.pop("_continue", None))
+                    # 이어 본 개요 쪽은 `_article` 을 달고 온다 -- 떼지 않아 답에 실려 나갔다(#1055 QA P3-1: 문서 id 84자).
+                    # A continued outline page comes with `_article`: left on, it went out with the answer.
+                    continued.pop("_article", None)
                     return self._account(continued)
             # Right after a chart, "나머지 보여줘" (Gemma's rewrite of "9번
             # 펼쳐줘", 157 2026-10-20) means the folded boxes -- before any
@@ -6210,6 +9105,12 @@ class ToolService:
             page = self.turns.recall_rest_page()
             fleet_shown = self.turns.recall_fleet_shown() if self.vim is not None else 0
             hint = self.turns.recall_no_more_hint()
+            aside = self._named_rest_aside(request, page, fleet_shown)
+            if aside:
+                # "VM 나머지 보여줘" after a fleet table took the place of the cut VM list (#982 F-4): that list, from where
+                # it stopped. Continued as the page it was; the next write of the page (or its end) ends the aside.
+                log.info("paging: %r continues the %s list a fleet answer set aside", request, aside.get("op_id"))
+                page, fleet_shown, hint = aside, 0, ""
             if hint and not page.get("shown") and not fleet_shown:
                 # The previous answer was a live table with no next page
                 # (QA3 on #27: "이어서 보여줄 내용이 없습니다" under a cut
@@ -6273,7 +9174,7 @@ class ToolService:
                                if k != "request"})
                 return self._account(extras)
         if (fleet is None and self.vim is not None and not name and not query
-                and asks_for_rest(request) and self.turns.recall_fleet_shown()):
+                and self._rest_of_what_is_open(request) and self.turns.recall_fleet_shown()):
             previous = self.turns.recall_fleet()
             candidate = next((f for f in FLEET_QUERIES if f.key == previous), None)
             if candidate is not None:
@@ -6284,6 +9185,11 @@ class ToolService:
                 sort = args.get("sort") or sort
                 select = args.get("select") or select
                 top = int(args.get("top") or 0) or top
+                if candidate.key == "vm_in_place":
+                    # That list goes on by its own sentence alone. Read by what follows as a new question, "… 중 vmx-21 것" was the hardware table of every VM, and "… k8s-node 것" no question of ours.
+                    return await self._fleet_query(candidate, request, select, sort, top, limit=limit, page_offset=page_offset)
+                if args.get("cluster"):
+                    return self._account(await self._fleet_query(candidate, request, select, sort, top, limit=limit, page_offset=page_offset, cluster=str(args["cluster"])))
                 # The joined second sweep ("9월에 만든 VM들이 Tools는") is
                 # part of the list; without it page two was every VM.
                 if args.get("also"):
@@ -6294,19 +9200,63 @@ class ToolService:
         # 20개만" 에는 무엇의 목록인지가 없다. 실환경에서 이 문장이 앞 턴의
         # SDK 조회를 잃고 평범한 VM 목록으로 떨어졌고, 정렬할 열이 없는 채로
         # 스무 줄이 잘려 나가 "가장 큰 20개" 로 답해질 뻔했다.
+        of_cluster = ""
+        if fleet is None and self.vim is not None and not name and not query:
+            some = await self._some_of_the_table(request, limit)
+            if some is not None:
+                return some
         if (fleet is None and self.vim is not None and not name and not query
-                and refines_a_list(request, sort, top)):
+                and (refines_a_list(request, sort, top)
+                     or self.turns.recall_fleet() == "vm_guest_os" and vm_counts.only_bounds(request))):
             previous = self.turns.recall_fleet()
+            if previous == "vm_guest_os":
+                # "윈도우 VM 목록" -> "VM 목록 보여줘" -> "이름순으로": of the list asked for since, not of the Windows VMs (QA r6 of #1186).
+                since = vm_counts.asked(self._asked_last()[0])
+                previous = "" if since is not None and since.kind and not since.system else previous
+            if previous == "cluster_hosts" and self.turns.recall_fleet_args().get("cluster"):
+                if only_an_order(request) and self._asked_last()[0] == self.turns.recall_fleet_request() and not self.handoff.other_answered_later():
+                    of_cluster = str(self.turns.recall_fleet_args()["cluster"])
+                else:
+                    # "전체 호스트 이름순으로", or another answer came in between: as after the table there was before a cluster had its own.
+                    previous = next((q.key for q in match_fleet_queries(self.turns.recall_fleet_request())), "")
+            if previous == "vm_vgpu" and self._asked_last()[0] != self.turns.recall_fleet_request() and not name_in_sentence(self._asked_last()[0] or "") and any(
+                    names_the_collection(self._asked_last()[0] or "", leaf) for leaf in COLLECTION_LEAVES):
+                previous = ""                              # "호스트 목록 보여줘" came after them, and is what "메모리 큰 순으로" is of
+            typed = request                                # what the user said: "rainbow-cluster" of the sentence before is no word of the clusters
+            if previous == "vm_vgpu" and vm_conditions.wants_no_gpu(self.turns.recall_fleet_request()) and not vm_conditions.wants_no_gpu(request) \
+                    and vm_conditions.wants_no_gpu(f"{self.turns.recall_fleet_request()} {request}"):
+                typed, request = request, f"{self.turns.recall_fleet_request()} {request}"      # "메모리 큰 순으로" alone was of those with one
+            if previous == "vm_in_place":
+                previous = ""                              # _query_named has read what refines that list; this is something else
             if previous:
                 candidate = next((f for f in FLEET_QUERIES if f.key == previous),
                                  None)
                 # 다른 컬렉션을 부르고 있으면 주제가 바뀐 것이다. 그때 이어붙이면
                 # 엉뚱한 표를 답인 척 내밀게 된다.
+                _call().goes_on = previous == "vm_snapshots"
                 if candidate is not None and not any(
                         leaf != candidate.subject_leaf
-                        and names_the_collection(request, leaf)
+                        and names_the_collection(typed, leaf)
                         for leaf in COLLECTION_LEAVES):
-                    fleet = candidate
+                    if candidate.key != "vm_guest_os":
+                        fleet = candidate
+                        aside = vm_conditions.left_out(self.turns.recall_fleet_request()) if fleet.key == "vm_placement" else None
+                        if aside is not None:              # "꺼진 것만" under "esx08 빼고 VM 목록": without esx08 still
+                            of = "VM 목록" if vm_conditions.power_asked(request) or vm_counts.says_a_state(request) else aside.rest
+                            request = f"{', '.join(aside.names)} 빼고 {of} 중 {request}"
+                    else:
+                        # "꺼진 것만", "이름순으로" under the Windows VMs: of those, not of every VM. Not "CPU 사용률 높은 순으로"
+                        # (Operations', as without the list) nor a sentence naming two systems, which is a question of its own.
+                        order = vm_counts.order_asked(request)
+                        ask = vm_counts.refined(self.turns.recall_fleet_request(), request)
+                        about = vm_counts.guest_of(ask)
+                        if order == vm_counts.UNREAD_ORDER and vm_counts.asks_what_is_used(request):
+                            return self._account(roadmap_result(unsupported_topic("CPU 사용률 높은 순으로")))
+                        if about is not None and not (order == vm_counts.UNREAD_ORDER and unsupported_topic(request)):
+                            sort = order or sort or self._order_on_screen(request)
+                            _said, top = infer_sort_top(request, sort, top)
+                            self._solution_about = vm_counts.sentence(about)
+                            return self._account(await self._fleet_query(candidate, ask, select, sort, top, limit=limit))
 
         # Questions the documents answer. why / how / procedure / recommended
         # / a KB number ask about documentation, not about the state of this
@@ -6355,9 +9305,9 @@ class ToolService:
         # `asked_list`: the sentence was the bare English "show <kind>" (plain_english_list). It asks for the inventory,
         # not for a cell of the page being read -- with a document open, "list VMs" is a fragment whose two words sit
         # in most pages, and "Show VMs." came back as "Shut Down VCF Management Services" (#655 K-34; the same reading
-        # of a typed "list VMs" is K-14's and is left as it is).
+        # of a typed "list VMs" is K-14's and is left as it is). "Tools 버전 올려야 하는 VM" asks for the VMs as plainly.
         if (not name and self.kb.available() and not names_other_article and not names_a_page
-                and not asked_list):
+                and not asked_list and not vm_conditions.by_tools(request)):
             previous = self.turns.recall_kb()
             at = self.kb.section_named(previous, request)
             if at is None:
@@ -6381,7 +9331,17 @@ class ToolService:
         # server's document whatever this KB would find: hand it over
         # before the KB answers from a manual page that merely shares words.
         nsx_only = unsupported_topic(request)
-        if nsx_only is not None and nsx_only.product.startswith("NSX") and not name:
+        # "T0 업링크 상태" with name="T0": the lifted name is the Tier-0 itself, not an object of this server (#1170).
+        if nsx_only is not None and nsx_only.key == "hcx_state":
+            # Before the documents, which answered the state question with a procedure (#1170 Q-7).
+            return self._account(roadmap_result(nsx_only))
+        if nsx_only is not None and nsx_only.key == "nsx_uplinks" and self.vim is not None:
+            # "t0-esx01 업링크 상태": an ESXi host that is called like a Tier-0 keeps its own uplinks.
+            called = re.search(r"(?<![a-z0-9])(?:t0|tier-?0)-[a-z0-9._-]*[a-z0-9]", name or request, re.I)
+            if called and await self._names_a_host(called.group(0)):
+                nsx_only = None
+        if nsx_only is not None and nsx_only.product.startswith("NSX") and (
+                not name or nsx_only.key == "nsx_uplinks" and re.match(r"(?:t0|tier[\s-]*0|티어[\s-]*0)(?![a-z0-9])", name, re.I)):
             return self._account(roadmap_result(nsx_only))
         # "가지고 있는 KB 문서 리스트": about the documents, not one of them. "지원 종료 KB 목록" names no product: asked back
         # which, as the documents path asks "지원 종료 공지 있어?" (#764 K-36) -- the inventory was no list of notices.
@@ -6575,10 +9535,19 @@ class ToolService:
                              and re.search(r"목록|전체|모든|\blist\b|\ball\b", request or "", re.I))):
                 hinted = self._collection_for_subresource(request)
                 if hinted is not None and last is not None and hinted.full_path == last.collection:
-                    name = last.name
-                    pointer_note = (f"직전에 다룬 {last.name} 에 대한 질문으로 "
-                                    "보고 답했습니다. 다른 대상이면 이름을 "
-                                    "알려주세요.")
+                    # "물리 CPU 소켓 수" is a host's, and no sweep has it: asked back as main did, not answered with the VM's.
+                    if not (self._about_another_kind(request, last.collection) or counts_by_value(request)
+                            or pnic_health.says_physical(request)):
+                        name = last.name
+                        pointer_note = (f"직전에 다룬 {last.name} 에 대한 질문으로 "
+                                        "보고 답했습니다. 다른 대상이면 이름을 "
+                                        "알려주세요.")
+                        if fleet is not None and fleet.key == "vm_hardware_version":
+                            # With a name the sweep is dropped for REST, which has no such operation: no_match. The VM's page
+                            # has the version, as it answers "<name> 하드웨어 버전은?".
+                            page = await self._vm_detail(name, pointer_note)
+                            if page is not None:
+                                return self._account(page)
                 elif (hinted is not None and last is None and fleet is None
                       and _VM_SUBRESOURCE.search(request or "")):
                     # "디스크 목록 보여줘" with nothing remembered (the VM
@@ -6689,6 +9658,15 @@ class ToolService:
         if not name and wants_datastore_pressure(request):
             return self._account(await self._datastore_pressure(request))
 
+        # "bvx-mcp VM 상태 알려줘" (#1170 Q-1): the word VM kept the name from being lifted, and every VM was listed.
+        if not name and not pointed and not query and vmnamed.may_name_one(request or ""):
+            named = await self._named_vms(request or "", fleet is not None or _asks_a_power_filter(request or ""))
+            if isinstance(named, dict):
+                return self._account(named)
+            if named:
+                log.info("the inventory has the VM the sentence names: %r", named)
+                name = named
+
         # 더 좁은 질문이 먼저다. "여유 20% 미만 데이터스토어에 할당된 VM" 은
         # 데이터스토어와 VM 을 둘 다 부르므로 전수 조회에도 걸리는데, 그쪽으로
         # 가면 VM 별 데이터스토어 목록이 나오고 정작 물어본 여유 공간은 빠진다.
@@ -6699,6 +9677,28 @@ class ToolService:
             # sweep narrows to the datastore the sentence names.
             log.info("fleet vm_datastore: %r is the datastore the sentence names, not a VM", name)
             name = ""
+        if fleet is not None and fleet.key == "vm_guest" and name and GUEST_IP_ASKED.fullmatch(name.strip()):
+            # The model lifts the address into `name` too ("IP 가 10.9.8.7 인 VM 찾아줘", name=10.9.8.7): no object has
+            # an address for a name, and the REST path below answered "'10.9.8.7' 이라는 이름의 객체가 없습니다" over a VM
+            # that has it -- and over one that has not, the "none" this answer does not claim (A's review of #1076,
+            # P2; Avi's #932 r2 is the same case). The address is the one to look for: the sentence's when it counts
+            # there, and said as a VM's own when the sentence left it out. A sentence that names it as another
+            # machine's keeps the answer it had.
+            given = re.sub(r"\s+", "", name)
+            if (guest_ips_asked(request) or guest_ips_invalid(request)) and given in re.sub(r"\s+", "", request or ""):
+                log.info("fleet vm_guest: name %r is the address the sentence asks for, not an object", name)
+                name = ""
+            elif not GUEST_IP_ASKED.search(request or "") and _VCENTER_VMS.search(request or ""):
+                # "vCenter 의 VM IP 목록" with name=10.0.0.10 (#953 C-02): the sentence asks for every VM of the vCenter,
+                # and the address the model added is likely the vCenter's own -- folded in as a VM's, the answer was "no
+                # VM has 10.0.0.10". The whole list, and the first line says the address was not read as a VM's.
+                log.info("fleet vm_guest: name %r beside the vCenter's VMs is not read as a VM's address", name)
+                vcenter_address, name = given, ""
+            elif not GUEST_IP_ASKED.search(request or "") and (guest_ips_asked(f"IP 가 {given} 인 VM")
+                                                               or guest_ips_invalid(f"IP 가 {given} 인 VM")):
+                # One that is no address ("10.1.1.256") goes the same way, to be told so (QA r8 P3-2).
+                log.info("fleet vm_guest: name %r is an address; folded into the sentence", name)
+                request, name = f"{request} (IP 가 {given} 인 VM)", ""
         if fleet is not None and name and fleet.key in _NAME_IS_A_FILTER_WORD:
             # "ks-mgmt-cl01 폴트 도메인" with name=ks-mgmt-cl01, "bxadm@sample.local 로그인 실패" with
             # name=that account: the rows are domains and events, not objects of that name. The
@@ -6781,6 +9781,9 @@ class ToolService:
                 host_filter = lifted
         if fleet is not None:
             unfold, self._unfold = self._unfold, None
+            if page_offset and fleet.key == "vm_placement" and self.turns.recall_fleet_args().get("host"):
+                # The next page of one host's VMs: its name is read again off the sentence only where it has an esx shape.
+                host_filter, name = str(self.turns.recall_fleet_args()["host"]), ""
             if unfold and host_filter and same_object_name(unfold[0], host_filter):
                 skip_vms = unfold[1]
             elif page_offset and host_filter:
@@ -6789,7 +9792,10 @@ class ToolService:
                                           name=name, limit=limit,
                                           also=None if name else second,
                                           page_offset=page_offset,
-                                          host=host_filter, skip=skip_vms)
+                                          host=host_filter, skip=skip_vms, place="" if name else sent_name, cluster=of_cluster,
+                                          headline_tail=(f"'{vcenter_address}' 은(는) VM 의 게스트 주소로 읽지 않았습니다 — "
+                                                         "문장이 vCenter 의 VM 전체를 묻습니다." if vcenter_address
+                                                         else plainask.role_note(_ROLE_LEFT.get()) if fleet.key == "vm_guest" else ""))
             if (host_filter and isinstance(out, dict) and out.get("error") == "not_found"
                     and str(out.get("detail") or "").startswith("no host named")):
                 # "esx09-datastore-bay8 에서 작동중인 VM" (159, 2026-10-26): the
@@ -6886,6 +9892,13 @@ class ToolService:
                 if own.get("ok"):
                     self.handoff.note_answer()
                 return self._account(own)
+        if not query and vcsa.asks_adapters(request or "") and (not name or self.vcsa.is_own(name)):
+            # The appliance's own NIC: the search took "네트워크" for the inventory and listed its 36 port groups (158, 12-28).
+            own = await self.vcsa.adapters(request or "")
+            self.turns.remember_rest_page(None)
+            if own.get("ok"):
+                self.handoff.note_answer()
+            return self._account(own)
         # 답이 어디 있는지 아는 질문은 검색을 건너뛴다.
         pinned = pinned_route(request) if not name else ""
         # name="vCenter" beside "vCenter 인증서 만료일" is vCenter itself, as the service answer takes it (Q776-6).
@@ -6919,8 +9932,34 @@ class ToolService:
                                    "certificate\" if that is what is wanted.")
                 return self._account(out)
 
+        a_state = not name and not query and vm_conditions.nothing_but_a_state(request)
+        joined = await self._those_in_the_state(request, limit) if a_state else None
+        if joined is not None:
+            return joined
         hits = self.index.search(request, limit=24 if name else 8,
                                  include_mutating=False)
+        if not _THE_APPLIANCE.search(request or ""):
+            # "꺼진", "전원" find the operation that says whether a shutdown of the vCenter appliance is planned, and its empty answer went out (159, 12-27).
+            hits = [(op, score) for op, score in hits if not op.full_path.endswith("/appliance/shutdown")]
+        if not name and (host_connection.asked(request) in host_connection.SAID or _HOW_MANY_HOSTS.fullmatch(request)):
+            # "which hosts are disconnected?", "how many hosts are there?" (QA of #1178): the sentence was read, and what it asks is
+            # the host list whatever the search made of its words. "hosts" finds nothing in a small catalogue, and in vCenter 9.1's the
+            # reports of single hosts ("…/reports/summary/hosts", "…/hcl/hosts/{host}/…"), which ended in needs_identifiers (159, 12-23).
+            hits = [(op, 1.0) for op in self.index.operations.values()
+                    if op.method == "get" and op.full_path.endswith("/api/vcenter/host")] or hits
+        elif not name and vm_counts.list_path(request):
+            # "how many datastores do we have?": as for the hosts above.
+            hits = [(op, 1.0) for op in self.index.operations.values()
+                    if op.method == "get" and op.full_path == vm_counts.list_path(request)] or hits
+        if hits and not name and not query and only_its_state_matched(hits[0][0], request or "") \
+                and not any(names_the_collection(request, leaf) for leaf in COLLECTION_LEAVES):
+            log.info("search: %r found %s by the word for a state alone -- no_match", request, hits[0][0].op_id)
+            hits = []
+        if hits and not name and not query and a_sizing_table_unasked(hits[0][0], request or "") \
+                and not any(names_the_collection(request, leaf) for leaf in COLLECTION_LEAVES):
+            # "VM 용량" and "전체 클러스터 용량 정보" name a kind: the list of it is chosen further down.
+            log.info("search: %r found %s with no word of a deployment -- no_match", request, hits[0][0].op_id)
+            hits = []
         if hits and not name and _only_generic_words_matched(hits):
             # "종별로 용량 합계 보여줘": the sentence names no object, so
             # "보여줘/목록/용량" score every list operation the same and the
@@ -7063,6 +10102,10 @@ class ToolService:
                 chosen = hinted
             runners_up.extend(self._other_name_candidates(hits, chosen, name))
 
+        if a_state:                                        # whatever the search has found by "power" or "off"
+            said = "어느 목록에서 고를지 알 수 없습니다. \"꺼진 VM 목록\" 처럼 무엇을 볼지 함께 물어 주세요."
+            return self._account({"error": "needs_identifiers", "detail": "a power state alone, and no list on screen it can be read of", "suggested_reply": said,
+                                  "note": "Reply with `suggested_reply` only.", "next": ["꺼진 VM 목록 보여줘", "켜진 VM 목록 보여줘"]})
         if chosen is None:
             return {
                 "error": "needs_identifiers",
@@ -7077,6 +10120,10 @@ class ToolService:
         if not query:
             inferred = infer_filters(chosen, request,
                                      self.index.specs.get(chosen.spec_name))
+            if host_connection.asked(request):
+                # The values are looked for as letters: "disconnected" and "not connected" both hold CONNECTED, so vCenter would send the
+                # connected hosts and "0 of 4" be said of the rest. The rows are kept by the sentence (host_connection.keep), from all.
+                inferred = {k: v for k, v in inferred.items() if not k.endswith("connection_states")}
             if inferred:
                 query = inferred
 
@@ -7206,7 +10253,45 @@ class ToolService:
                     "note": "Reply with `suggested_reply` only.",
                     "used": {"op_id": chosen.op_id, "resolved_name": name},
                 })
+            if resolved is not None and resolved.get("error") in retryable and not self._retrying_unnamed:
+                # "'BVX-MCP' 이라는 이름의 객체가 없습니다" of a VM that is there in another case, or by its FQDN: the REST
+                # filter takes the exact name only. What the inventory calls it is asked once more.
+                names = await self._vm_names() if self.vim is not None else None
+                real = vmnamed.resolve(names or [], name)
+                if real and real != name:
+                    self._retrying_unnamed = True
+                    try:
+                        # The body only: query() itself puts the last touches on, and would do it twice.
+                        return await self._query_body(request=request, name=real, query=query, select=select,
+                                                      limit=limit, sort=sort, top=top)
+                    finally:
+                        self._retrying_unnamed = False
             if resolved is None or (runners_up and resolved.get("error") in retryable):
+                role, plain = plainask.role_before_address(request)
+                by_address = vm_address_sentence(plain, name) if self.vim is not None else ""
+                if by_address and not self._retrying_unnamed:
+                    # "10.9.9.9 VM 상태" with name=10.9.9.9 (#953 C-01): no object is named by an address, and "no
+                    # object by that name" read as "no such VM". The same sentence with the address said as a VM's
+                    # answers from the guest table -- the VM with it, or that none reports it (and why that is not
+                    # "none"). Only when the address, given the address word, counts as a VM's own (guest_ips_asked's
+                    # allow-list): "vCenter 10.0.0.10 의 VM 상태" keeps this answer.
+                    log.info("name %r is no object but an address: asked as a VM's guest address", name)
+                    self._retrying_unnamed = True
+                    token = _ROLE_LEFT.set(role)
+                    try:
+                        return await self.query(request=by_address, name="", query=query, select=select,
+                                                limit=limit, sort=sort, top=top)
+                    finally:
+                        _ROLE_LEFT.reset(token)
+                        self._retrying_unnamed = False
+                there = await self._what_it_is(name) if self.vim is not None else ""
+                if there:
+                    # "ks-mgmt-cl01 DRS 꺼줘" (159, 12-23): the lists the search chose hold no clusters, and the cluster was said not to exist.
+                    line = f"'{name}' 은(는) 이 vCenter 의 {there}입니다. 이 문장에 맞는 조회는 찾지 못했습니다."
+                    return self._account({
+                        "status": 404, "ok": False, "error": "no_match", "detail": f"{name!r} exists; no read fits the sentence",
+                        "headline": line, "suggested_reply": line, "note": "Reply with `suggested_reply` only.",
+                        "used": {"op_id": chosen.op_id, "resolved_name": name}})
                 # No candidate could look this name up. Listing the chosen
                 # collection anyway drops the name on the floor: "bvx-testvm01
                 # 정보 전부 알려줘" with no such VM answered with the
@@ -7466,39 +10551,40 @@ class ToolService:
                 if same_object_name(str(r.get("name", "")), short)]
         return hits[0] if len(hits) == 1 else ""
 
-    async def _vms_by_datastore(self) -> Optional[Dict[str, List[str]]]:
-        """데이터스토어 이름마다 그 위의 VM 이름들. SDK 가 없으면 None.
+    async def _vms_by_datastore(self, request: str = "") -> Optional[Tuple[Dict[str, List[str]], Dict[str, List[str]], int]]:
+        """데이터스토어 이름마다 그 위의 VM 이름들과, 따로 템플릿 이름들. SDK 가 없으면 None.
 
         REST 로는 물을 수 없는 관계다. VM 의 datastore 속성은 참조 목록이라
-        Datastore 도 함께 읽어 moid 로 이어붙인다. 왕복은 두 번이고 그것으로
-        전체 매핑이 끝난다.
+        이름을 붙이려면 데이터스토어를 한 번 더 읽어야 한다. 호출은 두 번뿐이고
+        객체 수와 무관하다.
 
         Returns:
-            {datastore name: [VM names]}, or None when the SDK path is off or
+            ({datastore name: [VM names]}, {datastore name: [template names]}, how many VMs do not say where they are), or None when the SDK path is off or
             either sweep failed.
         """
         if self.vim is None or not VIM_AVAILABLE:
             return None
         try:
-            rows = await self.vim.collect(
-                self.vim_type("VirtualMachine"),
-                ["name", "datastore", "runtime.powerState"])
+            swept = self._no_templates(await self.vim.collect(self.vim_type("VirtualMachine"), ["name", "datastore", "runtime.powerState", "config.template"]), request)
             stores = await self.vim.collect_map(self.vim_type("Datastore"),
                                                 ["name"])
         except Exception:                       # noqa: BLE001
             return None
-        out: Dict[str, List[str]] = {}
-        for row in rows:
-            name = row.get("name")
-            if not name:
-                continue
-            refs = row.get("datastore") or []
-            for ref in refs if isinstance(refs, (list, tuple)) else [refs]:
-                moid = getattr(ref, "_moId", None)
-                store = (stores.get(moid or "") or {}).get("name")
-                if store:
-                    out.setdefault(store, []).append(name)
-        return out
+
+        def on(rows: Any) -> Dict[str, List[str]]:
+            out: Dict[str, List[str]] = {}
+            for row in rows:
+                name = row.get("name")
+                if not name:
+                    continue
+                refs = row.get("datastore") or []
+                for ref in refs if isinstance(refs, (list, tuple)) else [refs]:
+                    moid = getattr(ref, "_moId", None)
+                    store = (stores.get(moid or "") or {}).get("name")
+                    if store:
+                        out.setdefault(store, []).append(name)
+            return out
+        return on(swept[0]), on(swept[1]), vm_conditions.places_unread(swept[0], "datastore", stores)
 
     @staticmethod
     def vim_type(name: str):
@@ -7557,10 +10643,14 @@ class ToolService:
         threshold = free_pct_threshold(request)
         short = under_pressure(as_records(listing.get("data")) or [], threshold)
         if not short:
+            stores = [r for r in as_records(listing.get("data")) or [] if isinstance(r, dict)]
+            unread = sum(1 for r in stores if not (r.get("capacity") and isinstance(r.get("free_space"), (int, float))))
             return {"status": 200, "ok": True,
                     "data": {"threshold_pct": threshold, "datastores": []},
-                    "note": (f"No datastore is below {threshold:g}% free, so "
-                             "there are no VMs to list. Say that plainly."),
+                    "headline": (f"여유 공간이 {threshold:g}% 미만인 데이터스토어를 찾지 못했습니다. 데이터스토어 {len(stores)}개 중 {unread}개는 용량을 읽지 못해, "
+                                 "해당하는 VM 이 없다고 할 수 없습니다." if unread else
+                                 f"여유 공간이 {threshold:g}% 미만인 데이터스토어가 없어 해당하는 VM 도 없습니다(데이터스토어 {len(stores)}개 확인)."),
+                    "note": "Reply with `headline` only.",
                     "used": {"source": "datastore-pressure"}}
 
         # 여유가 없는 순으로 앞의 셋. 급한 것부터 보여주고, 더 있으면 말해 준다.
@@ -7570,7 +10660,10 @@ class ToolService:
         # vCenter 9.1 의 VM 목록에는 datastores 필터가 없다. 실환경에서
         # invalid_arguments 로 확인했다. 그때는 SDK 로 VM 의 데이터스토어를
         # 직접 읽는다. 한 번의 왕복으로 전체가 온다.
-        placement = None if key else await self._vms_by_datastore()
+        read = None if key else await self._vms_by_datastore(request)
+        placement, templates, unplaced = read or (None, {}, 0)
+        only: List[str] = []
+        beside = 0
         rows: List[Dict[str, Any]] = []
         for store in looked_at:
             entry = {k: v for k, v in store.items() if k != "_id"}
@@ -7579,7 +10672,7 @@ class ToolService:
             if key and identifier:
                 found = await self.invoke_api(
                     vms_op.op_id, query={key: [identifier]},
-                    budget=PROFILE_READ_BUDGET)
+                    budget=WHOLE_READ_BUDGET)
                 if found.get("ok"):
                     vms = as_records(found.get("data")) or []
                     names = [v.get("name") for v in vms if v.get("name")]
@@ -7588,6 +10681,10 @@ class ToolService:
             if names is not None:
                 entry["vms"] = names[:20]
                 entry["vm_count"] = len(names)
+                beside += len(templates.get(store.get("name") or "", []))
+                told = self._templates_told({}, len(names), templates.get(store.get("name") or "", []), "datastore-pressure", str(store.get("name") or ""), what="VM")
+                if told.get("headline"):
+                    entry["templates"], only = told["templates"], [*only, told["headline"]]
             rows.append(entry)
 
         out: Dict[str, Any] = {
@@ -7618,9 +10715,9 @@ class ToolService:
                     f"(전체 {total_stores}개 중)")
         if len(short) > len(looked_at):
             headline += f", 그중 {len(looked_at)}개를 표시합니다"
-        headline += (f". 올라간 VM {vm_total}대." if any("vm_count" in r for r in rows)
+        headline += (f". 올라간 템플릿 제외 VM {vm_total}대, 템플릿 {beside}개." if beside and vm_total else f". 올라간 VM {vm_total}대." if any("vm_count" in r for r in rows)
                      else ".")
-        out["headline"] = headline
+        out["headline"] = " ".join([headline, *only, *([_more_may_be_there(unplaced, "데이터스토어")] if only and unplaced else [])])
         # The records behind the table; the lean tool drops this key.
         out["stores"] = {"threshold_pct": threshold, "datastores": rows}
         cap = self.config.max_response_chars
@@ -7632,6 +10729,7 @@ class ToolService:
                 if len(names) > keep:
                     shown += (f" 외 {len(names) - keep}대" if keep else
                               f"{len(names)}대")
+                shown = shown or r.get("templates", "")    # an empty cell reads as an empty datastore
                 free = (f"{r.get('free_pct', '')}% ({r.get('free_GB', '')}/"
                         f"{r.get('capacity_GB', '')} GB)")
                 lines.append(f"| {r.get('name', '')} | {free} | "
@@ -7723,8 +10821,19 @@ class ToolService:
             self._vm_missing = name
             return None
         many = int(detail.get("found") or 1)
+        show("vm", [detail.get("name") or name])
+        show("host", [detail.get("host")])
+        show("cluster", [detail.get("cluster")])
+        show("datastore", (x.get("datastore") for x in detail.get("disks") or []))
+        show("network", (x.get("network") for x in detail.get("nics") or []))
+        short = _SHORT_ASKED.get()
+        said = attribute_line(detail, short[0]) if short else ""
+        assumed = assumed or (short[1] if short else "")
 
         def wrap(head: str, table: str, folded: List[str]) -> Dict[str, Any]:
+            if said:
+                # What was asked first; the page's own line stays, since the rows it carries are the first to be folded.
+                head = f"{said}. {head}"
             out: Dict[str, Any] = {
                 "status": 200, "ok": True,
                 "data": {"_format": "markdown", "table": table},
@@ -7770,22 +10879,161 @@ class ToolService:
         self._page_last = (self.turns.session_key(), out["resolved_name"])
         return out
 
-    async def _other_kind_named(self, name: str) -> Optional[Tuple[str, str]]:
+    async def _snapshots_unread(self, name: str) -> bool:
+        """Whether vCenter gave this VM's configuration at all. The sweep has no row both for a VM with no snapshot and for one
+        it may not read (no privilege, or inaccessible); the VM's own page tells them apart (vm_detail.extract)."""
+        reader = getattr(self.vim, "collect_vm_detail", None)
+        try:
+            detail = await reader(name) if reader is not None else None
+        except Exception as exc:                           # noqa: BLE001
+            log.info("snapshots: %r's own read failed (%s)", name, exc)
+            return False
+        return bool(detail and detail.get("found") and detail.get("snapshots", 0) is None)
+
+    async def _what_it_is(self, name: str) -> str:
+        """What kind of object has this name ("클러스터"), "" when none has, before it is said that there is none."""
+        for kind, said in (("ClusterComputeResource", "클러스터"), ("HostSystem", "호스트"), ("Datastore", "데이터스토어"),
+                           ("Network", "네트워크"), ("VirtualMachine", "VM")):
+            try:
+                table = await self.vim.collect_map(self.vim_type(kind), ["name"])
+            except Exception as exc:                       # noqa: BLE001
+                log.info("%s names not read: %s", kind, type(exc).__name__)
+                continue
+            if any(same_object_name(str(v.get("name") or ""), name.strip().lower()) for v in (table or {}).values()):
+                return said
+        return ""
+
+    async def _vm_names(self) -> Optional[List[str]]:
+        """Every VM's name, or None when the inventory cannot be read."""
+        try:
+            table = await self.vim.collect_map(self.vim_type("VirtualMachine"), ["name"])
+        except Exception as exc:                           # noqa: BLE001
+            log.info("VM names not read: %s", exc)
+            return None
+        return [n for n in (str(v.get("name") or "").strip() for v in (table or {}).values()) if n]
+
+    async def _vm_by_rest(self, name: str) -> bool:
+        """Whether the REST list has a VM of exactly this name. False when it cannot say."""
+        op = next((o for o in self.index.operations.values()
+                   if o.method == "get" and o.full_path == "/api/vcenter/vm" and not o.path_params()), None)
+        listing = await self.invoke_api(op.op_id, query={"names": [name]}, budget=PROFILE_READ_BUDGET) if op else {}
+        return bool(listing.get("ok")) and any(
+            isinstance(r, dict) and str(r.get("name")) == name for r in as_records(listing.get("data")) or [])
+
+    async def _vm_called_like_a_host(self, request: str, name: str) -> str:
+        """The VM of the very name the sentence has, where that name looks like a host's and no host has it; "" for any other sentence and where
+        either list was not read. "esx09-holodeck-911b 상세 정보" said that no host has the name, of a VM that is there, and "… VM 스냅샷" listed
+        every VM's (159, 12-28)."""
+        text = vmnamed.host_like_asked(request, name) if self.vim is not None and VIM_AVAILABLE else ""
+        if not text:
+            return ""
+        try:
+            hosts = [str((h or {}).get("name") or "") for h in (await self.vim.collect_map(self.vim_type("HostSystem"), ["name"]) or {}).values()]
+        except Exception as exc:                           # noqa: BLE001
+            log.info("host names not read: %s", scrub_text(exc, self.config.vc_user, self.config.vc_password))
+            return ""
+        # The hosts first: "esx08 상태" is most of these questions, and costs no list of the VMs. Not behind a folder tag: "[260905] esx08" is a VM's.
+        if not hosts or not all(hosts) or "[" not in text and any(same_object_name(h, word) for h in hosts for word in vmnamed.unknown_in(text)):
+            return ""
+        vm = vmnamed.called_like_a_host(await self._vm_names() or [], text, name)
+        if not vm or any(same_object_name(h, vm) for h in hosts):
+            return ""
+        log.info("%r is a VM's name and no host's", vm)
+        return vm
+
+    async def _named_vms(self, request: str, filtered: bool) -> Union[str, Dict[str, Any]]:
+        """The VM the sentence names (a name for the usual one-object route), a finished answer for several names or for
+        one no VM has, or "" when it names none -- then the sentence goes on as it did (vmnamed.py).
+
+        `filtered`: the sentence already picks a filter or a sweep of its own (power, pool, NIC). A name that is there
+        still wins; a name that is not leaves the sentence to that filter."""
+        names = await self._vm_names() if self.vim is not None and VIM_AVAILABLE else None
+        if not names:
+            # Nothing read, nothing claimed: only a VM the REST list really has is taken.
+            only = vmnamed.lone(request)
+            return only if only and await self._vm_by_rest(only) else ""
+        said = vmnamed.read(names, request)
+        absent = said.absent
+        if not said.known or not (said.found or absent) or (absent and filtered):
+            return ""
+        if len(said.found) + len(absent) > 1 and said.attribute:
+            return ""                        # the table of several VMs has no IP, network, Tools or datastore column
+        lists: Dict[str, Any] = {}
+        for token in absent:
+            # A host, a cluster, a datastore, a port group or a pool by that name: the VMs on it are asked for, as before.
+            # One of those lists unread, and it is not known that the name is none of them.
+            unread: List[str] = []
+            if token.lower().startswith("esx") or await self._other_kind_named(token, unread, lists) or unread:
+                return ""
+        if len(said.found) == 1 and not absent:
+            return said.found[0]
+        missing = ""
+        if absent:
+            quoted = ", ".join(f"'{a}'" for a in absent)
+            missing = (f"{quoted} 이라는 이름의 VM 이 이 vCenter 에 없습니다(VM {len(names)}대의 이름만 확인 — "
+                       "폴더·vApp·태그·데이터센터·분산 스위치 이름은 확인하지 않음).")
+        if not said.found:
+            inside = [a for a in absent if vmnamed.near(names, a)]
+            line = missing + (" 이름에 그 글자가 든 VM 은 있습니다." if inside else " 이름을 확인해 주세요.")
+            # Only this vCenter was read: the VM may be on a legacy one the gateway also serves.
+            line += " 다른 vCenter 의 VM 이면 그 vCenter 이름을 함께 적어 주세요."
+            chips = list(dict.fromkeys(f"이름에 {a if a in inside else re.split(r'[-_.]', a)[0]} 들어간 VM 목록 보여줘"
+                                       for a in absent))[:2]
+            return {"status": 404, "ok": False, "error": "not_found", "headline": line, "suggested_reply": line,
+                    "detail": f"no VM named {', '.join(absent)} among {len(names)}",
+                    "note": "Reply with `suggested_reply` only.", "next": chips,
+                    "used": {"source": "vsphere-sdk", "query": "vm_names", "resolved_name": absent[0]}}
+        out = await self._compare_vms(request, said.found)
+        if out.get("ok") and not out.get("error"):
+            out["headline"] = " ".join(x for x in (f"{', '.join(said.found)} — VM {len(said.found)}대의 상태입니다.", missing) if x)
+        return out
+
+    async def _names_a_host(self, name: str) -> bool:
+        """Whether a host here has this name, whole or as its first DNS label."""
+        try:
+            table = await self.vim.collect_map(self.vim_type("HostSystem"), ["name"])
+        except Exception:                                  # noqa: BLE001
+            return False
+        low = name.strip().lower()
+        return any(low in (n, n.split(".")[0]) for n in (str(v.get("name") or "").lower() for v in (table or {}).values()))
+
+    async def _other_kind_named(self, name: str, unread: Optional[List[str]] = None,
+                                read: Optional[Dict[str, Any]] = None) -> Optional[Tuple[str, str]]:
         """(kind in Korean, a question that answers it) when a non-VM object
-        has this exact name; None when none does or the SDK cannot say."""
+        has this exact name; None when none does or the SDK cannot say --
+        the kinds it could not read are added to `unread`. `read` keeps the
+        lists between calls, so several names cost one read of each. A host
+        is known by its first DNS label too: nobody types the domain."""
         wanted = name.strip().lower()
         for kind, label, ask in (("Datastore", "데이터스토어", f"데이터스토어 {name} 용량 보여줘"),
                                  ("Network", "네트워크(포트그룹)", f"{name} 를 사용하는 VM 목록"),
                                  ("ClusterComputeResource", "클러스터", f"{name} 구성도"),
                                  ("HostSystem", "호스트", f"{name} 하드웨어 정보"),
                                  ("ResourcePool", "리소스 풀", f"리소스 풀 {name} 의 VM 목록")):
-            try:
-                table = await self.vim.collect_map(self.vim_type(kind), ["name"])
-            except Exception:                           # noqa: BLE001
-                continue
-            if any(str(v.get("name", "")).strip().lower() == wanted for v in (table or {}).values()):
+            table = read.get(kind) if read is not None else None
+            if table is None:
+                try:
+                    table = await self.vim.collect_map(self.vim_type(kind), ["name"]) or {}
+                except Exception:                       # noqa: BLE001
+                    if unread is not None:
+                        unread.append(label)
+                    continue
+                if read is not None:
+                    read[kind] = table
+            named = [str(v.get("name", "")).strip().lower() for v in table.values()]
+            if wanted in named or (kind == "HostSystem" and wanted in [n.split(".")[0] for n in named]):
                 return label, ask
         return None
+
+    @staticmethod
+    def _about_another_kind(request: str, collection: str) -> bool:
+        """Whether the sentence is a sweep of objects of another kind than `collection`'s ("물리 NIC 링크 상태 보여줘" is of hosts).
+
+        Such a sentence says what it is about, so the last turn's object is not filled in: right after "bvx-mcp VM 상태" the
+        word NIC, which a VM has too, asked the hosts' physical NICs of a host named bvx-mcp (159, 12-23). Read off the query the
+        sentence already matches, not off its words: whatever that table's words come to be, its rows are not VMs."""
+        matches = match_fleet_queries(request or "")
+        return bool(matches) and _FLEET_LEAF.get(matches[0].kind_name) != collection.rsplit("/", 1)[-1]
 
     def _detail_follow_up(self, name: str, request: str) -> Tuple[str, str]:
         """The VM a nameless detail follow-up is about, and the note saying so.
@@ -7802,7 +11050,7 @@ class ToolService:
         key = self.turns.session_key()
         if key is None:
             return "", ""
-        note = "직전에 다룬 {} 에 대한 질문으로 보고 답했습니다. 다른 대상이면 이름을 알려주세요."
+        note = _ASSUMED_VM
         if (name and is_pointer(name)) or points_back(request):
             if not asks_vm_detail(request):
                 return "", ""
@@ -7817,7 +11065,10 @@ class ToolService:
         # Only a narrow VM attribute continues the page; bare 사양/스펙 after
         # it ("NSX Edge 사양", "H100 사양") is a document question (QA2).
         page = self._page_prev
-        if page and page[0] == key and follows_page(request):
+        # "NIC 상태는?" right after the page is its VM's as well as the hosts'; it stays the page's until it says the physical ones.
+        if (page and page[0] == key and follows_page(request)
+                and not (self._about_another_kind(request, "/api/vcenter/vm")
+                         and (pnic_health.says_physical(request) or not pnic_health.asks(request)))):
             return page[1], note.format(page[1])
         # The disk type of the remembered VM, whatever came between: the REST
         # disk list has no provisioning column (QA2 on #42).
@@ -7846,7 +11097,16 @@ class ToolService:
         if hw_q is None or place_q is None:
             return None
         try:
-            hw = hw_q.shape(await self.vim.collect(hw_q.kind(), hw_q.properties))
+            beside = vm_scope.beside_a_version(request)
+            there = await self._beside_the_version(beside) if beside is not None else None
+            swept, templates = self._no_templates(await self.vim.collect(hw_q.kind(), list(dict.fromkeys([*hw_q.properties, "config.template", *(vm_scope.PROPERTIES if there is not None else ())]))), request)
+            everyone, left_open, behind, at = len(swept), "", "", ""
+            if there is not None:                          # "esx08 호스트에 있는 하드웨어 버전 15 VM": those of every host came
+                picked = vm_scope.fitting(swept, beside, there)
+                swept, templates = picked.rows, vm_scope.fitting(templates, beside, there).rows
+                left_open, behind = (vm_scope.beside_open(beside, there, picked, named) for named in (True, False))
+                at = there.said.replace(" 제외", " 밖") if there.kind else ""
+            hw = hw_q.shape(swept)
             raw = await self.vim.collect(place_q.kind(), place_q.properties)
             table = await self.vim.collect_map(place_q.join_kind(),
                                                place_q.join_properties)
@@ -7854,10 +11114,13 @@ class ToolService:
         except Exception as exc:                       # noqa: BLE001
             log.info("hw-version+host: sweep failed (%s)", exc)
             return None
-        total = len(hw)
-        if hw_q.refine:
-            hw = hw_q.refine(hw, request)
-        hw = power_filter(hw, request)
+        total = everyone
+        lost, _every, _what, unread = self._not_known(hw_q, hw, request)
+        blind = f"조건에 맞는 VM 이 있는지 확인할 수 없습니다 — VM {len(hw)}대 모두 하드웨어 버전을 읽지 못했습니다." if lost and lost == len(hw) else ""
+        blind = f"{at}: {blind}" if at and blind else blind
+        not_read, unread = unread, f"{behind} {unread}".strip()
+        hw, left_out = self._cut_with(hw_q.refine, hw, hw_q.shape(templates) if templates else [], request)
+        hw, left_out = power_filter(hw, request), power_filter(left_out, request) if left_out else []
         host_of = {str(r.get("name")): str(r.get("host") or "") for r in placed}
         rows = sorted(hw, key=lambda r: (str(r.get("hardware_version", "")),
                                          str(r.get("name", "")).lower()))
@@ -7866,7 +11129,8 @@ class ToolService:
                   f"{host_of.get(str(r.get('name')), '')} |" for r in rows]
         versions = sorted({str(r.get("hardware_version")) for r in rows})
         headline = (f"전체 {total}대 중 {len(rows)}대가 해당합니다"
-                    + (f" (하드웨어 버전 {', '.join(versions)})." if versions else "."))
+                    + (f" (하드웨어 버전 {', '.join(versions)})." if versions else ".") + (f" {left_open}" if left_open else "")
+                    + (f" {not_read}" if not_read and (not rows or left_open) else ""))         # none found is not none there
         out: Dict[str, Any] = {
             "status": 200, "ok": True,
             "data": {"_format": "markdown", "table": "\n".join(lines),
@@ -7875,6 +11139,9 @@ class ToolService:
             "matched": f"{len(rows)} of {total}",
             "used": {"source": "vsphere-sdk", "query": "vm_hardware_version+vm_placement"},
         }
+        out = self._templates_told(out, len(rows), [str(r.get("name") or "") for r in left_out], "vm_hardware_version+vm_placement", where=at, unread=unread, blind=blind)
+        if not rows and left_out:
+            return out
         cap = self.config.max_response_chars
         shown = len(rows)
         while wire_len(out) > cap and len(lines) > 3:
@@ -7903,29 +11170,65 @@ class ToolService:
         if snaps_q is None or tools_q is None:
             return None
         try:
-            snaps = snaps_q.shape(await self.vim.collect(snaps_q.kind(),
-                                                          snaps_q.properties))
-            tools = tools_q.shape(await self.vim.collect(tools_q.kind(),
-                                                          tools_q.properties))
+            raw = await self.vim.collect(snaps_q.kind(), snaps_q.properties)
+            # A template may have the name of a VM: the snapshots of each are told apart by what they are of, and the table by the name.
+            # Not where the sentence keeps the templates among the VMs ("템플릿 포함해서", or the name of one): they are in the table below then, and had no snapshot (#1235 r8).
+            its = [r for r in raw if r.get("config.template") is True]
+            its = [] if vm_conditions.keeps_templates(request, [str(r.get("name") or "") for r in its]) else its
+            theirs = snaps_q.shape(its)
+            snaps = snaps_q.shape([r for r in raw if r.get("config.template") is not True] if its else raw)
+            swept, left_out = self._no_templates(await self.vim.collect(tools_q.kind(), [*tools_q.properties, "config.template"]), request)
+            tools, left_out = tools_q.shape(swept), tools_q.shape(left_out) if left_out else []
         except Exception as exc:                       # noqa: BLE001
             log.info("snapshot+tools: sweep failed (%s); falling through", exc)
             return None
+        # "30일 넘은 스냅샷 있고 Tools 안 돌고 있는 VM" was answered with every VM that has a snapshot, and "스냅샷 없고 …" as well.
+        from .vim_client import _local_now
+        place = cluster_name_in_request(request) or host_in_request(request)
+        read, absent = snapshot_ask.beside_tools(snapshot_ask.without_name(request, place), _local_now())
         per_vm: Dict[str, int] = {}
-        for r in snaps:
+        for r in snapshot_ask.pick(snaps, read):
             key = str(r.get("vm") or "")
             if key:
                 per_vm[key] = per_vm.get(key, 0) + 1
-        refined = tools_q.refine(tools, request) if tools_q.refine else tools
+        refined, left_out = self._cut_with(tools_q.refine, tools, left_out, request)
         if len(refined) == len(tools) and not re.search(
                 r"tools.{0,4}(없|미설치|안|not)", request.lower()):
             refined = tools
         matched = [r for r in refined if str(r.get("name") or "") in per_vm]
+        unsure: set = set()
+        if absent:
+            # The VM list leaves the templates out (_listed_vms), and so does "스냅샷 없는 VM".
+            templates = {str(r.get("name") or "") for r in raw if r.get("config.template") is True}
+            tools, refined = ([r for r in some if str(r.get("name") or "") not in templates] for some in (tools, refined))
+            # Neither a VM whose configuration was not read nor one whose snapshot has no known time is said to have none.
+            unsure = {str(r.get("name") or "") for r in raw if not r.get("snapshot") and not r.get("config.version")}
+            if read.picks:
+                unsure |= {str(r.get("vm") or "") for r in snaps if r.get("age_days") is None} - set(per_vm)
+            matched = [r for r in refined if str(r.get("name") or "") not in per_vm and str(r.get("name") or "") not in unsure]
+            unsure &= {str(r.get("name") or "") for r in refined}
+        # Of the templates those that would be in the answer: with a snapshot; the ones without were never in it (above).
+        with_one = {str(r.get("vm") or "") for r in snapshot_ask.pick(theirs, read)}
+        left_out = [] if absent else [r for r in left_out if str(r.get("name") or "") in with_one]
         matched.sort(key=lambda r: str(r.get("name", "")).lower())
-        headline = (f"스냅샷이 있고 Tools 조건에 맞는 VM {len(matched)}대 "
-                    f"(전체 {len(tools)}대 중, 스냅샷 보유 {len(per_vm)}대).")
+        what = snapshot_ask.picked_said(read)
+        headline = (f"{what}이 {'없고' if absent else '있고'} Tools 조건에 맞는 VM {len(matched)}대 "
+                    f"(전체 {len(tools)}대 중, {'그런 ' if read.picks else ''}스냅샷 보유 {len(per_vm)}대).")
+        unknown = sum(1 for r in snaps if r.get("age_days") is None) if read.picks and not absent else 0
+        if unknown:
+            headline += f" 생성 시각을 모르는 스냅샷 {unknown}개는 넣지 않았습니다."
+        lost, every, _what, unread = self._not_known(tools_q, tools, request)
+        blind = f"조건에 맞는 VM 이 있는지 확인할 수 없습니다 — VM {every}대 모두 Tools 상태를 읽지 못했습니다." if lost and lost == every else ""
+        said_of = [unread, f"생성 시각을 모르는 스냅샷 {unknown}개는 넣지 않았습니다." if unknown else "", snapshot_ask.not_applied(read) if read.unread else "", snapshot_ask.not_narrowed(place) if place else ""]
+        if unsure:
+            headline += f" 스냅샷을 확인하지 못한 VM {len(unsure)}대는 넣지 않았습니다."
+        if read.unread:
+            headline += f" {snapshot_ask.not_applied(read)}"
+        if place:
+            headline += f" {snapshot_ask.not_narrowed(place)}"
         note = "paste `table` as-is."
         shown_rows = matched
-        if not matched and per_vm:
+        if not matched and per_vm and not absent:
             # Nothing matched both conditions. A header-only table was all
             # the user saw (2026-10-12); show the snapshot holders with
             # their Tools status instead, so the "why 0" is on screen.
@@ -7947,6 +11250,9 @@ class ToolService:
             "matched": f"{len(matched)} of {len(tools)}",
             "used": {"source": "vsphere-sdk", "query": "vm_snapshots+vm_tools"},
         }
+        out = self._templates_told(out, len(matched), [str(r.get("name") or "") for r in left_out], "vm_snapshots+vm_tools", unread=" ".join(filter(None, said_of)), blind=blind)
+        if not matched and left_out:
+            return out
         cap = self.config.max_response_chars
         shown = len(shown_rows)
         while wire_len(out) > cap and len(lines) > 3 and isinstance(out["data"], dict):
@@ -7976,7 +11282,7 @@ class ToolService:
         try:
             hosts = hosts_q.shape(await self.vim.collect(hosts_q.kind(),
                                                           hosts_q.properties))
-            raw = await self.vim.collect(place_q.kind(), place_q.properties)
+            raw, templates = self._no_templates(await self.vim.collect(place_q.kind(), [*place_q.properties, "config.template"]), request)
             table = await self.vim.collect_map(place_q.join_kind(),
                                                place_q.join_properties)
             placed = place_q.shape(raw, table)
@@ -8007,6 +11313,7 @@ class ToolService:
             "headline": headline,
             "used": {"source": "vsphere-sdk", "query": "host_builds+vm_placement"},
         }
+        out = self._templates_told(out, len(rows), [str(t.get("name") or "") for t in templates], "host_builds+vm_placement")      # its rows are the hosts
         cap = self.config.max_response_chars
         while wire_len(out) > cap and len(lines) > 3:
             lines.pop()
@@ -8015,6 +11322,135 @@ class ToolService:
                                     "paste `table` as-is.")
         return out
 
+    async def _counted_or_confirmed(self, request: str, name: str, select: str, sort: str, top: int,
+                                    limit: int) -> Optional[Dict[str, Any]]:
+        """A count, a number confirmed, or the VMs of one guest OS (vm_counts.asked); None for any other sentence, and for
+        what cannot be read this way now -- the routes below answer those as they did."""
+        ask = vm_counts.asked(request)
+        if ask is None or (name and not (ask.system and vm_counts.is_a_system(name))):
+            return None
+        assumed = not ask.kind
+        if assumed:
+            # "그래서 내가 총 134대가 있다는거지?", or "꺼진 것만" under the Windows VMs: of what the answer before it was about.
+            last, at, _, _ = self._asked_last()
+            before = vm_counts.asked(last) if last and time.time() - at <= LAST_QUESTION_TTL else None
+            box = CONTEXT_BOX.get()
+            if box is not None and box.last_of and box.last_of != {self.turns.target}:
+                # "ks-vcs7 VM 몇 대야?", or "전체 환경 VM 몇 대야?": what is on screen is not this vCenter's (QA r1 P2-2).
+                if ask.want == vm_counts.LIST:
+                    return None
+                other = sorted(box.last_of - {self.turns.target, ""})
+                who = other[0].rsplit("/", 1)[-1].split(".")[0] if other else "<인프라 이름>"
+                what, unit, _ = vm_counts.KINDS[self._kind_counted_there(box, other)]
+                return {"error": "no_match", "detail": f"the vCenter answer before {request!r} was not this vCenter's alone ({sorted(box.last_of)}).",
+                        "suggested_reply": "앞에서 물으신 것은 이 vCenter 만의 수가 아닙니다. 인프라 이름과 무엇의 수인지 함께 말해 주세요. "
+                                           f"예: \"{who} {what} " + (f"{ask.said}{unit} 맞아?\"" if ask.want == vm_counts.CONFIRM else f"몇 {unit}야?\"")}
+            if ask.want != vm_counts.LIST and not ask.power and (before is None or not before.kind):
+                return {"error": "no_match", "detail": f"{request!r} does not say what is counted, and the answer before it is no count.",
+                        "suggested_reply": "무엇의 수인지 함께 말해 주세요. 예: " + (
+                            "\"VM 이 총 134대 맞아?\"" if ask.want == vm_counts.CONFIRM else "\"VM 이 모두 몇 대야?\"")}
+            if before is None or not before.kind:
+                return None
+            ask = before._replace(want=ask.want, said=ask.said, power=ask.power or before.power)
+            if ask.want != vm_counts.CONFIRM:
+                sort = sort or (self._order_on_screen(request) if ask.system else "")
+                request = f"{vm_counts.phrase(ask)} 보여줘"
+        if ask.system:
+            fleet = next(f for f in FLEET_QUERIES if f.key == "vm_guest_os")
+            if self.vim is None or not VIM_AVAILABLE:
+                return None
+            if ask.want != vm_counts.CONFIRM:
+                out = await self._fleet_query(fleet, request, select, sort, top, limit=limit)
+                if out.get("error"):
+                    return None
+                self._solution_about = vm_counts.sentence(ask)
+                return out
+            try:
+                rows = fleet.shape(await self._listed_vms(await self._collect_tolerant(fleet, vm_counts.phrase(ask))))
+            except Exception as exc:                       # noqa: BLE001
+                log.info("guest OS count: the VMs were not read (%s)", failure_text(exc, self.config.vc_user, self.config.vc_password))
+                return None
+            said = vm_counts.phrase(ask)
+            within = _within(ask.limits)
+            kept = within(fleet.refine(rows, said))
+            line = vm_counts.confirm_line(ask, len(kept), assumed=assumed,
+                                          t=vm_counts.tally(rows, kept, said, within))
+            return self._one_line_count(line, ask, {"source": "vsphere-sdk", "query": fleet.key}, request)
+        if ask.kind == "vm" and ask.want == vm_counts.COUNT:
+            out = await self._power_count()
+            if out.get("ok"):
+                self._solution_about = vm_counts.sentence(ask)
+                self.turns.remember_rest_page(None)        # one answer, no pages
+                if suggest.wants_korean(request):
+                    out["next"] = ["VM 목록 보여줘", _OFF_CHIP]
+            return out
+        if ask.want != vm_counts.CONFIRM and not (assumed and ask.want == vm_counts.COUNT):
+            return None
+        listing = await self._whole_list(vm_counts.KINDS[ask.kind][2])
+        if not listing.get("ok"):
+            return listing
+        rows = as_records(listing.get("data")) or []
+        real, detail = len(rows), ""
+        if ask.want == vm_counts.COUNT:                    # "총 몇 대야?" under a list of hosts
+            label, unit, _ = vm_counts.KINDS[ask.kind]
+            return self._one_line_count(f"{label} {real}{unit}가 있습니다.", ask, {"op_id": listing["op_id"]}, request)
+        if ask.kind == "vm":
+            states = summarize_vms(rows).get("by_power_state") or {}
+            if ask.power:
+                real = int(states.get({"on": "POWERED_ON", "off": "POWERED_OFF"}[ask.power], 0))
+            elif states:
+                detail = "(" + ", ".join(f"{_KO_POWER_WORDS.get(k, k)} {v}"
+                                         for k, v in sorted(states.items(), key=lambda kv: (-kv[1], kv[0]))) + ")"
+        box = CONTEXT_BOX.get()
+        if ask.kind != "vm" and not assumed and box is not None and (box.last_vm or ("", ""))[1]:
+            return self._one_line_count(vm_counts.whole_line(ask, real, box.last_vm[1]), ask, {"op_id": listing["op_id"]}, request)
+        return self._one_line_count(vm_counts.confirm_line(ask, real, detail, assumed=assumed), ask, {"op_id": listing["op_id"]}, request)
+
+    def _order_on_screen(self, request: str) -> str:
+        """The order of the guest OS list a sentence refines without saying one: "꺼진 것만" or "5개만" under "메모리 큰 순으로" went back
+        to the names, and nothing said so (QA r3 of #1186). None for a sentence that names an OS itself."""
+        if self.turns.recall_fleet() != "vm_guest_os" or vm_counts.guest_of(request) is not None:
+            return ""
+        return str(self.turns.recall_fleet_args().get("sort") or "")
+
+    @staticmethod
+    def _kind_counted_there(box: Any, targets: List[str]) -> str:
+        """What the question before this one counted at the other vCenter, by the slot the ledger holds of it: "ks-vcs7 호스트 몇
+        대야?" then "총 4대 맞지?" is offered "ks-vcs7 호스트 4대 맞아?". "vm" when no slot says."""
+        for target in targets:
+            slot = (box.out.get(target) or (box.seed.get(target) or {}).get("slot") or {})
+            before = vm_counts.asked(str(slot.get("last_question") or ""))
+            if before is not None and before.kind:
+                return before.kind
+        return "vm"
+
+    def _one_line_count(self, line: str, ask: "vm_counts.Asked", used: Dict[str, Any], request: str) -> Dict[str, Any]:
+        """The answer to "총 134대 맞지?": one line, no rows. The list on screen before it can still be read on ("나머지 보여줘")."""
+        self._solution_about = vm_counts.sentence(ask)      # what the next "그럼 188대라는 거지?" is about
+        what = vm_counts.phrase(ask) if ask.kind == "vm" else vm_counts.KINDS[ask.kind][0]
+        return {"status": 200, "ok": True, "data": [], "headline": line, "note": "Reply with `headline` only.",
+                **({"next": [f"{what} 목록 보여줘"]} if suggest.wants_korean(request) else {}), "used": {**used, "matched_by": "count to confirm"}}
+
+    async def _listed_vms(self, raw: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """The rows of a sweep that vCenter's own VM list shows too, so the "146대" of a guest OS answer is the "134대" of "VM 몇
+        대야?" (159, 12-23): the sweep also finds what that list leaves out, the templates. By id; with no list to go by, or
+        rows without one, the templates alone are taken out."""
+        listing = await self._whole_list("/api/vcenter/vm")
+        ids = {str(r.get("vm") or "") for r in as_records(listing.get("data")) or [] if isinstance(r, dict)} if listing.get("ok") else set()
+        kept = [r for r in raw if str(r.get("_moid") or "") in ids] if ids - {""} else []
+        kept = kept or [r for r in raw if r.get("config.template") is not True]
+        if len(kept) != len(raw):
+            log.info("guest OS: %d of the %d VMs the SDK has are in the VM list", len(kept), len(raw))
+        return kept
+
+    async def _whole_list(self, path: str) -> Dict[str, Any]:
+        """Every row of one REST list, uncut, with the `op_id` that read it; an error where this catalogue has no such list."""
+        op = next((o for o in self.index.operations.values()
+                   if o.method == "get" and o.full_path == path and not o.path_params()), None)
+        if op is None:
+            return {"error": "no_match", "detail": f"this server does not expose the {path.rsplit('/', 1)[-1].upper()} list."}
+        return {"op_id": op.op_id, **await self.invoke_api(op.op_id, budget=WHOLE_READ_BUDGET)}
+
     async def _power_count(self) -> Dict[str, Any]:
         """VM count by power state, from one VM-list read.
 
@@ -8022,13 +11458,7 @@ class ToolService:
             A result with a Korean headline ("VM 122대: 켜짐 80, 꺼짐 42.")
             and a `data.table` of power states and counts.
         """
-        vms_op = next((o for o in self.index.operations.values()
-                       if o.method == "get" and o.full_path == "/api/vcenter/vm"
-                       and not o.path_params()), None)
-        if vms_op is None:
-            return {"error": "no_match",
-                    "detail": "this server does not expose the VM list."}
-        listing = await self.invoke_api(vms_op.op_id, budget=PROFILE_READ_BUDGET)
+        listing = await self._whole_list("/api/vcenter/vm")
         if not listing.get("ok"):
             return listing
         counts = summarize_vms(as_records(listing.get("data")) or [])
@@ -8041,7 +11471,7 @@ class ToolService:
                 "data": {"_format": "markdown", "table": table,
                          "_note": "paste `table` as-is."},
                 "headline": f"VM {counts.get('total', 0)}대: {detail}.",
-                "used": {"source": "vm-power-count", "op_id": vms_op.op_id}}
+                "used": {"source": "vm-power-count", "op_id": listing["op_id"]}}
 
     async def _answer_both(self, halves: List[str], limit: int) -> Dict[str, Any]:
         """Answer two unrelated questions from one sentence, one result.
@@ -8077,15 +11507,23 @@ class ToolService:
                 body = str(answer["table"])
             elif answer.get("error"):
                 body = f"(답하지 못함: {answer.get('detail') or answer['error']})"
+            elif head:
+                body = ""                          # "0대 해당 — …": the line is the answer, and "(표 없음)" under it read as a failure
             else:
-                body = "(표 없음)"
+                # 158 (12-28): "Tools 미설치 대수" came back with neither, and "(표 없음)" was the whole second answer. What
+                # the half said in words, or that nothing came -- never a zero nobody read.
+                said = str(answer.get("reply") or answer.get("suggested_reply") or answer.get("fallback_reply") or "").strip()
+                values = {k: v for k, v in data.items() if not str(k).startswith("_")} if isinstance(data, dict) else {}
+                body = (said.split("\n", 1)[0] if said else
+                        ", ".join(f"{k}: {v}" for k, v in values.items())
+                        if values and not any(isinstance(v, (dict, list)) for v in values.values()) else NO_HALF_ANSWER)
             blocks.append((half, head, body.split("\n")))
 
         def build() -> Dict[str, Any]:
             lines = []
             for half, head, table_lines in blocks:
                 lines.append(f"**{half}**" + (f"  \n{head}" if head else "")
-                             + "\n" + "\n".join(table_lines))
+                             + ("\n" + "\n".join(table_lines) if any(table_lines) else ""))
             return {
                 "status": 200, "ok": True,
                 "data": {"_format": "markdown", "table": "\n\n".join(lines),
@@ -8206,7 +11644,7 @@ class ToolService:
         async def rows_of(path: str) -> Optional[List[Any]]:
             """Read one collection whole and return its rows.
 
-            Reads at PROFILE_READ_BUDGET rather than the response cap, because a
+            Reads at WHOLE_READ_BUDGET rather than the response cap, because a
             count taken from a cut list is wrong. Records the path in `read`, and
             in `partial` when the read still came back truncated.
 
@@ -8225,7 +11663,7 @@ class ToolService:
             if op is None:
                 return None
             # 개수를 세려면 전부 받아야 한다. 여기서 자르면 센 값이 틀린다.
-            result = await self.invoke_api(op.op_id, budget=PROFILE_READ_BUDGET)
+            result = await self.invoke_api(op.op_id, budget=WHOLE_READ_BUDGET)
             if not result.get("ok"):
                 return None
             read.append(path)
@@ -8275,7 +11713,7 @@ class ToolService:
                            "vCenter aggregate. One tool call covers all of it.")
         return out
 
-    async def _host_info(self, request: str, name: str, by_inventory: bool = False) -> Optional[Dict[str, Any]]:
+    async def _host_info(self, request: str, name: str, by_inventory: bool = False, cluster: str = "") -> Optional[Dict[str, Any]]:
         """The host table (host_info.py), or None -- with the gap remembered
         for query() -- when the SDK path is off or the read failed, so the
         REST host list still answers. Also None, without a gap, for a name
@@ -8284,7 +11722,9 @@ class ToolService:
         by_inventory: the name has no host's shape and the sentence is asking about a host
         (host_info.may_name_a_host). Then the table answers only when the inventory has that
         host; the SDK off or failing leaves the sentence to the routes below, with no gap said
-        -- the name was never this route's."""
+        -- the name was never this route's.
+
+        cluster: only the hosts of the cluster of this name (_hosts_of_a_cluster)."""
         if self.vim is None or not VIM_AVAILABLE:
             if not by_inventory:
                 self._host_info_gap = host_info.SDK_GAP
@@ -8296,7 +11736,12 @@ class ToolService:
             if not by_inventory:
                 self._host_info_gap = host_info.SDK_GAP
             return None
-        rows = host_info.shape(raw)
+        rows = [r for r in host_info.shape(raw) if not cluster or r["cluster"] == cluster]
+        if cluster and not rows:
+            return self._no_host_in(cluster, "host_info")
+        target_rows = host_info.pick(rows, name)[0] if name else rows
+        show("host", (r["host"] for r in target_rows))
+        show("cluster", (r.get("cluster") for r in target_rows))
         envelope: Dict[str, Any] = {"ok": True, "status": 200,
                                     "used": {"source": "vsphere-sdk", "query": "host_info"}}
         if name:
@@ -8321,7 +11766,13 @@ class ToolService:
                                    else rows[0]["host"]) if rows else "esx01"
             envelope["next"] = [f"{top} 상세 정보", "물리 토폴로지 보여줘"]
         cap = int(self.config.max_response_chars)
-        return host_info.answer(rows, name, envelope, lambda r: wire_len(slim_result(dict(r))) <= cap)
+        return host_info.answer(rows, name, envelope, lambda r: wire_len(slim_result(dict(r))) <= cap, cluster)
+
+    @staticmethod
+    def _no_host_in(cluster: str, query: str) -> Dict[str, Any]:
+        """A cluster with no host in it, or none this account sees."""
+        return {"ok": True, "status": 200, "data": [], "headline": f"{cluster} 클러스터에서 호스트를 찾지 못했습니다.", "note": "Reply with `headline` only.",
+                "used": {"source": "vsphere-sdk", "query": query}}
 
     async def _physical_topology(self, request: str, name: str) -> Optional[Dict[str, Any]]:
         """vmnic -> switch port with the reason a neighbour is missing (physical.py)."""
@@ -8341,6 +11792,7 @@ class ToolService:
         target = name or name_in_sentence(request)
         envelope: Dict[str, Any] = {"ok": True, "status": 200, "used": used}
         hosts = sorted({str(r.get("host") or "") for r in raw or []})
+        show("host", [h for h in hosts if first_label(h) == first_label(target)] or hosts)
         first = physical._short(hosts[0]) if hosts else "esx01"
         envelope["next"] = (["물리 토폴로지 보여줘", f"{physical._short(target)} 정보"] if target
                             else [f"{first} 물리 연결", f"{first} 정보"])
@@ -8351,16 +11803,19 @@ class ToolService:
 
     async def _failed_migrations(self, request: str, name: str) -> Dict[str, Any]:
         """The migration tasks that ended in error in the window the sentence names (vmotion_tasks.py)."""
-        from .vim_client import event_window
+        from .vim_client import _local_now, event_window
         used = {"source": "vsphere-sdk", "query": "failed_tasks(migration)"}
         if self.vim is None or not VIM_AVAILABLE or not hasattr(self.vim, "collect_failed_tasks"):
             return {"error": "vim_unavailable", "used": used,
                     "headline": "작업 이력은 vSphere SDK 경로로만 읽을 수 있는데, 이 서버에서 꺼져 있습니다.",
                     "note": "Reply with `headline` only. Do not say there were no failed migrations."}
-        hours, _asked, window_note = event_window(request)
-        hours, window_note = vmotion_tasks.window_for(request, hours, window_note)
+        when = weekuntil.without_deadline(request, _local_now())
+        hours, _asked, window_note = event_window(when)
+        span = vmotion_tasks.said_span(when, hours, window_note, _local_now())
+        hours, window_note = vmotion_tasks.window_for(when, hours, window_note)
         try:
-            raw = await self.vim.collect_failed_tasks(hours)
+            raw = await (self.vim.collect_failed_tasks(hours, span=(span.start, span.end)) if span
+                         else self.vim.collect_failed_tasks(hours))
         except Exception as exc:                       # noqa: BLE001
             return {"error": "vim_request_failed", "detail": failure_text(exc, self.config.vc_user, self.config.vc_password), "used": used,
                     "headline": "작업 이력을 읽지 못했습니다(vSphere SDK 조회 실패).",
@@ -8381,7 +11836,7 @@ class ToolService:
         else:
             known = []
         out = vmotion_tasks.answer(raw, request, name, (hours, window_note), int(self.config.max_response_chars),
-                                   known_vms=known, asked=asked)
+                                   known_vms=known, asked=asked, said=span.said if span else "")
         # What a "해결 방법 알려줘" after this answer is about: the error in the table, not the question's words.
         self._solution_about = str(out.pop("solution_about", "") or "")
         self._solution_fixed = str(out.pop("solution_fixed", "") or "")
@@ -8396,8 +11851,14 @@ class ToolService:
         and reads badly cut. VC_KB_RESPONSE_CHARS lets it run past the
         inventory cap when the model window allows.
         """
-        return int(getattr(self.config, "kb_response_chars", 0)
-                   or self.config.max_response_chars)
+        # 게이트웨이가 문서 답의 note 끝에 다음 턴 문장(짧은 꼴 41자, wire)을 붙인다. 상한에 꽉 찬 가운데 쪽은 그 자리가
+        # 없어 문장이 빠졌고(#1040 QA P2: 77쪽 중 11쪽), 그 쪽이 바로 다음 말이 "나머지 보여줘" 인 곳이다 — 관리자 12-12
+        # "41자 남겨". 그래서 문서 답은 상한보다 DOC_NEXT_TURN_ROOM 만큼 짧게 맞춘다(단독 서버에서도 41자 차이뿐).
+        # The gateway closes every document answer's note with a next-turn sentence (the short form is 41 wire characters).
+        # Pages fitted right up to the cap had no room for it and went without (#1040 QA P2: 11 of 77 pages) -- the middle
+        # pages, where the next message is "나머지 보여줘". Admin 12-12: keep 41 characters free; standalone, it costs 41.
+        cap = int(getattr(self.config, "kb_response_chars", 0) or self.config.max_response_chars)
+        return max(1, cap - DOC_NEXT_TURN_ROOM)
 
     def _account(self, result: Dict[str, Any]) -> Dict[str, Any]:
         """대화에 쌓인 양을 재고, 넘어서면 한 번만 알려준다.
@@ -8457,6 +11918,23 @@ class ToolService:
                     "안정적입니다.")
         return result
 
+    @staticmethod
+    def _no_vm_with_that_address(request: str, looked_at: List[Dict[str, Any]], query: str, every_nic: bool = False, a_hosts: str = "") -> Dict[str, Any]:
+        """No VM with the asked guest address is not "none": the table holds the one primary address VMware Tools
+        reports, so a second NIC's address (unless `every_nic` was read), a VM without Tools or one powered off is not seen (rule 1)."""
+        unread = sum(1 for r in looked_at if not str(r.get("ip") or "").strip())
+        refused = {"refused_order": order_refused(request)} if order_refused(request) else {}
+        return {"ok": True, "status": 200, "data": [], **refused,
+                "headline": (f"게스트 대표 주소가 {guest_ips_said(request)} VM 을 찾지 못했습니다(VM {len(looked_at)}대 확인"
+                             + (f", 그중 주소를 읽지 못한 VM {unread}대" if unread else "") + "). "
+                             + ("다른 NIC 의 주소도 확인했습니다 -- " if every_nic else
+                                "vCenter 는 VMware Tools 가 알려 준 대표 주소 하나만 읽습니다 -- 둘째 NIC 의 주소, ")
+                             + "Tools 가 없거나 꺼진 VM 의 주소는 알 수 없어 없다고 단정하지 않습니다."
+                             + (f" {a_hosts}" if a_hosts else "")
+                             + (f" {plainask.role_note(_ROLE_LEFT.get())}" if _ROLE_LEFT.get() else "")),
+                "note": "Reply with `headline` only. Do not say no VM uses the address.",
+                "used": {"source": "vsphere-sdk", "query": query}}
+
     async def _merge_fleet(self, also, rows: List[Dict[str, Any]],
                            request: str):
         """두 번째 전수 조회를 VM 이름으로 이어붙인다. 못 하면 None.
@@ -8481,12 +11959,33 @@ class ToolService:
             return None
         extra = also.shape(raw, joined) if joined is not None else also.shape(raw)
         total = len(extra)
-        if also.refine:
-            extra = also.refine(extra, request)
+        if also.refine and not (also.key == "vm_guest" and guest_ips_asked(request)):
+            # The guest list joined to another list is NOT narrowed by an address in the sentence -- main's answer.
+            # Three review rounds on #1076 each found the join saying something the tables did not hold: "0대가
+            # 해당합니다" for an empty hand (r1), again when the VM was on another host (r2), and a first line counting
+            # 27 over a table of 5 (r3: the first query's own headline counts its rows before the join). So the address
+            # filters the guest list when it is the answer itself, and here the join stays as it was.
+            gone = _call().gone
+            _call().unread = self._not_known(also, [r for r in extra if str(r.get("name") or "").lower() not in gone], request)
+            aside = vm_conditions.pools_aside({str(r.get("resource_pool") or "") for r in extra}, request)[0] if also.key == "vm_resource_pool" else ()
+            # Where the creation dates' line says that "dev 리소스 풀에 없는" was not applied it stood over the VMs of dev alone: now over all of them.
+            uncut = bool(aside) and _call().pool_noted
+            _call().pools_out = vm_conditions.pools_left_out(extra, request) if aside and not uncut else ""
+            whole, extra = extra, extra if uncut else also.refine(extra, request)
+            if also.key == "vm_resource_pool" and not aside:
+                gone = _call().gone
+                _call().empty_pool = self._no_vm_in_the_pool(request, joined, *([r for r in whole if (str(r.get("name") or "").lower() in gone) is left] for left in (False, True)))
+                _call().pools_out = self._pools_not_cut_by(request, joined, *([r for r in whole if (str(r.get("name") or "").lower() in gone) is left] for left in (False, True)))
+                pools = {str(r.get("resource_pool") or "") for r in extra}
+                if len(pools) == 1 and len(extra) == sum(r.get("resource_pool") in pools for r in whole):
+                    _call().picked = (pools.pop(), "")
+            elif also.key == "vm_hardware_version" and (version := vm_conditions.hardware_version_asked(request)) is not None:
+                _call().picked = ("", version.said)
         table = {r.get("name"): r for r in extra if r.get("name")}
         # 두 번째 조회가 이미 걸러진 목록이면(스냅샷처럼 "있는 것만" 담기거나,
         # 문장이 조건을 걸었으면) 양쪽을 다 만족하는 것만 남긴다.
         both_must_hold = len(extra) < total or also.absent_means_none
+        _call().both_hold = set(table) if both_must_hold else None
         out = []
         for row in rows:
             other = table.get(row.get("name"))
@@ -8569,9 +12068,35 @@ class ToolService:
             return None
         return held[1], held[2]
 
+    async def _datastore_room(self, request: str, name: str, top: int) -> Optional[Dict[str, Any]]:
+        """The room of the datastore `name`, None when it is no datastore's name ("esx11 데이터스토어 용량" keeps the answer it had).
+
+        A name shaped like a datastore's that this vCenter does not have is said so, and so is a list of datastores that could not be
+        read: the route behind this one answers either with every VM.
+        """
+        if self.vim is None or not VIM_AVAILABLE:
+            return None
+        used_tag = {"source": "vsphere-sdk", "query": "datastore_space_users"}
+        sure = ds_room.says_datastore(request) and bool(
+            _DS_NAME.fullmatch(name) or re.fullmatch(r"(?:datastore|ds|nfs|vmfs|vsan)[-_]?\d+", name, re.I))
+        try:
+            stores = await self.vim.collect_map(self.vim_type("Datastore"), ["name"])
+        except Exception:                              # noqa: BLE001
+            if not sure:
+                return None
+            return {"ok": False, "status": 200, "data": [], "used": used_tag, "error": "datastores_unreadable",
+                    "headline": f"데이터스토어 목록을 읽지 못해 {name} 의 용량을 확인하지 못했습니다.", "note": "Reply with `headline` only."}
+        if name.lower() not in {str(v.get("name") or "").lower() for v in stores.values()}:
+            if not sure:
+                return None
+            return {"ok": False, "status": 404, "data": [], "used": used_tag, "error": "not_found",
+                    "headline": f"'{name}' 이라는 이름의 데이터스토어가 없습니다. 이름을 확인해 주세요.",
+                    "note": "Reply with `headline` only.", "next": ["데이터스토어 목록 보여줘"]}
+        return await self._datastore_space_users(request, name, None, top, room=True)
+
     async def _datastore_space_users(self, request: str, name: str,
                                      subject: Optional[Tuple[str, bool]],
-                                     top: int) -> Optional[Dict[str, Any]]:
+                                     top: int, room: bool = False) -> Optional[Dict[str, Any]]:
         """The VMs using the most space on one datastore, largest first.
 
         "왜 공간이 부족해?" after the datastore list, "sc-nfs01-ds 에서 가장
@@ -8588,6 +12113,8 @@ class ToolService:
             subject: (datastore name, came from a list) from the previous
                 answer, or None.
             top: Rows the person asked for; 0 for the default.
+            room: The datastore's own figures were asked: they are answered without the VMs when those cannot be read, and said to be
+                unread when they are.
 
         Returns:
             The answer, a one-line question when no datastore can be told,
@@ -8598,7 +12125,7 @@ class ToolService:
             return None
         used_tag = {"source": "vsphere-sdk", "query": "datastore_space_users"}
         try:
-            stores = await self.vim.collect_map(self.vim_type("Datastore"), ["name", "summary.type"])
+            stores = await self.vim.collect_map(self.vim_type("Datastore"), ["name", "summary.type", "summary.accessible"])
         except Exception:                              # noqa: BLE001
             return None
         by_name = {str(v.get("name") or "").lower(): (moid, str(v.get("name") or ""))
@@ -8645,32 +12172,58 @@ class ToolService:
                                 "가장 많이 차지하는 VM\" 또는 먼저 \"데이터스토어 목록 보여줘\".",
                     "note": "Reply with `headline` only.",
                     "next": ["데이터스토어 목록 보여줘"]}
-        moid = by_name[target.lower()][0]
+        same_name = [(m, str(v.get("name") or "")) for m, v in stores.items() if str(v.get("name") or "").lower() == target.lower()]
 
         # The datastore's own figures, from the REST list (bytes).
         op = next((o for o in self.index.operations.values()
                    if o.method == "get" and o.full_path == "/api/vcenter/datastore"
                    and not o.path_params()), None)
-        record: Dict[str, Any] = {}
+        records: List[Dict[str, Any]] = []
         if op is not None:
             listed = await self.invoke_api(op.op_id, query={"names": [target]}, strict=False,
                                            budget=PROFILE_READ_BUDGET)
-            for r in (as_records(listed.get("data")) or []):
-                if isinstance(r, dict) and same_object_name(str(r.get("name") or ""), target):
-                    record = r
-                    break
+            records = [r for r in (as_records(listed.get("data")) or [])
+                       if isinstance(r, dict) and same_object_name(str(r.get("name") or ""), target)]
+        by_id = {str(r.get("datastore") or ""): r for r in records}
 
+        def closed(of: str) -> bool:
+            return stores[of].get("summary.accessible") is False or by_id.get(of, {}).get("accessible") is False
+
+        if len(same_name) > 1:
+            # One name in two datacenters: the first one's capacity went out over the other one's VMs (admin's QA, 12-23).
+            return await self._datastores_of_one_name(target, [(m, by_id.get(m, {}), closed(m)) for m, _ in same_name], used_tag)
+        moid = same_name[0][0]
+        # By the id the VMs are read by; a record without one is this datastore's only when it is the only one of the name.
+        record = by_id.get(moid) or (records[0] if len(records) == 1 and not records[0].get("datastore") else {})
+
+        cap, free = record.get("capacity"), record.get("free_space")
+        gib = float(1024 ** 3)
+        lines = []
+        if closed(moid):
+            # vCenter gives 0 free for one no host reaches: "100% 사용" would be made up.
+            ds_used = 0
+            lines.append(f"{target}: 지금 접근할 수 없는 데이터스토어입니다(inaccessible). 용량과 사용률은 확인할 수 없습니다.")
+        elif isinstance(cap, (int, float)) and isinstance(free, (int, float)) and cap:
+            ds_used = max(cap - free, 0)
+            lines.append(f"{target}: 전체 {gb_figure(cap / gib)} GB 중 {gb_figure(ds_used / gib)} GB 사용"
+                         f"({round(ds_used / cap * 100, 1)}%), 남은 {gb_figure(free / gib)} GB.")
+        else:
+            ds_used = 0
+            lines.append(f"{target}: 전체·남은 용량을 읽지 못했습니다." if room else f"{target}:")
         per_ds = True
         props = ["name", "runtime.powerState", "datastore", "storage.perDatastoreUsage",
-                 "summary.storage.committed", "summary.storage.uncommitted"]
+                 "summary.storage.committed", "summary.storage.uncommitted", "config.template"]
         try:
             raw = await self.vim.collect(self.vim_type("VirtualMachine"), props)
         except Exception as exc:                       # noqa: BLE001
             if getattr(exc, "name", "") != "storage.perDatastoreUsage":
-                return None
+                if not room:
+                    return None
+                self._keep_space_subject(target)
+                return {"ok": True, "status": 200, "data": [], "used": used_tag, "resolved_name": target,
+                        "headline": f"{lines[0]} 이 데이터스토어의 VM 별 사용량은 읽지 못했습니다.", "note": "Reply with `headline` only."}
             raw = await self.vim.collect(self.vim_type("VirtualMachine"),
                                          [p for p in props if p != "storage.perDatastoreUsage"])
-        gib = float(1024 ** 3)
         rows: List[Dict[str, Any]] = []
         for vm in raw or []:
             refs = vm.get("datastore") or []
@@ -8692,19 +12245,10 @@ class ToolService:
                 continue
             rows.append({"vm": vm.get("name"), "used_GB": gb_figure(used / gib),
                          "provisioned_GB": gb_figure((used + spare) / gib),
-                         "power_state": str(vm.get("runtime.powerState") or ""), "_used": used})
+                         "power_state": str(vm.get("runtime.powerState") or ""), "_used": used, "_template": vm.get("config.template") is True})
         rows.sort(key=lambda r: (-r["_used"], str(r["vm"]).lower()))
         vm_total = sum(r["_used"] for r in rows)
 
-        cap, free = record.get("capacity"), record.get("free_space")
-        lines = []
-        if isinstance(cap, (int, float)) and isinstance(free, (int, float)) and cap:
-            ds_used = max(cap - free, 0)
-            lines.append(f"{target}: 전체 {gb_figure(cap / gib)} GB 중 {gb_figure(ds_used / gib)} GB 사용"
-                         f"({round(ds_used / cap * 100, 1)}%), 남은 {gb_figure(free / gib)} GB.")
-        else:
-            ds_used = 0
-            lines.append(f"{target}:")
         other = "VM 에 속하지 않는 파일(ISO, 로그, 고아 VMDK 등)이나 파일 시스템 오버헤드"
         if assumed:
             lines.insert(0, assumed)
@@ -8718,7 +12262,8 @@ class ToolService:
             self._keep_space_subject(target)
             return out
         want = int(top) if top else 10
-        table_rows = [{k: v for k, v in r.items() if k != "_used"} for r in rows[:want]]
+        table_rows = [{k: v for k, v in r.items() if k not in ("_used", "_template")} for r in rows[:want]]
+        templates = sum(r["_template"] for r in rows)      # they take up the space too: kept, and counted apart from the VMs
         basis = ("이 데이터스토어에서 쓰는 공간 기준" if per_ds
                  else "VM 전체 디스크 기준(이 vCenter 는 데이터스토어별 사용량을 주지 않음)")
         cols = ["vm", "used_GB", "provisioned_GB", "power_state"]
@@ -8729,7 +12274,7 @@ class ToolService:
                 # VM figures and the datastore's own disagree (vCenter
                 # refreshes them at different times): over 100% is not said.
                 share = None
-            said = lines + [f"VM {len(rows)}대 중 상위 {n}대({basis})"
+            said = lines + [f"VM {len(rows) - templates}대{f'와 템플릿 {templates}개' if templates else ''} 중 상위 {n}대({basis})"
                             + (f"가 사용 공간의 {share}% 를 차지합니다." if share is not None else "입니다.")]
             if per_ds and ds_used and ds_used > vm_total:
                 said.append(f"VM 합계 {gb_figure(vm_total / gib)} GB 외 "
@@ -8758,6 +12303,47 @@ class ToolService:
             result = build(n)
         self._keep_space_subject(target)
         return result
+
+    async def _datastores_of_one_name(self, name: str, found: List[Tuple[str, Dict[str, Any], bool]],
+                                      used_tag: Dict[str, str]) -> Dict[str, Any]:
+        """Several datastores of one name, each with its datacenter and room, and none of them chosen.
+
+        Args:
+            name: The name they share.
+            found: (managed object id, REST record or {}, whether it is inaccessible) of each.
+            used_tag: The answer's `used`.
+        """
+        centers: Dict[str, str] = {}
+        try:
+            for row in await self.vim.collect(self.vim_type("Datacenter"), ["name", "datastore"]):
+                for ref in row.get("datastore") or []:
+                    centers[str(getattr(ref, "_moId", ""))] = str(row.get("name") or "")
+        except Exception:                              # noqa: BLE001
+            log.info("datacenters unread; %d datastores named %r are told apart by id", len(found), name)
+        gib = float(1024 ** 3)
+        rows = []
+        for moid, record, closed in found:
+            cap, free = record.get("capacity"), record.get("free_space")
+            known = isinstance(cap, (int, float)) and isinstance(free, (int, float)) and bool(cap)
+            figures = ["접근 불가"] * 3 if closed else ["읽지 못함"] * 3 if not known else [
+                str(gb_figure(cap / gib)), str(gb_figure(free / gib)), str(round(max(cap - free, 0) / cap * 100, 1))]
+            rows.append([centers.get(moid) or "읽지 못함", moid] + figures)
+        rows.sort()
+        cols = ["datacenter", "id", "capacity_GB", "free_GB", "used_pct"]
+
+        def build(n: int) -> Dict[str, Any]:
+            body = ["| " + " | ".join(cols) + " |", "|" + "---|" * len(cols)] + ["| " + " | ".join(r) + " |" for r in rows[:n]]
+            return {"ok": True, "status": 200, "used": used_tag,
+                    "headline": f"{name}: 같은 이름의 데이터스토어가 {len(rows)}개입니다. 하나를 고르지 않고 각각의 전체·남은 용량을 보입니다."
+                                + (f" 그중 {n}개를 표시합니다." if n < len(rows) else ""),
+                    "data": {"_format": "markdown", "columns": cols, "table": "\n".join(body)},
+                    "note": "Paste `table` under the headline. Do not add the rows up or pick one.",
+                    "next": ["데이터스토어 목록 보여줘"]}
+
+        n = len(rows)
+        while n > 1 and wire_len(slim_result(build(n))) > int(self.config.max_response_chars):
+            n -= 1
+        return build(n)
 
     # The vm_datastore sweep's columns, for checking a sort against them
     # before the sweep runs.
@@ -8817,9 +12403,10 @@ class ToolService:
             return None
         # The sweep's refine keeps every VM when no row names the datastore,
         # so an empty datastore would come back as the whole fleet.
-        placement = await self._vms_by_datastore()
-        if placement is None:
+        read = await self._vms_by_datastore()
+        if read is None:
             return None
+        placement = {**read[1], **read[0]}                 # one with only templates on it is not empty
         if not any(same_object_name(store, name) for store in placement):
             return {"status": 200, "ok": True, "data": [], "resolved_name": name,
                     "headline": f"데이터스토어 {name} 에 올라간 VM 이 없습니다.",
@@ -8832,6 +12419,158 @@ class ToolService:
             via["headline"] = (head + " 할당 용량(provisioned_GB: VM 디스크 전체 기준, "
                                "이 데이터스토어 몫만이 아님) 큰 순입니다.").strip()
         return via
+
+    @staticmethod
+    def _nothing_on_it(key: str, request: str, table: Any, rows: List[Dict[str, Any]], raw: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """The answer when the sentence names a datastore or a network no VM is on, or one this vCenter does not have; None when
+        it names none. Read off the rows alone the name was no name, and every VM was listed (#1135). Someone may delete a datastore
+        on this answer: with a VM or a name that was not read there is no "none" (QA of #1207)."""
+        column, noun = ("datastores", "데이터스토어") if key == "vm_datastore" else ("networks", "네트워크")
+        in_use = {n for r in rows for n in (r.get(column) or [])}
+        if vm_conditions.said_names(in_use, request):
+            return None                                    # every VM is on it
+        there = [str(v.get("name") or "") for v in (table or {}).values()]
+        empty = [n for n in vm_conditions.said_names(there, request) if vm_conditions.distinct_name(n, key, request)]
+        used = {"source": "vsphere-sdk", "query": key}
+        if empty:
+            what = ", ".join(empty[:3])
+            unread = vm_conditions.places_unread(raw, "datastore" if key == "vm_datastore" else "network", table)
+            if unread:
+                return {"status": 200, "ok": True, "data": [], "note": "Reply with `headline` only. Do not say that it is unused.", "used": used,
+                        "headline": f"{noun} {what} 에 있는 VM 을 찾지 못했습니다. VM {len(rows)}대 중 {unread}대는 {noun}를 읽지 못해, 쓰는 VM 이 없다고 할 수 없습니다."}
+            line = f"데이터스토어 {what} 에 올라간 VM 이 없습니다." if key == "vm_datastore" else f"네트워크 {what} 에 연결된 VM 이 없습니다."
+            return {"status": 200, "ok": True, "data": [], "headline": f"{line[:-1]}(VM {len(rows)}대 확인).",
+                    "note": "Reply with `headline` only.", "used": used}
+        vms = {str(r.get("name") or "").lower() for r in rows}
+        who = vm_conditions.vm_attribute_asked(request)[0]                    # "bvx-testvm99 데이터스토어 알려줘": a VM by its name
+        beside = vm_conditions.names_beside(key, request)
+        missing = [n for n in ([who] if who else beside) if n.lower() not in vms]
+        listed = not who or who in beside                  # "ds-99 데이터스토어 알려줘" may mean the datastore: say which there are
+        what = f"VM 이나 {noun}" if who else noun
+        nameless, unread = sum(1 for n in there if not n.strip()), vm_conditions.places_unread(raw, "datastore" if key == "vm_datastore" else "network", table)
+        if not missing or not (there or unread):
+            return None
+        if nameless or unread:                             # one this account may not see is not in the table at all (QA r2 of #1207)
+            why = [f"{noun} {len(there)}개 중 {nameless}개는 이름"] if nameless else []
+            why += [f"VM {len(rows)}대 중 {unread}대는 {noun}"] if unread else []
+            return {"status": 200, "ok": True, "data": [], "note": "Reply with `headline` only. Do not say that it does not exist.", "used": used,
+                    "headline": f"'{missing[0]}' 이라는 이름의 {what}를 찾지 못했습니다. {', '.join(why)}{'을' if not unread else '를'} 읽지 못해, 없다고 할 수 없습니다."}
+        if key == "vm_network" and not who:
+            return None                                    # portgroup_headline says it
+        some = ", ".join(sorted(n for n in there if n)[:6]) + (f" 외 {len(there) - 6}개" if len(there) > 6 else "")
+        line = f"'{missing[0]}' 이라는 이름의 {what}가 없습니다. " + (f"있는 {noun}: {some}." if listed else "이름을 확인해 주세요.")
+        return {"status": 404, "ok": False, "error": "not_found", "detail": f"no {'VM or ' if who else ''}{key[3:]} named {missing[0]!r}",
+                "headline": line, "suggested_reply": line, "note": "Reply with `suggested_reply` only.", "used": used}
+
+    def _keep_with_no_rows(self, request: str, key: str, also: str = "") -> None:
+        """An answer that no row is in, as the list it was asked for: "5개만" after a pool with no VM was five of the list before it."""
+        self.turns.remember_fleet(key)
+        self.turns.remember_fleet_request(request, {"sort": "", "select": "", "top": 0, "also": also, "skip": []})
+        _call().of_which = True
+
+    @staticmethod
+    def _no_vm_in_the_pool(request: str, table: Any, rows: List[Dict[str, Any]], templates: List[Dict[str, Any]]) -> str:
+        """What is said where the sentence names a pool this vCenter has and no VM is in it, "" otherwise. The pools' table knows the names its rows have, and every VM came as
+        those of "dev" where all of them are in prod (#1241 r3). `table`: the pools that were read for the names. One with nothing but templates in it is _templates_told's."""
+        used, theirs = ({str(r.get("resource_pool") or "") for r in some} - {""} for some in (rows, templates))
+        bare = vm_period._FEW.sub(" ", vm_scope.without_order(request or ""))
+        said = list(dict.fromkeys([*vm_conditions.said_pools((str(v.get("name") or "") for v in (table or {}).values()), bare), *vm_conditions.pools_named(bare)]))
+        if not said or vm_conditions.said_names(used | theirs, request or ""):
+            return ""
+        if not {n.lower() for n in said} & {str(v.get("name") or "").lower() for v in (table or {}).values()}:
+            return ""                                      # no pool here by that name: the list is of every pool, and says that the name was not applied (_pools_not_cut_by)
+        return " ".join(filter(None, (ToolService._pools_without(said, table, rows), f"VM 이 있는 리소스 풀: {', '.join(sorted(used)[:6])}{f' 외 {len(used) - 6}개' if len(used) > 6 else ''}." if used else "")))
+
+    @staticmethod
+    def _pools_without(said: List[str], table: Any, rows: List[Dict[str, Any]]) -> str:
+        """That no VM was found in the pools `said`, and which of them this vCenter does not have by that name."""
+        known = {str(v.get("name") or "").lower(): str(v.get("name") or "") for v in (table or {}).values()} if isinstance(table, dict) else {}
+        here, unknown = [known[n.lower()] for n in said if n.lower() in known], [n for n in said if n.lower() not in known]
+        unread = sum(not r.get("resource_pool") for r in rows)
+        return " ".join(filter(None, (
+            f"'{', '.join(dict.fromkeys(here))}' 리소스 풀에 있는 VM 을 찾지 못했습니다(하위 풀의 VM 은 넣지 않음)." if here else "",
+            f"'{', '.join(dict.fromkeys(unknown))}' 이라는 이름의 리소스 풀을 찾지 못했습니다.{'' if unread else ' 이름을 확인해 주세요.'}" if unknown else "",
+            f"VM {unread}대는 리소스 풀을 읽지 못해, 없다고 할 수 없습니다." if unread else "")))
+
+    @staticmethod
+    def _pools_not_cut_by(request: str, table: Any, rows: List[Dict[str, Any]], templates: List[Dict[str, Any]]) -> str:
+        """What the list says of the pools it was not cut by: of one with no VM beside one that has some ("prod 와 dev 리소스 풀의 VM" was the VMs of prod with no word of dev), and of a
+        name that is no pool here."""
+        have = {str(r.get("resource_pool") or "").lower() for r in (*rows, *templates)}
+        request, words = vm_conditions.in_one_word([*have, *(str(v.get("name") or "") for v in (table or {}).values())], request or "")
+        have |= {word for word, name in words.items() if name.lower() in have}
+        said = vm_conditions.pools_named(vm_period._FEW.sub(" ", vm_scope.without_order(request or "")))
+        lost = [n for n in said if n.lower() not in have]
+        if lost and len(lost) < len(said):
+            return ToolService._pools_without([words.get(n, n) for n in lost], table, rows)
+        # In a sentence not read whole ("prod2 풀의 VM 중 백업 안 된 것") it is not known what of the pool is asked, and the list is of every pool as well.
+        lost = lost if said else [n for n in vm_conditions.pools_beside(request) if n.lower() not in have]
+        return f"문장의 리소스 풀 이름 '{', '.join(words.get(n, n) for n in lost)}' 은(는) 조건으로 적용하지 않았습니다." if lost else ""
+
+    @staticmethod
+    def _no_templates(raw: Any, request: str) -> Tuple[Any, List[Dict[str, Any]]]:
+        """(the VMs of a sweep, its templates). vCenter's own list of VMs has no templates and a sweep has: "133대" in one table and "145대" in the next
+        (159, 12-25). All of them stay where the sentence keeps them (vm_conditions.keeps_templates). Whoever calls this ends in _templates_told: with the second half
+        dropped, a host with nothing but templates on it was said to be empty (test_templates_1195 reads the source for it)."""
+        templates = [r for r in raw if isinstance(r, dict) and r.get("config.template") is True] if isinstance(raw, list) else []
+        if not templates or vm_conditions.keeps_templates(request, [str(r.get("name") or "") for r in templates]):
+            return raw, []
+        _call().gone |= {str(r.get("name") or "").lower() for r in templates}
+        return [r for r in raw if not (isinstance(r, dict) and r.get("config.template") is True)], templates
+
+    @staticmethod
+    def _templates_told(out: Dict[str, Any], vms: int, templates: List[str], key: str, where: str = "", what: str = "조건에 맞는 VM", unread: str = "", blind: str = "") -> Dict[str, Any]:
+        """An answer whose templates were taken away: with how many they are, for its first line (`query` says it), or, where no VM is left in it, that and which they are.
+        Whether a place is empty is asked before it is removed.
+
+        Args:
+            out: The answer.
+            vms: How many rows it has without them.
+            templates: The names of those that would be in it.
+            where, what: "esx12 호스트", "어제(…)에 만든 VM".
+            unread: What of the VMs could not be read, as a sentence: they may be there too.
+            blind: What is said in place of "0대" where that is so of every VM."""
+        if not templates:
+            return out
+        if vms:
+            return dict(out, templates_left_out=len(templates))
+        named = f"템플릿 {len(templates)}개({', '.join(templates[:5])}{f' 외 {len(templates) - 5}개' if len(templates) > 5 else ''})"
+        return {**({"resolved_name": out["resolved_name"]} if out.get("resolved_name") else {}), "ok": True, "status": 200, "data": [], "templates": named,
+                "headline": f"{blind} 조건에 맞는 {named}가 있습니다." if blind else f"{where}{'' if not where else '에 ' if re.search('[가-힣]$', where) else ' 에 '}{what} 은 0대이고, {named}가 있습니다.{f' {unread}' if unread else ''}",
+                "note": "Reply with `headline` only: the templates are there, and it is not empty.", "used": out.get("used") or {"source": "vsphere-sdk", "query": key}}
+
+    @staticmethod
+    def _not_known(fleet: Any, rows: List[Dict[str, Any]], request: str) -> Tuple[int, int, str, str]:
+        """(how many VMs the table's words left out only as their value was not read, all of its VMs, vm_conditions.not_read's two). Asked of the refine itself: "Tools 없는 VM"
+        keeps those, and one that is on is not among "꺼진 VM" whatever was not read of it."""
+        if fleet.key == "vm_tools":
+            # "esx08 의 Tools 최신인 VM": of that host's VMs, and of those that do not say whose they are.
+            rows = [*tools_host_filter(rows, request), *(r for r in rows if "host" in r and not r["host"] and any(o.get("host") for o in rows) and tools_host_in_request(request))]
+        some, what, line = vm_conditions.not_read(fleet.key, rows)
+        some = power_filter([dict(r, host="") for r in some], request)
+        lost = len(some) - len(fleet.refine([dict(r) for r in some], request)) if some and fleet.refine else 0
+        return lost, len(rows), what, line.replace("{n}", str(lost)) if lost else ""
+
+    @staticmethod
+    def _cut_with(refine: Any, rows: List[Dict[str, Any]], templates: List[Dict[str, Any]], said: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """(the rows, the templates) that a table's words leave. The names a table knows are those its rows have: a pool with nothing but templates in it was no
+        name to it, and every VM came for the VMs of that pool. So it is looked for among the templates too."""
+        # Copied first: a refine may take a value out of the rows it reads (_created_refine the hours), and the VMs had no age the second time. Where all of them were made
+        # in the year asked for that was "0대이고, 템플릿 12개" for the 133 there are (159, 12-27).
+        together = [*({**r, "_template": False} for r in rows), *({**r, "_template": True} for r in templates)] if templates else []
+        kept = refine(rows, said)
+        if not templates:
+            return kept, []
+        both = refine(together, said)
+        left = [{k: v for k, v in r.items() if k != "_template"} for r in both if r.get("_template") is False]
+
+        def places(some: List[Dict[str, Any]]) -> Set[str]:
+            found = {str(n).strip().lower() for r in some for k in ("resource_pool", "datastores", "networks", "host", "cluster") for n in (r[k] if isinstance(r.get(k), (list, tuple)) else [r.get(k)]) if n}
+            return found | {first_label(n) for n in found}
+        if len(kept) == len(rows) and len(left) < len(rows) and any(n in said.lower() for n in places(templates) - places(rows)):
+            # All of them stay for two reasons: no name in the sentence was known, or each one fits. Only for the first are these the VMs asked for.
+            kept = left
+        return kept, [{k: v for k, v in r.items() if k != "_template"} for r in both if r.get("_template")]
 
     async def _collect_tolerant(self, fleet, request: str = ""):
         """Sweep the fleet's properties, dropping one this vCenter lacks.
@@ -8853,6 +12592,8 @@ class ToolService:
                 return await getattr(self.vim, fleet.method)(request=request)
             return await getattr(self.vim, fleet.method)()
         properties = list(fleet.properties)
+        if fleet.kind_name == "VirtualMachine" and "config.template" not in properties:
+            properties.append("config.template")           # a sweep finds the templates among the VMs (_no_templates)
         for _ in range(2):
             try:
                 return await self.vim.collect(fleet.kind(), properties)
@@ -8958,11 +12699,34 @@ class ToolService:
         return (f"'{hit.get('name')}' 은 이 vCenter 의 {said + ' ' if said else ''}데이터스토어이지만 스토리지 경로 표에 줄이 "
                 f"없습니다 — {why}(이름이 틀린 것이 아님).")
 
+    async def _is_a_host(self, name: str) -> bool:
+        """Whether an ESXi-shaped name is one of this vCenter's hosts; False when the hosts were not read."""
+        if host_in_request(name) != name.strip().lower():
+            return False
+        try:
+            table = await self.vim.collect_map(self.vim_type("HostSystem"), ["name"]) or {}
+        except Exception as exc:                       # noqa: BLE001
+            log.warning("hosts not read: %s", scrub_text(exc, self.config.vc_user, self.config.vc_password))
+            return False
+        return any(same_object_name(str(h.get("name") or ""), name.strip().lower()) for h in table.values())
+
+    async def _host_link_state(self, host: str) -> str:
+        """The host's connection to vCenter as vCenter says it ("connected"), "" when it was not read."""
+        if not host:
+            return ""
+        try:
+            found = await self.vim.collect(self.vim_type("HostSystem"), ["name", "runtime.connectionState"])
+        except Exception as exc:                       # noqa: BLE001
+            log.warning("host connection not read: %s", scrub_text(exc, self.config.vc_user, self.config.vc_password))
+            return ""
+        return next((str(r.get("runtime.connectionState") or "") for r in found or [] if str(r.get("name") or "") == host), "")
+
     async def _fleet_query(self, fleet, request: str, select: str,
                            sort: str, top: int, name: str = "",
                            limit: int = 0, also=None,
                            page_offset: int = 0, host: str = "",
-                           skip: Tuple[str, ...] = ()) -> Dict[str, Any]:
+                           skip: Tuple[str, ...] = (), headline_tail: str = "", place: str = "",
+                           in_place: Optional[Tuple["vm_scope.Scope", "vm_scope.Placed"]] = None, cluster: str = "") -> Dict[str, Any]:
         """전수 속성 질의 하나를 vSphere SDK 로 처리한다.
 
         Args:
@@ -8975,6 +12739,7 @@ class ToolService:
             top: keep only the first N rows.
             name: keep only the row for this object.
             limit: cap the rows when `top` was not given.
+            cluster: keep only the rows of this cluster, by the name vCenter has; the sentence is not read for one.
             also: a second fleet query to join on VM name.
 
         Returns:
@@ -8985,6 +12750,7 @@ class ToolService:
             {"error": "vim_unavailable" | "vim_request_failed" | "not_found",
             ...}.
         """
+        _call().of_which, _call().empty_pool, _call().pools_out = False, "", ""
         if not VIM_AVAILABLE:
             # 가장 흔한 실패다. 아래 generic except 로 흘려보내면
             # "vim_request_failed" 라는, 원인을 감추는 메시지가 나간다.
@@ -8996,11 +12762,68 @@ class ToolService:
                     "note": ("This question needs the vSphere SDK path. Tell the "
                              "user it is not available on this server rather "
                              "than trying another tool.")}
+        no_uplinks_of = uplinks.left_out(request) if fleet.key == "host_uplinks" else []
+        if no_uplinks_of and (not name or any(same_object_name(n, name.strip().lower()) or same_object_name(name, n.lower()) for n in no_uplinks_of)):
+            name = host = ""
+        elif no_uplinks_of:
+            no_uplinks_of = []
+        with_version = vm_scope.beside_a_version(request) if fleet.key == "vm_hardware_version" and not name and not host else None
+        there_too = await self._beside_the_version(with_version) if with_version is not None else None
+        no_gpu = fleet.key == "vm_vgpu" and not name and not host and vm_conditions.without_gpu(request)
+        its_place = await self._place_without_gpu(request, name) if fleet.key == "vm_vgpu" else None
+        if its_place is not None:                          # "esx08 의 GPU 없는 VM" was the one on esx08 that has one
+            no_gpu, there_too, host, name = True, its_place, "", ""
+            with_version = vm_scope.Scope(its_place.name, its_place.kind, True, None, vm_counts.asked("VM 목록"), (), None, "")
+        lost_beside: List[str] = []
+        gpu_beside = vm_conditions.gpu_aside(request) if fleet.key == "vm_vgpu" and not no_gpu else ""
+        if gpu_beside:
+            with_version, words = vm_scope.beside_no_gpu(gpu_beside)
+            there_too, lost_beside = await self._placed_by(with_version) if with_version is not None else (None, [])
+            lost_beside += [words] if words else []
+            # `name`: what the sentence says itself is read there. One VM's own question is not a list.
+            # One host that is not here ("esx99 의 GPU 없는 VM"): the routes below say that there is none.
+            if lost_beside and host and there_too is not None and not there_too.kind:
+                there_too = with_version = None
+            no_gpu = with_version is not None or bool(words) or not lost_beside
+            no_gpu = no_gpu and (not name or name.strip().lower() in request.lower() and there_too is not None and name.strip().lower() not in {w.lower() for w in lost_beside})
+            if no_gpu:
+                host, name = "", ""
+            else:
+                with_version, there_too, lost_beside = None, None, []
+        if there_too is not None or no_gpu:
+            # The columns those need, read for such a sentence alone.
+            fleet = copy.copy(fleet)
+            fleet.properties = list(dict.fromkeys([*fleet.properties, *(vm_scope.PROPERTIES if there_too is not None else ("config.hardware.numCPU", "config.hardware.memoryMB"))]))
         try:
             raw = await self._collect_tolerant(fleet, request)
             joined = (await self.vim.collect_map(fleet.join_kind(),
                                                  fleet.join_properties)
                       if fleet.join_kind_name else None)
+            templates: List[Dict[str, Any]] = []
+            swept = raw
+            if fleet.key in ("vm_guest_os", "vm_in_place"):
+                raw = await self._listed_vms(raw)
+                templates = self._no_templates(swept, request)[1] if fleet.key == "vm_guest_os" else []
+            elif fleet.kind_name == "VirtualMachine" and not name and fleet.key not in ("vm_snapshots", "vm_name_search", "vm_templates") and not name_needle(request):
+                raw, templates = self._no_templates(raw, request)     # not of what was asked by a name, whole or in part: a template is an answer there
+            if fleet.key == "vm_in_place" and in_place is None:
+                again_of = await self._joint_place(request)
+                in_place = again_of[:2] if again_of is not None else None
+            if fleet.key == "vm_in_place" and in_place is None:
+                # "나머지 보여줘", "꺼진 것만": the sentence again, and the place of it.
+                from .vim_client import _local_now
+                scope = vm_period.parse(request, _local_now()) or vm_scope.asked(request) or vm_scope.ordered(request) or vm_scope.by_disk(request)
+                front = vm_scope._PLACE.match(" ".join((request or "").split())) if scope is not None and not scope.place and vm_scope.of_no_value(request) else None
+                kind = next((k for k in ("pool", "folder", "datacenter") if front and front.group(k)), "")
+                again = vm_period.parse(front.group("rest"), _local_now()) if kind else None
+                if again is not None and not again.place:
+                    # "prod의 올해 만든 VM" is kept as "prod 리소스 풀의 …", which no value reads: its next page was of every VM.
+                    scope = again._replace(place=front.group("place"), kind=kind)
+                there = [] if scope is None else (await self._place_of(scope.place, scope.kind))[0] if scope.place else [vm_scope.EVERYWHERE]
+                if len(there) != 1:
+                    return {"error": "no_match", "detail": f"the place of {request!r} could not be read again.",
+                            "suggested_reply": "앞의 목록을 이어서 보일 수 없습니다. 클러스터나 폴더의 이름을 넣어 다시 물어 주세요."}
+                in_place = (scope, there[0])
         except VimUnavailable as exc:
             return {"error": "vim_unavailable", "detail": scrub_text(exc, self.config.vc_user, self.config.vc_password),
                     "note": ("This question needs the vSphere SDK path. Tell the "
@@ -9010,25 +12833,270 @@ class ToolService:
             return {"error": "vim_request_failed",
                     "detail": failure_text(exc, self.config.vc_user, self.config.vc_password)}
 
+        everyone = 0                                       # of how many VMs the rows are, where they were cut before they are shaped
+        if there_too is not None:
+            everyone, picked = len(raw), vm_scope.fitting(raw, with_version, there_too)
+            raw, templates = picked.rows, vm_scope.fitting(templates, with_version, there_too).rows
+            left_open, beside_them = (vm_scope.beside_open(with_version, there_too, picked, named) for named in (True, False))
+            headline_tail = f"{headline_tail} {left_open}".strip()
+            if not no_gpu and not vm_conditions.by_hardware_version(fleet.shape([*raw, *templates]), request):          # templates of another version are no answer either
+                asked_of, not_read = vm_conditions.hardware_version_asked(request).said, vm_conditions.hardware_not_read(fleet.shape(raw), request)
+                return {"ok": True, "status": 200, "data": [], "headline": f"하드웨어 버전 {asked_of}{'' if asked_of.endswith('아닌') else '인'} VM {'을 그 조건에서 찾지 못했습니다' if not_read else '이 그 조건에는 없습니다'}(전체 {everyone}대 확인). {f'{left_open} {not_read}'.strip()}",
+                        "note": "Reply with `headline` only.", "used": {"source": "vsphere-sdk", "query": fleet.key}}
         rows = fleet.shape(raw, joined) if joined is not None else fleet.shape(raw)
+        if no_uplinks_of and isinstance(rows, list):
+            every, named_too = rows, uplinks.instead(request)
+            there = [n for n in no_uplinks_of if any(same_object_name(str(r.get("host") or ""), n.lower()) for r in every)]
+            rows = [r for r in every if not any(same_object_name(str(r.get("host") or ""), n.lower()) for n in no_uplinks_of)]
+            alone = [r for r in rows if any(same_object_name(str(r.get("host") or ""), n.lower()) for n in named_too)]
+            rows = alone or rows
+            missing = [n for n in no_uplinks_of if n not in there]
+            headline_tail = " ".join(filter(None, (headline_tail, f"{', '.join(there)} 은(는) 뺐습니다." if there else "", vm_conditions.not_left_out(missing) if missing else "",
+                                                   f"문장의 '{', '.join(named_too)}' 은(는) 조건으로 적용하지 않았습니다." if named_too and not alone else "")))
+        if no_gpu:
+            everyone, (rows, unread_gpu) = everyone or len(raw), _without_gpu_rows(raw, joined or {})
+            if with_version is not None and with_version.ask.system:
+                _call().system_held = True
+            if lost_beside:
+                headline_tail = f"문장의 '{', '.join(lost_beside)}' 은(는) 조건으로 적용하지 않았습니다. {headline_tail}".strip()
+            headline_tail = " ".join(filter(None, (vm_conditions.NO_GPU_LINE, f"장치를 읽지 못한 VM {unread_gpu}대는 넣지 않았습니다." if unread_gpu else "", headline_tail)))
+        if fleet.key == "vm_templates" and not rows:
+            unread = sum(1 for r in raw or [] if r.get("config.template") is None)
+            line = f"VM {len(raw or [])}대 중 {unread}대가 템플릿인지 읽지 못해, 템플릿이 없다고 할 수 없습니다." if unread else f"VM 템플릿이 없습니다(VM {len(raw)}대 확인)." if raw else \
+                "VM 을 하나도 읽지 못해, 템플릿이 없다고 할 수 없습니다."
+            return {"ok": True, "status": 200, "data": [], "headline": line, "note": "Reply with `headline` only.", "used": {"source": "vsphere-sdk", "query": fleet.key}}
+        left_raw, templates = templates, [] if not templates else _without_gpu_rows(templates, joined or {})[0] if no_gpu else fleet.shape(templates, joined) if joined is not None else fleet.shape(templates)
+        if fleet.key == "vm_datastore" and len(rows) == len(raw) and not vm_scope.GIVEN.search(request or ""):
+            sized = [b.said for b in vm_scope.sizes(vm_scope.in_columns(request).lower())[0].values() if b.said.startswith("디스크")]
+            if sized:
+                # "디스크 500GB 넘는 VM 어느 데이터스토어에 있어?": by what they take now, as "디스크 500GB 넘는 VM" is; the table's own size is what they were given.
+                rows, templates = ([dict(row, used_GB=round(float(r.get("summary.storage.committed") or 0) / 1024 ** 3, 1)) for row, r in zip(some, of)] for some, of in ((rows, raw), (templates, left_raw)))
+                headline_tail = " ".join(filter(None, (headline_tail, f"{', '.join(sized)} — 디스크는 지금 차지한 용량(used_GB)으로 골랐습니다.")))
+        if fleet.key in ("vm_datastore", "vm_network"):
+            _SWEPT.set((len(raw), vm_conditions.places_unread(raw, fleet.key[3:], joined, with_power=True)))
+        if fleet.key in ("vm_snapshots", "vm_created") and top and re.search(rf"(?<!\d){int(top)}\s*개월", request or "") \
+                and not re.search(rf"(?<!\d){int(top)}\s*(?:개(?!월)|대|건)|(?:상위|top)\s*{int(top)}(?!\d)", request or "", re.I):
+            top = 0                                        # "최근 3개월 생성된 VM" sent with top=3: the 3 is the months'
+        snaps, snap_order, of_templates = None, "", ""
+        if fleet.key == "vm_snapshots":
+            from .vim_client import _local_now
+            if name and snapshot_ask.only_the_words(name, _local_now()):
+                log.info("name %r is the question's own words, no VM; dropped", name)
+                read = snapshot_ask.asked(request, _local_now())
+                if name.strip().lower() not in request.lower() and not (read.picks or read.order or read.unread or read.vms):
+                    # "스냅샷 보여줘" sent with name="가장 오래된 스냅샷 3개": the condition is in the name alone.
+                    request, top = f"{name} {request}", top or infer_sort_top(name, "", 0)[1]
+                name = ""
+            # A host or a cluster beside the snapshots: the rows do not say where their VM is, so the list is not narrowed by it -- and
+            # says so ("esx08 의 스냅샷 없는 VM" was answered of every host with no word of it).
+            place = "" if name or snapshot_ask.only_the_words(place, _local_now()) else host or place
+            if name and not any(same_object_name(str(r.get("name") or ""), name.strip().lower()) for r in raw or []) and (
+                    cluster_name_in_request(name) == name.strip() or await self._is_a_host(name)):
+                name, place = "", name.strip()
+            if place and place.lower() not in request.lower() and place.split(".", 1)[0].lower() not in request.lower():
+                request = f"{place} {request}"             # "나머지 보여줘" asks the sentence again, without the name
+            snaps = snapshot_ask.asked(snapshot_ask.without_name(request, name or place), _local_now())
+            if snaps.vms is not None and (name or not isinstance(raw, list)):
+                snaps = snaps._replace(vms=None)           # one VM's own snapshots are its rows
+            if snaps.vms is not None:
+                listed = await self._listed_vms(raw)
+                rows = snapshot_ask.vm_rows(listed, [fleet.shape([r]) for r in listed])
+                if top and int(top) == snaps.vms.number and not re.search(rf"(?<!\d){int(top)}\s*대", request or ""):
+                    top = 0                                # "스냅샷 2개인 VM"
+            held_vms, self._snapshots_of_vms = getattr(self, "_snapshots_of_vms", ""), ""
+            goes_on = (page_offset or _call().goes_on) and held_vms == self.turns.session_key()      # "5개만", "오래된 순으로", "나머지" under "스냅샷 있는 VM"
+            if snaps.vms is None and not name and isinstance(raw, list) and (goes_on or snapshot_ask.of_the_vms(request)):
+                self._snapshots_of_vms = self.turns.session_key()
+                theirs = sorted(str(r.get("name") or "") for r in raw if r.get("config.template") is True and r.get("snapshot"))
+                if theirs:
+                    raw = [r for r in raw if r.get("config.template") is not True]
+                    rows = fleet.shape(raw)
+                    if not rows:
+                        self._keep_with_no_rows(request, fleet.key)
+                        return {"ok": True, "status": 200, "data": [], "headline": snapshot_ask.of_templates(theirs, alone=True), "note": "Reply with `headline` only.", "used": {"source": "vsphere-sdk", "query": fleet.key}}
+                    of_templates = snapshot_ask.of_templates(theirs)
+        refusing = {"refused_order": order_refused(request)} if order_refused(request) else {}         # no answer to an order goes without it, templates alone or not
+        everywhere = sum(not is_vcenter_row(r) for r in rows) if cluster else 0
+        if cluster:
+            rows = [r for r in rows if r.get("cluster") == cluster]
+            if not rows:
+                return self._no_host_in(cluster, fleet.key)
         peers_all: Optional[List[Dict[str, Any]]] = None
-        total = len(rows)
+        total = everyone or len(rows)
+        beside = 0                                         # the templates of a place that the same conditions leave
+        if in_place is not None:
+            scope, there = in_place
+            _call().applied = vm_period.Applied(scope.made, scope.order, tuple(b.said for b in scope.bounds), version=scope.version)
+            picked = vm_scope.pick(raw, scope, there)
+            rows, total, host = picked.rows, picked.inside, ""
+            aside = self._no_templates(swept, request)[1] if not page_offset else []
+            mine = vm_scope.pick(aside, scope, there).rows if aside else []
+            beside = len(mine)
+            if not rows and (there.kind or mine and scope.made is not None):
+                none_at_all = there.kind and not mine and not picked.inside
+                if none_at_all:                            # no VM at all: what the place has is said, on or off, whenever it was made, and not as what fits
+                    mine = vm_scope.pick(aside, scope._replace(states=None, made=None, bounds=(), snapshots=None, ask=scope.ask._replace(system=None)), there).rows
+                asked_of = f"{f'{there.said}에 ' if there.kind else ''}물은 조건에 맞는 VM 이 있는지 확인할 수 없습니다 — "
+                blind = f"{asked_of}VM {picked.unread}대 모두 물은 조건을 읽지 못했습니다." if picked.unread and picked.unread == picked.inside else \
+                    f"{asked_of}VM {picked.unplaced}대 모두 어느 {vm_scope.unplaced_in(there)}에 있는지 읽지 못했습니다." if there.kind and picked.unplaced and not picked.inside and picked.unplaced == len(raw) else ""
+                none = self._templates_told({"resolved_name": there.name} if there.kind and not isinstance(there, vm_scope.Several) else {}, 0, [str(r.get("name") or "") for r in mine], fleet.key,
+                                            there.said if there.kind else "", f"{vm_age.picked_said(scope.made)}{' 가운데 조건에 맞는 VM' if scope.states is not None or scope.beyond_power else ''}" if scope.made is not None and not none_at_all else "VM" if none_at_all else "조건에 맞는 VM", " ".join(filter(None, (
+                                                scope.beside_said, vm_scope.disk_line(scope) if not none_at_all else "",
+                                                vm_scope.tail(picked, there) if there.kind else f"{picked.unread}대는 물은 조건을 읽지 못해 뺐습니다." if picked.unread else ""))), blind)
+                if none.get("headline"):
+                    return self._account(refusing | none)
+            left_open = " ".join(filter(None, (f"{vm_age.picked_said(scope.made)}만 골랐습니다." if scope.made is not None and (rows or scope.ask.want == vm_counts.COUNT) else "",
+                                               scope.beside_said,
+                                               f"{', '.join(b.said for b in scope.bounds)} 조건도 적용했습니다." if scope.made is not None and scope.bounds and rows else "",
+                                               "스냅샷이 " + ("있는" if scope.snapshots else "없는") + " VM 만 골랐습니다." if scope.made is not None and scope.snapshots is not None and rows else "",
+                                               vm_scope.order_line(scope.order, rows) if rows and scope.ask.want == vm_counts.LIST else "", vm_scope.disk_line(scope), vm_scope.tail(picked, there))))
+            # What "이 호스트", "이 VM" are after this list. Not a cluster: "이 클러스터" after a list of VMs asks back, as it did.
+            show("vm", [r.get("name") for r in rows])
+            if there.kind in ("host", "datastore", "network") and not isinstance(there, vm_scope.Several):
+                show(there.kind, [there.name])
+            if not total or scope.ask.want == vm_counts.COUNT:
+                self.turns.remember_fleet_request("", {})
+                self.turns.remember_unpaged()
+                # None of a datastore's or a network's by power alone: the sentence "… 있어?" gets (_pointed_answer).
+                none = vm_period._WORDS.get(scope.states) if not rows and total and there.kind in ("datastore", "network") and not scope.beyond_power and scope.made is None and not picked.unread and not picked.unplaced else None
+                line = (f"{there.name}: {none} VM 이 없습니다(VM {len(raw)}대 확인)." if none else f"전체 VM {total}대 중 {len(rows)}대입니다." if not there.kind          # "디스크 500GB 넘는 VM 몇 대야?": no place
+                        else f"{there.said}에 VM 이 없습니다(VM {len(raw)}대 확인)." if not total and not picked.unplaced else f"{there.said}에 VM 이 있는지 확인하지 못했습니다." if not total
+                        else f"{there.said}의 VM {total}대 중 {len(rows)}대입니다." if len(rows) != total or scope.states is not None or scope.beyond_power else f"{there.said}의 VM 은 {total}대입니다.")
+                return self._account({"status": 200, "ok": True, "data": [], **({"resolved_name": there.name} if there.kind and not isinstance(there, vm_scope.Several) else {}), **({"templates_left_out": beside} if beside else {}), "headline": f"{line} {left_open}".strip(),
+                                      "note": "Reply with `headline` only.", "used": {"source": "vsphere-sdk", "query": fleet.key}})
+            headline_tail = " ".join(filter(None, (headline_tail, left_open)))
+            if scope.made is not None and not rows:
+                what = f"{vm_age.picked_said(scope.made)}{' 가운데 물으신 조건에 맞는 것' if scope.states is not None or scope.bounds or scope.snapshots is not None else ''}"
+                return self._account({"status": 200, "ok": True, "data": [], "headline": " ".join(filter(None, (
+                                          f"{f'{there.said}에 ' if there.kind else ''}{what}은 없습니다({'VM' if there.kind else '전체 VM'} {total}대{' 확인' if there.kind else ''})." if not picked.unread else
+                                          f"{f'{there.said}에서 ' if there.kind else ''}{what}을 찾지 못했습니다({'VM' if there.kind else '전체 VM'} {total}대{' 확인' if there.kind else ''}).", left_open))),
+                                      "note": "Reply with `headline` only.", "used": {"source": "vsphere-sdk", "query": fleet.key}})
+        early: List[Optional[List[Dict[str, Any]]]] = []   # what the second table gave the VMs, where it was read for the templates alone: nothing, or None if it was not read
+
+        def applied_bound(spec: Any) -> None:
+            of = {"cpu_count": "CPU", "memory_GiB": "메모리"}.get(spec[0], "디스크")
+            said_of = [b.said for b in vm_scope.sizes(vm_scope.in_columns(request).lower())[0].values() if b.said.startswith(of)]
+            _call().applied = _call().applied._replace(bounds=(*_call().applied.bounds, *said_of))
+
+        def applied_places(some: List[Dict[str, Any]]) -> None:
+            # "네트워크가 pg-vlan-101 인 거": by the rows themselves, for the sweep and the table joined to it each cut by its own words.
+            on = [{str(n).strip() for column in ("networks", "datastores") for n in (r.get(column) if isinstance(r.get(column), (list, tuple)) else str(r.get(column) or "").split(","))} for r in some if isinstance(r, dict)]
+            _call().applied = _call().applied._replace(at=tuple(n for n in sorted(set.intersection(*on)) if n and n.lower() in (request or "").lower()) if on else ())
+
+        def within(some: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+            """Those of the templates that are of the sizes asked for."""
+            of_system = vm_counts.guest_of(request) if fleet.key == "vm_guest_os" else None
+            for spec in (infer_threshold(request), *([infer_numeric_threshold(said, vm_counts.NUMBERS) for said in of_system.limits] if of_system else [infer_numeric_threshold(request, list(some[0]) if some else [])])):
+                if spec and some:
+                    some = apply_threshold(enrich_rows(some), spec)[0]
+                    applied_bound(spec)
+            return some
+
+        async def of_all_said(some: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+            """Those of the templates that fit the bounds and the table joined to this one too. The answer that has nothing but templates goes out before either is come to, and
+            "vmx-21 인 최근 7일 만든 VM" had twelve of vmx-15 in it (Codex on #1246)."""
+            some = within(some)
+            if some and also is not None and not name:
+                both = await self._merge_fleet(also, some, request)
+                early.append(None if both is None else [])
+                if early[0] is None or _call().empty_pool:
+                    return []                              # not read: whether they fit is not known, and that no VM does is
+                some = within(both or [])                  # with the second table's columns: a size, a network
+                _call().unread = (0, 0, "", "")            # what the second table did not read is of VMs that the first left out already
+            return some
+
+        def there_alone(them: List[Dict[str, Any]], some: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+            """Those of the VMs that are where the templates `some` were found, by the place the sentence names."""
+            if host:
+                return [r for r in them if same_object_name(str(r.get("host") or ""), host.strip().lower())]
+            column = {"vm_datastore": "datastores", "vm_network": "networks", "vm_resource_pool": "resource_pool"}.get(fleet.key, "")
+
+            def of(row: Dict[str, Any]) -> Set[str]:
+                value = row.get(column)
+                return {str(n) for n in value if n} if isinstance(value, (list, tuple)) else {value} if value else set()
+            named = set(vm_conditions.said_names({n for r in some for n in of(r)}, request or "")) if column else set()
+            return [r for r in them if of(r) & named] if named else them
+
+        def only_them(some: List[Dict[str, Any]], of_the_period: bool = False, whatever: bool = False) -> Dict[str, Any]:
+            """No VM, and these templates: with what of the VMs was not read, as one of those may be there. `of_the_period`: nothing but the period left none.
+            `whatever`: of no VM on or off, and these are not in the state asked for."""
+            from .vim_client import _local_now
+            # Not with the power of them, as _SWEPT has it: where a VM is was read, and its power alone was not (T-22).
+            missing = vm_conditions.places_unread(raw, fleet.key[3:], joined) if fleet.key in ("vm_datastore", "vm_network") else sum(not r.get("host") for r in peers) if host else \
+                sum(not r.get("resourcePool") for r in raw) if fleet.key == "vm_resource_pool" else 0
+            made = vm_age.read(request, _local_now()).ask if fleet.key == "vm_created" else None
+            of = f"{vm_age.picked_said(made)}{'' if of_the_period or whatever else ' 가운데 조건에 맞는 VM'}" if made is not None and made.picks else "전원 상태를 빼고 고른 VM" if whatever else "조건에 맞는 VM"
+            unread, blind, no_power = [_more_may_be_there(missing)], "", [r for r in peers if "power_state" in r and not str(r.get("power_state") or "")]
+            if missing and missing >= len(peers):
+                blind = f"{of}이 있는지 확인할 수 없습니다 — VM {missing}대 모두 어디에 있는지 읽지 못했습니다."
+            of_system = vm_counts.guest_of(request)
+            told_of = vm_counts.tally(peers, [], request, _within(of_system.limits if of_system else ())) if fleet.key == "vm_guest_os" else None
+            if told_of is not None:
+                blind, unread = vm_counts._untold(told_of), [*unread, vm_counts._unknown(told_of).strip()]
+            for lost, every, what, line in (self._not_known(fleet, peers, request), _call().unread):
+                blind = blind or (f"{of}이 있는지 확인할 수 없습니다 — VM {every}대 모두 {what} 읽지 못했습니다." if lost and lost == every else "")
+                unread.append(line)
+            near = there_alone(peers, some)                # one of another host is not there whatever its power is
+            no_power = [r for r in no_power if any(r is one for one in near)]
+            if no_power and not power_filter(no_power, request):
+                blind = blind or (f"{of}이 있는지 확인할 수 없습니다 — VM {len(near)}대 모두 전원 상태를 읽지 못했습니다." if len(no_power) == len(near) else "")
+                unread.append(f"전원 상태를 읽지 못한 VM {len(no_power)}대는 넣지 않았습니다.")
+            # What this table's own first line would say beside the VMs, had there been any, and what the callers read to say the rest (_lists_any).
+            notes = vm_age.line(request if vm_scope.order(request).startswith("created") else vm_scope.without_order(request), _local_now(), some, some) if fleet.key == "vm_created" else ""
+            tail = _without_what_was_picked(headline_tail) if headline_tail and any(_call().picked) else headline_tail       # cut by the second table: "prod 리소스 풀의 올해 만든 꺼진 VM"
+            notes = _without_what_was_picked(notes) if any(_call().picked) else notes
+            unread.extend(dict.fromkeys(s for s in re.split(r"(?<=\.)\s+", f"{tail} {notes}".strip()) if re.search(r"적용하지 않았습니다|로 읽었습니다|용량\(used_GB\)으로 골랐습니다", s)))
+            if in_place is None:
+                applied_places(some)
+            unread.append(vm_conditions.not_left_out(kept_in) if kept_in else "")
+            at = there_too.said.replace(" 제외", " 밖") if there_too is not None and there_too.kind else ""          # without it the 0 is read as the whole vCenter's
+            if there_too is not None:
+                unread.append(beside_them)
+                blind = f"{at}: {blind}" if at and blind else blind
+            tables = [fleet.key, *([also.key] if also is not None else [])]
+            _call().applied = _call().applied._replace(tables="+".join(tables))
+            # Of two tables only as a follow-up: the sentence itself is one of a creation period, and "꺼진 것만" after it is read as that.
+            # Not beside a pool, which that reading does not hold: "5개만" after "tmplpool 리소스 풀의 올해 만든 VM" was five of every pool (T-26).
+            of_which = not name and bool({"vm_hardware_version", "vm_resource_pool"} & set(tables)) and (len(tables) == 1 or _call().going_on or "vm_resource_pool" in tables)
+            if of_which:
+                # No table, and kept as one: "3개만" after "vmx-21 인 VM", "꺼진 것만" was three of those that are on.
+                self._keep_with_no_rows(request, *tables)
+            return refusing | self._templates_told({"used": {"source": "vsphere-sdk", "query": "+".join(tables)}} if of_which else {}, 0, [str(t.get("name") or t.get("vm") or "") for t in some], fleet.key, name_for_headline if host else at,
+                                        of, " ".join(filter(None, unread)), blind)
+        peers = rows
+        # "esx08 빼고 VM 목록": in the sentence, so that "나머지 보여줘" goes on without them too.
+        aside = vm_conditions.left_out(request) if fleet.key == "vm_placement" and not name else None
+        kept_in: List[str] = []
+        unplaced = 0
+        if aside is not None:
+            host = ""
+            places = {str(h.get(c) or "") for h in (joined or {}).values() for c in ("name", "_cluster")}
+            for one in aside.names:
+                left = [r for r in rows if not any(same_object_name(str(r.get(c) or ""), one.lower()) for c in ("name", "host", "cluster"))]
+                templates = [r for r in templates if not any(same_object_name(str(r.get(c) or ""), one.lower()) for c in ("name", "host", "cluster"))]
+                on_it = any(same_object_name(p, one.lower()) for p in places)       # a host or a cluster, with VMs or without
+                kept_in += [one] if len(left) == len(rows) and not on_it else []
+                unplaced = sum(not r.get("host") for r in left) if on_it else unplaced
+                rows = left
+            total = len(rows)
+            if len(kept_in) == len(aside.names):
+                return {"error": "not_found", "detail": f"no VM, host or cluster named {', '.join(kept_in)}"}
         if host and not name:
             # The VMs on one host: rows that carry a host column are kept
             # by it; when the sweep has no host column the filter is
             # dropped and the whole list goes out, as before.
             wanted_host = host.strip().lower()
-            if rows and any("host" in r for r in rows):
+            if (rows or templates) and any("host" in r for r in (*rows, *templates)):
                 on_host = [r for r in rows if same_object_name(str(r.get("host") or ""), wanted_host)]
                 if not on_host:
-                    known = sorted({str(r.get("host") or "") for r in rows if r.get("host")})
+                    known = sorted({str(r.get("host") or "") for r in (*rows, *templates) if r.get("host")})
                     if not any(same_object_name(h, wanted_host) for h in known):
                         return {"error": "not_found",
                                 "detail": f"no host named {host!r}",
                                 "headline": f"'{host}' 이라는 이름의 호스트가 없습니다. 이름을 확인해 주세요.",
                                 "next_step": "List the hosts to see the available names."}
-                rows = on_host
-                fulls = {str(r.get("host") or "") for r in rows}
+                rows, templates = on_host, [r for r in templates if same_object_name(str(r.get("host") or ""), wanted_host)]
+                fulls = {str(r.get("host") or "") for r in (*rows, *templates)}
                 name_for_headline = next(iter(fulls)) if len(fulls) == 1 else host
                 if skip:
                     # The folded box of a chart: the VMs drawn by name
@@ -9064,10 +13132,17 @@ class ToolService:
                 exists = (not named_rows        # a sweep that does not list names: trust it
                           or any(same_object_name(str(r.get("name")), wanted) for r in named_rows))
                 if fleet.absent_means_none and exists:
+                    if fleet.key == "vm_snapshots" and await self._snapshots_unread(name):
+                        line = f"{name} 스냅샷: vCenter 가 구성 정보를 주지 않아 있는지 없는지 알 수 없습니다(권한이나 VM 연결 상태를 확인해 주세요)."
+                        return {"status": 200, "ok": True, "data": [], "resolved_name": name, "headline": line,
+                                **({"assumed": _SHORT_ASKED.get()[1]} if (_SHORT_ASKED.get() or ("", ""))[1] else {}),
+                                "note": "Reply with `headline` only. Do not say that there is no snapshot.",
+                                "used": {"source": "vsphere-sdk", "query": fleet.key}}
                     what = {"vm_snapshots": "스냅샷"}.get(fleet.key, "해당 항목")
                     return {"status": 200, "ok": True, "data": [],
                             "resolved_name": name,
                             "headline": f"{name}에는 {what}이 없습니다.",
+                            **({"assumed": _SHORT_ASKED.get()[1]} if (_SHORT_ASKED.get() or ("", ""))[1] else {}),
                             "note": fleet.absent_note or
                                     f"{name} has none of these.",
                             "used": {"source": "vsphere-sdk",
@@ -9101,11 +13176,110 @@ class ToolService:
             if scoped is not None:
                 vmk_cluster, vmk_members = scoped
         universe = rows                          # before the refine: the Tools counts are of every VM
+        every_nic, other_nic, a_hosts = False, False, ""      # vm_guest: every NIC's address was read, and one of them had it
+        by_address = None                        # vm_guest: how many VMs the asked address alone leaves
+        if fleet.key == "vm_guest" and guest_ips_invalid(request):
+            # One of the addresses asked for is no address: nothing is looked for and no list stands in (rule 1).
+            bad = guest_ips_invalid(request)
+            return {"ok": True, "status": 200, "data": [],
+                    "headline": (f"{', '.join(repr(b) for b in bad[:3])} 은(는) IP 주소·대역이 아닙니다 — 주소를 확인해 다시 물어 "
+                                 "주세요. VM 을 찾지 않았습니다."),
+                    "note": "Reply with `headline` only. No VM was looked for.",
+                    "used": {"source": "vsphere-sdk", "query": fleet.key}}
+        if fleet.key == "vm_placement" and not headline_tail:
+            from .vim_client import _local_now
+            headline_tail = vm_age.not_applied_beside(request, _local_now())
+        if in_place is None:
+            from .vim_client import _local_now
+            dated = vm_age.read(request, _local_now()) if "vm_created" in (fleet.key, getattr(also, "key", "")) else None
+            # The first line of the creation dates' own table says itself what of a period it did not read (vm_age.line), and headline_tail the place's.
+            _call().applied = vm_period.Applied((vm_age.of_the_table(request, _local_now()) or (snapshot_ask.Asked() if fleet.key == "vm_created" else None)) if dated is not None else snapshot_ask.Asked() if headline_tail else None,
+                                                "created asc" if dated is not None and vm_age.order_of(request, _local_now()) else "created desc" if fleet.key == "vm_created" else "",
+                                                by_name="vm_name_search" in (fleet.key, getattr(also, "key", "")) and bool(name_needle(request)), place=host or place,
+                                                states=len(power_filter([{"power_state": "poweredOn"}, {"power_state": "poweredOff"}, {"power_state": "suspended"}], request)) < 3)
+            if there_too is not None:
+                _call().applied = _call().applied._replace(bounds=tuple(b.said for b in with_version.bounds), place=there_too.name or place)
         if fleet.refine:
             before_refine = rows
             # The cluster's own name is not a service word for the refine: "nsx-edge-cl01 vmk MTU" kept its TEP adapters
             # only and "ks-vsan-cl01 vmk MTU" its vSAN ones, under "<cluster> 클러스터의 호스트 N대" (review R839r2-3).
-            rows = fleet.refine(rows, re.sub(re.escape(vmk_cluster), " ", request, flags=re.I) if vmk_cluster else request)
+            if snaps is not None and snaps.vms is not None:
+                rows = snapshot_ask.pick_vms(rows, snaps.vms)
+                if not rows:
+                    return {"ok": True, "status": 200, "data": [], "headline": " ".join(x for x in (snapshot_ask.vms_line(snaps.vms, before_refine, rows, power_filter(before_refine, request)),
+                                                             snapshot_ask.not_narrowed(place) if place else "") if x),
+                            "note": "Reply with `headline` only.", "used": {"source": "vsphere-sdk", "query": "vm_snapshot_counts"}}
+            elif snaps is not None:
+                rows = snapshot_ask.pick(rows, snaps)
+                if not rows and before_refine and snaps.picks:
+                    return {"ok": True, "status": 200, "data": [], "headline": " ".join(x for x in (snapshot_ask.none_line(snaps, name, before_refine),
+                                                             snapshot_ask.not_narrowed(place) if place else "") if x),
+                            **({"resolved_name": name} if name else {}), "note": "Reply with `headline` only.",
+                            "used": {"source": "vsphere-sdk", "query": fleet.key}}
+            else:
+                if fleet.key in ("vm_hardware_version", "vm_resource_pool"):
+                    _call().of_which = says_which(fleet.key, rows, request) or fleet.key == "vm_resource_pool" and bool(vm_conditions.pools_named(request))
+                pool_templates = templates
+                empty = self._no_vm_in_the_pool(request, joined, rows, templates) if fleet.key == "vm_resource_pool" and not name else ""
+                if empty:
+                    self._keep_with_no_rows(request, fleet.key)
+                    return {"ok": True, "status": 200, "data": [], "headline": empty, "note": "Reply with `headline` only.", "used": {"source": "vsphere-sdk", "query": fleet.key}}
+                rows, templates = self._cut_with(fleet.refine, rows, templates, re.sub(re.escape(vmk_cluster), " ", request, flags=re.I) if vmk_cluster else request)
+            if fleet.key == "dvportgroup_list" and before_refine:
+                by_vlan = asked_plainly.vlan_line(before_refine, request)
+                if by_vlan and not rows:
+                    return {"ok": True, "status": 200, "data": [], "headline": by_vlan, "note": "Reply with `headline` only.", "used": {"source": "vsphere-sdk", "query": fleet.key}}
+                headline_tail = " ".join(filter(None, (headline_tail, by_vlan)))
+            if fleet.key == "host_state":
+                headline_tail = " ".join(filter(None, (headline_tail, host_state_unread(before_refine or [], request))))
+            if templates and not rows and power_filter(templates, request):
+                templates = await of_all_said(power_filter(templates, request))
+            if templates and not rows and power_filter(templates, request) and not (fleet.key == "vm_guest" and guest_ips_asked(request)):       # the addresses of the other NICs come first
+                return only_them(templates, not _call().applied.states)       # "올해 만든 꺼진 VM" of VMs that are all on: not "올해 만든 VM 은 0대"
+            if fleet.key == "vm_guest" and vm_dropped.no_address(request) and before_refine:
+                if not power_filter(rows, request):
+                    return {"ok": True, "status": 200, "data": [], "headline": f"VMware Tools 가 알려 준 IP 가 없는 VM 은 없습니다(VM {len(before_refine)}대 확인).",
+                            "note": "Reply with `headline` only.", "used": {"source": "vsphere-sdk", "query": fleet.key}}
+                headline_tail = headline_tail or vm_dropped.NO_ADDRESS_LINE
+            from .vim_client import _local_now
+            if fleet.key == "vm_created" and name and vm_age.read(request, _local_now()).ask is not None and vm_age.read(request, _local_now()).ask.picks:
+                # name=<VM> beside "작년에 만든 VM 목록": whether that one is, which was "전체 188대 중 0대".
+                period = vm_age.picked_said(vm_age.read(request, _local_now()).ask)
+                its = [r for r in before_refine if same_object_name(str(r.get("name") or ""), name.strip().lower())]
+                if len(its) == 1:
+                    one, day = str(its[0].get("name")), its[0].get("created")
+                    return {"ok": True, "status": 200, "data": [], "resolved_name": one, "note": "Reply with `headline` only.", "used": {"source": "vsphere-sdk", "query": fleet.key},
+                            "headline": f"{one} 은(는) {period}{'입니다' if its[0] in rows else '이 아닙니다'}. 생성일은 {day}입니다." if its[0].get("age_days") is not None else
+                            f"{one} 의 생성일을 알 수 없어, {period}인지 확인할 수 없습니다."}
+            if fleet.key == "vm_created" and not name and before_refine and not headline_tail:
+                from .vim_client import _local_now
+                headline_tail = vm_age.line(request if vm_scope.order(request).startswith("created") else vm_scope.without_order(request), _local_now(), before_refine, rows)
+                if not rows:
+                    return {"ok": True, "status": 200, "data": [], "headline": headline_tail, "note": "Reply with `headline` only.",
+                            "used": {"source": "vsphere-sdk", "query": fleet.key}}
+            _call().pool_noted = bool(re.search(r"'[^']*(?:풀|pool)[^']*' 은\(는\)[^.]*적용하지 않았습니다", headline_tail or "", re.I))
+            if fleet.key == "vm_guest" and guest_ips_asked(request):
+                rows, every_nic, other_nic, a_hosts = await self._with_every_address(rows, before_refine, request)
+                by_address = len(rows) if isinstance(rows, list) else None      # before anything else narrows the list
+            if fleet.key == "vm_guest" and not rows and before_refine and guest_ips_asked(request):
+                # No VM with that address is not "none": the table holds the one primary address VMware Tools
+                # reports, so a second NIC's address, a VM without Tools or one powered off is not seen (rule 1).
+                nobody = self._no_vm_with_that_address(request, before_refine, fleet.key, every_nic, a_hosts)
+                theirs = self._templates_told({}, 0, [str(t.get("name") or "") for t in templates], fleet.key).get("templates") if templates else ""
+                return dict(nobody, headline=f"{nobody['headline']} 그 주소의 {theirs}가 있습니다.") if theirs else nobody
+            if fleet.key == "vm_hardware_version" and not rows and before_refine:
+                line = vm_conditions.no_such_hardware(before_refine, request)
+                if line:
+                    return {"ok": True, "status": 200, "data": [], "headline": line, "note": "Reply with `headline` only.",
+                            "used": {"source": "vsphere-sdk", "query": fleet.key}}
+            if fleet.key == "vm_hardware_version" and rows:
+                headline_tail = " ".join(filter(None, (headline_tail, vm_conditions.hardware_not_read(before_refine or [], request)))) if there_too is not None else headline_tail or vm_conditions.hardware_not_read(before_refine or [], request)
+            if fleet.key == "vm_resource_pool":
+                headline_tail = headline_tail or vm_conditions.pools_left_out(before_refine or [], request) or self._pools_not_cut_by(request, joined, before_refine or [], pool_templates)
+            if fleet.key in ("vm_datastore", "vm_network") and not name and len(rows) == len(before_refine or ()):
+                nothing = self._nothing_on_it(fleet.key, request, joined, before_refine, raw)
+                if nothing is not None:
+                    return nothing
             if fleet.key == "login_failures" and not rows:
                 # Zero events is an answer, not an empty table: say the window
                 # and, for one account, that others' events were there (sweep F).
@@ -9174,16 +13348,44 @@ class ToolService:
         # on any sweep whose rows carry power_state, not only the Tools one
         # -- the five largest came back all powered on.
         before_power = len(rows)
-        rows = power_filter(rows, request)
+        # "IP 가 10.9.8.7 인 VM 전원 꺼줘": the order's "꺼" is no "the ones that are off" -- the VM with that address is
+        # on, and the answer was "1대 가운데 … 0대" over an empty table. It is shown, and told it is not switched (A's
+        # review of #1076, P3-3). Only where an address narrowed the list: elsewhere the answer is main's.
+        power_order = bool(fleet.key == "vm_guest" and by_address is not None and _VM_POWER_ORDER.search(request or ""))
+        whatever = False
+        if fleet.key not in ("vm_guest_os", "vm_in_place"):          # these read the power words themselves (vm_counts.powered, vm_scope.pick)
+            silent = [r for r in rows if isinstance(r, dict) and "power_state" in r and not str(r["power_state"] or "") and not str(r.get("name") or "").startswith("(")] if fleet.kind_name == "VirtualMachine" and isinstance(rows, list) and not power_order else []
+            rows = power_filter(rows, _VM_POWER_ORDER.sub(" ", request) if power_order else request)
+            if silent and not power_filter(silent, request):
+                # "47대 중 0대" of a host whose VMs did not give their power was read as none that is on (T-23).
+                no_power_line = f"전원 상태를 읽지 못한 VM {len({str(r.get('name') or r.get('vm') or '') for r in silent})}대는 넣지 않았습니다."
+                headline_tail = " ".join(filter(None, (headline_tail, no_power_line)))
+                of_templates = " ".join(filter(None, (of_templates, no_power_line)))      # the snapshots' line is written after this
+            held, templates = templates, power_filter(templates, request) if templates else []
+            whatever = bool(not templates and held and not before_power)
+            templates = templates or (held if not before_power else [])      # "켜진 VM" of a place with no VM at all, whose templates are off
+        if templates and not rows and not page_offset:
+            templates = templates if early else await of_all_said(templates)
+            if templates:
+                return only_them(templates, whatever=whatever)
         if len(rows) != before_power:
             rows = without_constant_power(rows, request, int(self.config.max_response_chars))
         matched = len(rows)
+        if fleet.key == "cluster_hosts":
+            _call().hosts_of = frozenset(str(r.get("cluster") or "") for r in rows if not is_vcenter_row(r))
         # The follow-ups of the device the storage path table marks, read from the whole matched set.
         path_next = storage_path_chips(rows) if fleet.key == "host_storage_paths" and isinstance(rows, list) else []
         # The physical-layer first line reads the full matched set, before
         # paging and compaction change the rows' shape.
         physical_line = physical_headline(fleet.key, rows, name, request,
                                           peers=peers_all, universe=universe)
+        if cluster:
+            physical_line = cluster_hosts_headline(rows, request, cluster)
+        if fleet.key == "vm_placement" and name and isinstance(rows, list) and len(rows) == 1 and host_connection.beside_a_vm(request, name):
+            on = str(rows[0].get("host") or "")
+            state = await self._host_link_state(on)
+            rows = [dict(rows[0], connection_state=state)] if state else rows
+            physical_line = host_connection.host_of_vm_line(str(rows[0].get("name") or name), on, state, request)
         if vmk_cluster and physical_line:
             physical_line = f"{vmk_cluster} 클러스터의 {physical_line}"
         elif vmk_cluster:
@@ -9235,12 +13437,25 @@ class ToolService:
 
         # 두 번째 조회를 이름으로 이어붙인다. 모델이 나머지 반쪽을 얻으러 한 번
         # 더 부르지 않아도 되게 하는 것이 목적이다.
-        joined_with = ""
+        joined_with, with_both = "", None
         if also is not None and not name:
-            merged = await self._merge_fleet(also, rows, request)
+            merged = early[0] if early else await self._merge_fleet(also, [*rows, *({**t, "_template": True} for t in templates)], request)
+            if merged:                                     # the templates with the second table's columns too, for an answer that has nothing else
+                with_both = [{k: v for k, v in r.items() if k != "_template"} for r in merged if r.get("_template")]
+                merged = [r for r in merged if not r.get("_template")]
+            if _call().empty_pool:
+                self._keep_with_no_rows(request, fleet.key, also.key)
+                return {"ok": True, "status": 200, "data": [], "headline": _call().empty_pool, "note": "Reply with `headline` only.", "used": {"source": "vsphere-sdk", "query": f"{fleet.key}+{also.key}"}}
+            templates = [t for t in templates if _call().both_hold is None or t.get("name") in _call().both_hold]
+            if merged is not None and headline_tail and any(_call().picked):
+                headline_tail = _without_what_was_picked(headline_tail)
             if merged is not None:
+                noted = "적용하지 않았습니다" in _call().pools_out and "적용하지 않았습니다" in headline_tail      # the creation dates' line has said it
+                headline_tail = " ".join(filter(None, (headline_tail, "" if noted else _call().pools_out)))
                 rows, joined_with = merged, also.key
                 matched = len(rows)
+        if in_place is None and isinstance(rows, list) and rows:
+            applied_places(rows)
 
         # "리소스 풀별로 VM이 어떻게 나뉘어 있어" is a breakdown, not a list
         # of 188 VMs. Only queries that HAVE a summary are affected; a
@@ -9251,7 +13466,8 @@ class ToolService:
             request, re.IGNORECASE))
         # The login and fault-domain first lines are the summary already; the
         # generic "전체 N대가 …에 나뉘어" counted events as 대 (sweep F).
-        summary = (fleet.summary(rows) if (wants_summary and fleet.summary
+        summary = (fleet.summary(rows) if (wants_summary and not cluster and fleet.summary
+                                           and not (snaps is not None and snaps.vms is not None)
                                            and fleet.key not in ("login_failures", "vsan_fault_domains", "vsan_cmmds"))
                    else None)
 
@@ -9260,13 +13476,32 @@ class ToolService:
         # under it, and let `matched` carry how many that was.
         filter_note = ""
         columns_now = list(rows[0]) if rows and isinstance(rows[0], dict) else []
-        for spec in (infer_threshold(request),
-                     infer_numeric_threshold(request, columns_now)):
+        guests, bounds = None, [infer_numeric_threshold(request, columns_now)]
+        templates_left_out = beside
+        if fleet.key == "vm_guest_os":                     # every bound of the list and of what refined it, not the first alone
+            about = vm_counts.guest_of(request)
+            bounds = [infer_numeric_threshold(said, vm_counts.NUMBERS) for said in (about.limits if about else ())]
+        for spec in (infer_threshold(request), *bounds) if templates else ():
+            templates = apply_threshold(enrich_rows(templates), spec)[0] if spec and templates else templates
+        for spec in (infer_threshold(request), *bounds) if in_place is None else ():
             if spec and isinstance(rows, list) and rows:
                 rows, note = apply_threshold(rows, spec)
+                applied_bound(spec)
                 if note:
                     filter_note = "; ".join(x for x in (filter_note, note) if x)
                     matched = len(rows)
+        if templates and not page_offset and isinstance(rows, list):
+            # The GPU table has a row of each host as well: of the VMs in it alone.
+            count, templates = (([r for r in some if not str(r.get("name") or r.get("vm") or "(").startswith("(")] for some in (rows, templates)))
+            told = self._templates_told({}, len(count), [str(t.get("name") or t.get("vm")) for t in templates], fleet.key)
+            if told.get("headline"):
+                templates = templates if with_both is None else within(with_both)
+                if templates:
+                    return only_them(templates)
+                told = {}
+            templates_left_out = told.get("templates_left_out", 0)
+        if fleet.key == "vm_guest_os" and isinstance(rows, list):
+            guests = vm_counts.tally(before_refine, rows, request, _within(about.limits if about else ()))
         unfiltered_tail = ""
         if fleet.key == "vm_name_search":
             # The columns exist only here: `_merge_fleet` joined the second query's (resource_pool comes from
@@ -9294,13 +13529,46 @@ class ToolService:
         # 정렬을 못 했는데 상위 몇 개만 잘라 보내면, 아무 다섯 줄이 "가장 큰
         # 다섯" 이 된다. 못 했으면 못 했다고 말하고 자르지 않는다.
         sort_note = ""
-        if sort:
+        if snaps is not None and snaps.vms is not None:
+            snap_order, sort = "count", ""                 # pick_vms has put them in it
+            headline_tail = snapshot_ask.vms_line(snaps.vms, before_refine, rows, power_filter(before_refine, request))
+        elif snaps is not None and isinstance(rows, list):
+            # The sentence's order before the model's `sort`; a sort by the age or the time is made here too, by the second and with an
+            # unknown time last (sort_rows put it first when descending).
+            snap_order = snaps.order or snapshot_ask.order_of_sort(resolve_sort_key(rows, sort)[0] or "" if sort and rows else "")
+            if snap_order:
+                rows = snapshot_ask.in_order(rows, snap_order)
+            headline_tail = " ".join(filter(None, (snapshot_ask.line(snaps, snap_order, before_refine, rows), of_templates)))
+        if snaps is not None and place:
+            headline_tail = f"{headline_tail} {snapshot_ask.not_narrowed(place)}".strip()
+        if fleet.key == "vm_created" and not name:
+            # "… 중 가장 오래된 것 3개": in that order already, and the sort guessed from the same words was the other way round.
+            from .vim_client import _local_now
+            snap_order = vm_age.order_of(request, _local_now())
+        template_order = ""
+        if fleet.key == "vm_templates" and isinstance(rows, list):
+            # "템플릿 목록", then "최신순으로 3개만": the three oldest came, by name, with no word on it (#1235 r7). Kept under "3개만", and by the next page.
+            before = str(self.turns.recall_fleet_args().get("sort") or "") if self.turns.recall_fleet() == fleet.key and not vm_conditions.asks_for_templates(request) else ""
+            sort = vm_scope.order(request) or sort or before
+            if sort.lower().startswith("created"):
+                sort = "created desc" if sort.lower().endswith("desc") else "created asc"          # the model's own "created" says no way, and the line said the other one
+                dated = sorted((r for r in rows if r.get("created")), key=lambda r: str(r["created"]), reverse=sort.endswith("desc"))
+                rows, snap_order = [*dated, *(r for r in rows if not r.get("created"))], sort
+            template_order = vm_scope.UNSORTED if not vm_scope.order(request) and vm_scope._AN_ORDER.search(request or "") or sort and not snap_order and not resolve_sort_key(rows, sort)[0] else \
+                re.sub(r"(?<=\d)대는", "개는", vm_scope.order_line(sort, [dict(r, created=r.get("created") or None) for r in rows])) if sort else ""
+        if sort and (fleet.key == "vm_vgpu" or fleet.key in ("vm_hardware_version", "vm_resource_pool") and fleet.key in [f.key for f in match_fleet_queries(request)]) and _FIRST_FEW.search(request or "") and not resolve_sort_key(rows, sort)[0]:
+            sort = ""                                      # "GPU VM 상위 3개" says no order: the first three, and it was all four
+        if sort and not snap_order:
+            if guests is not None:
+                sort = vm_counts.sort_key(sort)
             usable, columns = resolve_sort_key(rows, sort)
-            if not usable:
+            if not usable and guests is None:              # its sentence has "게스트 OS" in front, and that is a column
                 guessed, _ = infer_sort_top(request, "", top)
                 if guessed:
                     usable, columns = resolve_sort_key(rows, guessed)
             if usable:
+                if in_place is None:
+                    _call().applied = _call().applied._replace(order=usable)
                 before_sort = rows
                 rows = sort_rows(rows, usable)
                 if fleet.key == "vm_uptime" and isinstance(rows, list) and not (name and len(rows) == 1):
@@ -9331,10 +13599,14 @@ class ToolService:
                              "call them the top or bottom of anything.")
                 top = 0
 
+        if guests is not None:
+            rows = vm_counts.columns(rows, "" if sort_note else sort and usable)
+            sort = "" if sort_note else sort               # by name then, on every page
+
         # Pages have to agree with each other. Inventory order is whatever the
         # property collector felt like, so without an explicit sort the rows
         # go by name -- then "나머지" really is the rows after the ones shown.
-        if not sort and isinstance(rows, list):
+        if not sort and not snap_order and isinstance(rows, list):
             if fleet.order is not None:
                 rows = fleet.order(rows)
             elif fleet.key == "vm_created":
@@ -9345,6 +13617,8 @@ class ToolService:
                                                    str(r.get("name", "")).lower()))
             else:
                 rows = sorted(rows, key=lambda r: str(r.get("name", "")).lower())
+                if in_place is None and not _call().applied.order:
+                    _call().applied = _call().applied._replace(order="name asc")
         if page_offset and isinstance(rows, list):
             rows = rows[page_offset:]
 
@@ -9372,6 +13646,8 @@ class ToolService:
             showing = f"{limit} of {len(rows) + page_offset}"
             rows = rows[:limit]
 
+        if fleet.key == "host_uplinks" and isinstance(rows, list):
+            rows = uplinks.said(rows)            # after the first line and the counts were read off the rows
         if vmk_among is not None and isinstance(rows, list) and rows:
             # The out-of-line cell carries ❗ in the table (admin, 10-29: the MTU that is alone at 1500,
             # the /30 among /24s); after the first line, the fault-first order, the sort and the cut.
@@ -9410,13 +13686,15 @@ class ToolService:
         self.turns.remember_fleet_request(
             request, {"sort": sort, "select": select, "top": int(top or 0),
                       "also": getattr(also, "key", "") if also is not None else "",
-                      "skip": list(skip)})
+                      "skip": list(skip), **({"cluster": cluster} if cluster else {}), **({"host": name_for_headline} if host and not name else {})})
 
         table_hint = display_hint(len(rows) if isinstance(rows, list) else 0)
         extras: Dict[str, Any] = {
             "used": {"source": "vsphere-sdk",
                      "query": f"{fleet.key}+{joined_with}" if joined_with
-                              else fleet.key}}
+                              else "vm_snapshot_counts" if snaps is not None and snaps.vms is not None else fleet.key}}
+        if templates_left_out:
+            extras["templates_left_out"] = templates_left_out
         if joined_with:
             extras["joined"] = (
                 f"Two sweeps joined on VM name: {fleet.key} and {joined_with}. "
@@ -9434,9 +13712,18 @@ class ToolService:
             extras["note"] = fleet.note
         if name:
             extras["resolved_name"] = name
+        elif in_place is not None:
+            if in_place[1].name and not isinstance(in_place[1], vm_scope.Several):
+                extras["resolved_name"] = in_place[1].name
         elif host:
             extras["resolved_name"] = name_for_headline
             extras["host"] = name_for_headline
+        short = _SHORT_ASKED.get()
+        if short and name:
+            if short[1]:
+                extras["assumed"] = short[1]
+            if fleet.key == "vm_snapshots":
+                extras["headline"] = f"{name} 스냅샷: {matched}개."
         if summary is not None:
             extras["summary"] = summary
         if sampled:
@@ -9454,10 +13741,30 @@ class ToolService:
                     extras.pop("summary", None)
                     extras["note"] = "paste `table` as-is; it is the whole answer."
                     rows = []
+        if sampled and snaps is not None:
+            # "스냅샷 몇 개야?" was answered "VM 5대를 표시합니다.": the size of the sample, and of VMs.
+            extras["headline"] = (f"스냅샷 {matched}개(VM {summary['vms_with_snapshots']}대)입니다."
+                                  + (" 표는 그 일부입니다." if matched > 5 else ""))
+        if fleet.key == "vm_guest" and matched != total and by_address is not None and guest_ips_asked(request):
+            # What the list was narrowed by, for the first line (korean_headline). When something else narrowed it
+            # too ("꺼진 VM 중 IP 10.9.0.0/24 대역": 30 in the block, 10 of them off) both numbers are said -- the
+            # address-only wording called the 10 "the VMs in the block" (#1076 review r5).
+            which = "주소" if other_nic else "대표 주소"
+            extras["matched_by"] = (f"게스트 {which}가 {guest_ips_said(request)} VM" if matched == by_address else
+                                    f"게스트 {which}가 {guest_ips_said(request)} VM {by_address}대 가운데 문장의 다른 조건에도 맞는 VM")
+        if power_order:
+            extras["refused_order"] = _READ_ONLY_VM_POWER
+        elif order_refused(request):
+            # Set before the fit, so the line is measured with the table it heads (#953 C-18).
+            extras["refused_order"] = order_refused(request, vm=fleet.key.startswith("vm_"))
         if matched != total and not (name and physical_line):
             # "8 of 34" over a named host's uplinks reads as a shortfall and
             # the model led with it instead of the headline (2026-10-16).
             extras["matched"] = f"{matched} of {total}"
+        if cluster:
+            # Said also where it is every host here: the gateway offers a whole list of the other vCenters too, and "ks-vcs8 ks-mgmt-cl01 호스트 목록" is of a cluster that
+            # one has not (159, 12-27).
+            extras["matched"] = f"{matched} of {everywhere}"
         if "headline" not in extras and physical_line:
             extras["headline"] = physical_line
             # 157: Gemma rewrote the vmk headline as "마스크는 255.255.255.0
@@ -9517,6 +13824,8 @@ class ToolService:
                      if _ASKS_SUBNET.search(request or "")
                      else ["host", "vmk", "portgroup", "mtu", "ip", "vds_mtu", "services"])
             preferred = [c for c in first if c in columns] + [c for c in columns if c not in first]
+        elif fleet.key == "host_uplinks" and not asked_columns:
+            preferred = uplinks.columns(request, columns)
         elif not asked_columns and (fleet.key in _SWEEP_FIRST_COLUMNS
                                     if fleet.key != "vm_tools" else (_TOOLS_VERSION_ASK.search(request or "")
                                                                          or low_tools_sentence(request))):
@@ -9526,14 +13835,21 @@ class ToolService:
             first = _SWEEP_FIRST_COLUMNS[fleet.key]
             preferred = [c for c in first if c in columns] + [c for c in columns if c not in first]
 
+        elif snaps is not None and snaps.vms is None and not asked_columns and (snap_order or snaps.picks):
+            # Whose snapshot and when it was made are the answer: "스냅샷 오래된 순으로" kept the snapshot's name and shed the VM under a cap of 2000.
+            preferred = [c for c in ("vm", "created", "snapshot", "age_days") if c in columns] + [
+                c for c in columns if c not in ("vm", "created", "snapshot", "age_days")]
+
         # Adapters and uplinks are counted, not hosts: "나머지 15대" read as
         # fifteen hosts (QA on #25). Events and fault domains are 건/개.
         # 클러스터·분산 스위치·분산 포트그룹도 대가 아니라 개다 -- 159 에서 포트그룹 33개 중
         # 15개를 보이고 "나머지 14대는" 이라고 나갔다(2026-11-03).
         # Clusters, distributed switches and port groups are 개, not 대 (159: "나머지 14대").
         unit = ("개" if fleet.key in ("host_vmk", "host_uplinks", "vsan_fault_domains",
-                                      "clusters", "dvs_list", "dvportgroup_list", "host_storage_paths")
+                                      "clusters", "dvs_list", "dvportgroup_list", "host_storage_paths", "vm_snapshots")
                 else "건" if fleet.key == "login_failures" else "대")
+        if snaps is not None and snaps.vms is not None:
+            unit = "대"
         if fleet.key == "host_pnics":
             unit = "개"                          # vmnics are counted, like uplinks
 
@@ -9544,9 +13860,24 @@ class ToolService:
                 # Room for host and status alone: the status cell says which vmnic.
                 result = self._fit(pnic_health.with_nic_in_status(rows), assemble, budget=budget, prefer_rows=True,
                                    preferred=preferred, as_table=True)
+            if fleet.key == "host_uplinks" and not asked_columns and not uplinks.keeps(suggest.columns_of(result.get("data")), rows):
+                result = self._fit(uplinks.in_two(rows, request), assemble, budget=budget, prefer_rows=True,
+                                   preferred=list(uplinks.IN_TWO), as_table=True)
             # SDK 전수 조회 답에도 이어 물을 것을 붙인다. REST 경로만 붙이고
             # 있어서 Tools 상태·스냅샷 목록에는 제안이 없었다.
             self._offer_next(request, result, cap)
+            if fleet.key == "vm_guest" and _OFF_CHIP in (result.get("next") or []) and guest_ips_asked(request):
+                suggest.own_next(result, _guest_block_chips(request, result["next"]), cap, wire_len)
+            if guests is not None:
+                result["headline"] = vm_counts.guest_line(guests, matched, row_count(result.get("data")), page_offset,
+                                                          terse=cap < 1200) + (f" {vm_counts.UNSORTED}" if sort_note and matched else "")
+                if not page_offset and vm_counts.unread_condition(request, bool(sort_note)):
+                    result["headline"] += f" {vm_counts.UNREAD_REST}"
+                if suggest.wants_korean(request) and cap >= 1200:
+                    suggest.own_next(result, [f"{vm_counts.phrase(guests.ask._replace(power='off'))} 보여줘"]
+                                     if matched and not guests.ask.power else ["VM 목록 보여줘"], cap, wire_len)
+            if snaps is not None and not page_offset and snapshot_ask.either_way(request, snaps):
+                suggest.own_next(result, snapshot_ask.either_way(request, snaps), cap, wire_len)
             if pnic_next:
                 suggest.own_next(result, pnic_next, cap, wire_len)
             if uptime_next:
@@ -9555,6 +13886,11 @@ class ToolService:
             if unfiltered_tail:
                 result["headline"] = (str(result.get("headline") or korean_headline(result) or "").rstrip()
                                       + unfiltered_tail)
+            if in_place is not None and in_place[1].name:
+                line = str(result.get("headline") or korean_headline(result) or "").replace("전체 ", "", 1)
+                result["headline"] = f"{in_place[1].said}의 VM {total}대 — {line}"
+            if headline_tail:
+                result["headline"] = f"{str(result.get('headline') or korean_headline(result) or '').rstrip()} {headline_tail}"
             if host and not name and not sampled:
                 # The list is one host's: say so first, or "전체 47대" reads as
                 # the whole inventory (2026-10-20).
@@ -9562,6 +13898,12 @@ class ToolService:
                 what = f"접힌 VM {total}대 (구성도에 그린 {len(skip)}대 제외)" if skip else f"VM {total}대"
                 result["headline"] = (f"{name_for_headline} 의 {what} — " + line.replace("전체 ", "", 1)
                                       if line else f"{name_for_headline} 의 {what}.")
+            if aside is not None:
+                line = str(result.get("headline") or korean_headline(result) or "")
+                gone = ", ".join(n for n in aside.names if n not in kept_in)
+                result["headline"] = " ".join(filter(None, (f"{gone} 제외 VM {total}대 — " + line.replace("전체 ", "", 1) if line and total else f"{gone} 제외 VM {total}대.",
+                                                            f"호스트를 읽지 못한 VM {unplaced}대가 들어 있습니다." if unplaced else "",
+                                                            vm_conditions.not_left_out(kept_in) if kept_in else "")))
             if path_next:
                 suggest.own_next(result, path_next, cap, wire_len)
             delivered = page_offset + row_count(result.get("data"))
@@ -9571,6 +13913,9 @@ class ToolService:
             # it was handed ("17 of 20" against "17 of 32", QA on #25).
             if result.get("showing") and not top:
                 result["showing"] = f"{delivered} of {matched}"
+            elif result.get("showing") and fleet.key == "host_uplinks" and row_count(result.get("data")) < int(top):
+                # "업링크 20개 보여줘": twenty were asked for, and the cap left fewer.
+                result["showing"] = f"{row_count(result.get('data'))} of {matched}"
             data = result.get("data")
             if isinstance(data, dict) and isinstance(data.get("_note"), str) and not sampled:
                 here = row_count(data)
@@ -9581,7 +13926,11 @@ class ToolService:
                 # to the fit, "20" with 24 adapters (QA2 on #25).
                 if "_total_items" in data:
                     data["_total_items"] = matched - page_offset
-            if fleet.key == "vm_tools" and physical_line and not sampled and matched > delivered:
+            if fleet.key == "vm_templates" and physical_line:
+                # The rows of a later page by their place in the list, which "17번 VM 상세" is read by.
+                result["headline"] = " ".join(filter(None, (f"VM 템플릿 {matched}개 중 {page_offset + 1}~{delivered}번째를 표시합니다." if page_offset else
+                                                            f"{physical_line} 그중 {delivered}개를 표시합니다." if matched > delivered else physical_line, template_order)))
+            elif fleet.key == "vm_tools" and physical_line and not sampled and matched > delivered:
                 # The counted first line (sweep C) keeps the generic line's "그중 N대":
                 # the reader must see the table is a page, not the 59.
                 result["headline"] = f"{physical_line} 그중 {delivered}대를 표시합니다."
@@ -9605,6 +13954,24 @@ class ToolService:
             if wire_len(done) > cap and done.get("note"):
                 # The cut note pushed it over: fit again with room for it.
                 done, shown_now = finish(cap - len(done["note"]) - 24)
+            if fleet.key in ("vm_guest", "vm_guest_os", "vm_snapshots", "vm_in_place") and (in_place is not None or guests is not None or headline_tail or guest_ips_asked(request)
+                                            or not getattr(self.config, "lean_tools", False)):
+                # The chips (_offer_next, own_next), the cut note and the first line (korean_headline, added by
+                # slim_result) are written after the fit and were never all in its budget: "IP 10.0.0.0/24 대역 VM 게스트"
+                # went 10~35 characters over at 1200~1900, a block narrowed by power at 1200~2400 (#1141 QA R4). Fit
+                # again with what they took. The plain guest list ("VM 게스트 IP 목록", #953 C-16) went over only as the
+                # full server sends it, unslimmed. The lean server's fit leaves room for the first line and slim_result
+                # drops the hints, so its finished answer never went over and a refit only cost it rows (7 -> 3 at 1000,
+                # #1153 QA P3-2): there the plain list keeps main's fit. So does every other fleet answer.
+                # The fit keeps its own slack, so a budget only `over` smaller can choose the same table again: step by
+                # at least a row's width (~48 characters), at most eight times.
+                budget = cap
+                for _ in range(8):
+                    over = wire_len(dict(done, headline=done.get("headline") or korean_headline(done))) - cap
+                    if over <= 0 or budget <= 300:
+                        break
+                    budget = max(300, budget - max(over + 16, 48))
+                    done, shown_now = finish(budget)
             return done, shown_now
 
         result, delivered = fitted()

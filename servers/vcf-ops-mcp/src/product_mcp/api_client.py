@@ -1156,7 +1156,10 @@ def sort_rows(payload: Any, spec: str) -> Any:
 
     if not any(isinstance(i, dict) and key in i for i in payload):
         return payload          # unknown field: leave the order alone
-    return sorted(payload, key=sortable, reverse=descending)
+    # A row without the value goes last either way: reversed with the rest it led the list, and "the five largest" were rows nothing was read of.
+    # 값이 없는 줄은 큰 순에서도 맨 뒤: 함께 뒤집으면 읽지 못한 줄이 "가장 큰" 자리에 왔다.
+    return (sorted((i for i in payload if not sortable(i)[0]), key=sortable, reverse=descending)
+            + [i for i in payload if sortable(i)[0]])
 
 
 # 모델이 부르는 정렬 이름과 이 서버가 실제로 내보내는 열 이름은 다르다.

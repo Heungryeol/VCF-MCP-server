@@ -645,7 +645,10 @@ class TestTheAnswerIsTheUsers(TI.EstateCase):
         self.assertIsNotNone(rows["right"])
         self.assertEqual((rows["read"]["tool"], rows["read"]["product"]), (rows["right"]["tool"], rows["right"]["product"]))
         self.assertEqual(rows["read"]["chips"], rows["right"]["chips"])
-        self.assertIsNone(rows["asked"])                                # a question is not an answer: nothing recorded
+        # The question is what the user saw last: a row, of no product (#1025, the admin's decision of 12-22; before it
+        # nothing was recorded). What follows it: test_name_ask_1025.
+        self.assertEqual((rows["asked"]["tool"], rows["asked"]["product"], rows["asked"]["chips"]),
+                         ("ops_query", None, [f"{SDDC} {ISSUES}"]))
 
 
 if __name__ == "__main__":

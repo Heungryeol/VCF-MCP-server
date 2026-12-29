@@ -13,6 +13,9 @@ from dataclasses import dataclass, field
 from typing import Any, List, Optional
 
 
+# The lowest VC_MAX_RESPONSE_CHARS every answer is known to keep. A table never gives up its last row, the line above it or the way to
+# the rest (ToolService._fit, no less than 300 characters of data), and the three alone are up to 984 characters in the demo.
+LEAST_RESPONSE_CHARS = 1_000
 _HOSTNAME = re.compile(r"^[A-Za-z0-9._\-\[\]:]+$")
 
 
@@ -97,6 +100,33 @@ def _int(name: str, default: int) -> int:
     except ValueError:
         return default
 
+# 글자 상한은 "기준 모델 길이"(기본 16384 토큰, 지금 16K 판)의 값으로 적고, vLLM --max-model-len 이 바뀌면(BRCM_MAX_MODEL_LEN)
+# 읽는 곳에서 그 비율만큼 곱한다 -- 28개 상한을 손으로 고치지 않게(#990, 관리자 결정 12-09 A 안). 값이 없거나 기준과 같으면
+# 배율 1 이라 지금 설정 그대로다. 배율은 1~8 로 자른다 -- 키우기만 한다(작은 모델은 profile 4k 가 맡는다; 0.25 까지 줄이게 두었더니
+# Ops 상한 375 에서 답 16개 중 10개가 상한을 넘었고, 4k profile 값에 4096 을 넣으면 두 번 줄어 모든 상한이 300 이 됐다 -- R999 P2-1).
+# 0·음수(꺼짐·"기본 사용" 표시)는 곱하지 않는다. 같은 규칙의 사본이 제품마다·게이트웨이에 있다(제품은 서로 import 하지 않는다).
+# Character caps are written for the base model length (16384 tokens by default, today's 16K build) and multiplied where
+# read when vLLM's --max-model-len changes (BRCM_MAX_MODEL_LEN), so 28 caps are not edited by hand (#990, decision A).
+# Unset or equal to the base: factor 1, today's values byte for byte. The factor is clipped to 1-8 -- it only grows
+# (small models are the 4k profile's job: shrinking to 0.25 left Ops at 375 with 10 of 16 answers over it, and 4096 on
+# top of the 4k profile values shrank twice, every cap 300 -- R999 P2-1). Zero or negative is not multiplied.
+def _model_scale() -> float:
+    try:
+        top = int(os.getenv("BRCM_MAX_MODEL_LEN", "") or 0)
+        base = int(os.getenv("BRCM_BASE_MODEL_LEN", "") or 16384)
+    except ValueError:
+        return 1.0
+    if top <= 0 or base <= 0:
+        return 1.0
+    return min(8.0, max(1.0, top / base))
+
+
+def _scaled(value: int) -> int:
+    f = _model_scale()
+    if value <= 0 or f == 1.0:
+        return value
+    return int(round(value * f))
+
 
 def _list(name: str) -> List[str]:
     """Read a comma-separated environment variable.
@@ -169,6 +199,9 @@ class Config:
     turn_memory: str = "session"
     turn_memory_ttl: float = 600.0
     turn_memory_header: str = ""   # 플랫폼이 쓰는 대화 헤더를 알면 지정
+    # 게이트웨이의 맥락 상자(turn_memory.ContextBox)에서 이 기억이 어느 vCenter 것인지: "" = 기본, 사본은 도메인 이름 (W-779).
+    # 내부용: fleet.py 가 사본을 지을 때 넣는다. 운영자가 환경 파일에 넣지 말 것(마운트된 vCenter 가 사본처럼 적힌다).
+    turn_memory_target: str = ""
     # "vSphere 구성도 그려줘": mermaid = a ```mermaid chart (the Open WebUI
     # draws it), text = the same tree in box-drawing characters (the PAIS
     # Playground shows mermaid as source), off = the hosts-per-cluster table.
@@ -276,7 +309,7 @@ class Config:
             require_confirm=_bool("VC_REQUIRE_CONFIRM", True),
             denied_path_patterns=_list("VC_DENY_PATHS"),
             allowed_path_patterns=_list("VC_ALLOW_PATHS"),
-            max_response_chars=_int("VC_MAX_RESPONSE_CHARS", 2_800),
+            max_response_chars=_scaled(_int("VC_MAX_RESPONSE_CHARS", 2_800)),
             max_search_results=_int("VC_MAX_SEARCH_RESULTS", 25),
             max_schema_depth=_int("VC_MAX_SCHEMA_DEPTH", 4),
             simple_schema=_bool("MCP_SIMPLE_SCHEMA", True),
@@ -287,6 +320,7 @@ class Config:
             turn_memory_ttl=float(os.getenv("VC_TURN_MEMORY_TTL", "600") or 600),
             topology_chart=_chart_mode(os.getenv("VC_TOPOLOGY_CHART", "")),
             turn_memory_header=os.getenv("VC_TURN_MEMORY_HEADER", ""),
+            turn_memory_target=os.getenv("VC_TURN_MEMORY_TARGET", ""),
             object_profile=_bool("VC_OBJECT_PROFILE", True),
             readable_units=_bool("VC_READABLE_UNITS", True),
             lean_tools=_bool("MCP_LEAN_TOOLS", False),
@@ -298,15 +332,27 @@ class Config:
             kb_mode=_kb_mode(os.getenv("VC_KB_MODE", "")),
             handoff_dir=_handoff_dir(),
             kb_min_score=float(os.getenv("VC_KB_MIN_SCORE", "12") or 12),
-            kb_excerpt_chars=_int("VC_KB_EXCERPT_CHARS", 450),
-            kb_response_chars=_int("VC_KB_RESPONSE_CHARS", 0),
+            kb_excerpt_chars=_scaled(_int("VC_KB_EXCERPT_CHARS", 450)),
+            kb_response_chars=_scaled(_int("VC_KB_RESPONSE_CHARS", 0)),
             next_in_note=_bool("VC_NEXT_IN_NOTE", True),
             starter_chips=_bool("VC_STARTER_CHIPS", True),
             kb_translate=os.getenv("VC_KB_TRANSLATE", "kb"),
             kb_passages=_int("VC_KB_PASSAGES", 1),
-            session_warn_chars=_int("VC_SESSION_WARN_CHARS", 6_000),
+            session_warn_chars=_scaled(_int("VC_SESSION_WARN_CHARS", 6_000)),
             session_warn_turns=_int("VC_SESSION_WARN_TURNS", 4),
         )
+
+    def small_cap(self) -> str:
+        """What to tell the operator about a VC_MAX_RESPONSE_CHARS under LEAST_RESPONSE_CHARS, "" at that or above (#953 C-17).
+
+        A word and no more: the value is used as it is set, and it is no configuration error (validate). Read after
+        BRCM_MAX_MODEL_LEN has scaled it. The server says it at startup, `brcm-setup check` under vCenter's line.
+        """
+        if self.max_response_chars >= LEAST_RESPONSE_CHARS:
+            return ""
+        return (f"VC_MAX_RESPONSE_CHARS is {self.max_response_chars}, under {LEAST_RESPONSE_CHARS}: a table keeps one row, the line above it "
+                f"and the way to the rest, so some answers are longer than that (up to about {LEAST_RESPONSE_CHARS}). The value is used "
+                f"as set; {LEAST_RESPONSE_CHARS} or more is recommended.")
 
     def validate(self) -> List[str]:
         """Check the settings that would otherwise fail only at runtime.

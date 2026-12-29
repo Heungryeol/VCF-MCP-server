@@ -11,10 +11,11 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from logs_mcp.config import Config                                          # noqa: E402
-from logs_mcp.service import (DATA_NOTE, KB_MARK, LOG_MARK, SMALL_CAP,       # noqa: E402
+from logs_mcp.service import (DATA_NOTE, KB_MARK, LOG_MARK, LogRead, SMALL_CAP,       # noqa: E402
                               baseline_sentence, window_label, wire_len)
-from test_logs import ALERTS, FakeClient, LINES, MIN, line, run, service   # noqa: E402
+from test_logs import ALERTS, FakeClient, LINES, MIN, NOW, R, RESOURCES, line, run, service   # noqa: E402
 
+VM = "423c8ee7aa11bb22cc33dd44ee55ff6"
 Q = "지난 1시간 esx08 로그에 오류 있어?"
 
 
@@ -108,6 +109,26 @@ class TestBaselineInAnswers(unittest.TestCase):
         out = run(service(client, cap=SMALL_CAP - 1).query(Q))
         self.assertNotIn("직전", out["reply"])
         self.assertLessEqual(wire_len(out), SMALL_CAP - 1)
+
+    def test_a_part_of_the_lines_is_not_set_against_the_whole_store(self):
+        # 158, 12-28: kube-system's 1,734 candidates kept here stood against every host's 2,237,850 of the day before.
+        now_lines = [line(f"{VM}{i % 2}", f'stderr F E1228 leaderelection.go: error failed lease lock="kube-system/a{i}"', 5 + i)
+                     for i in range(4)]
+        then = [line("esx09.rainbow.lab", f"hostd: failed task {i}", 1445 + i) for i in range(40)]
+        out = run(service(FakeClient(lines=now_lines + then, resources=RESOURCES + [R("ns", "kube-system", "KubernetesNamespace")]),
+                          cap=2800).query("kube-system 로그 오류", "kube-system"))
+        self.assertIn("본문에 'kube-system' 가 든 쿠버네티스 줄의 오류 후보만 읽음", out["reply"])
+        self.assertIn("오류 후보 4줄", out["reply"])
+        self.assertNotIn("직전", out["reply"])
+        self.assertNotIn("평소", out["reply"])
+
+    def test_a_sample_whose_count_failed_is_not_compared(self):
+        # _lines sets candidates to 0 when the capped read's own count failed: 1,901 lines read are no count of the hour.
+        then = [line("esx08.rainbow.lab", f"hostd: task failed before {i}", 61 + i) for i in range(30)]
+        svc, sample = service(FakeClient(lines=then)), [(NOW, "esx08.rainbow.lab", "hostd: task failed")]
+        for candidates, said in ((0, ""), (90, "최근 1시간 90건, 직전 1시간 30건(3배)")):
+            got = LogRead(total=100, lines=sample, capped=True, candidates=candidates)
+            self.assertEqual(run(svc._baseline(NOW - 60 * MIN, NOW, ["esx08"], got, "지난 1시간")), said)
 
     def test_incident_compares_the_alert_window_with_the_one_before(self):
         client = FakeClient(alerts=ALERTS)

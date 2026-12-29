@@ -132,7 +132,7 @@ class TestPressure(unittest.TestCase):
             request="여유 공간이 5% 미만인 데이터스토어에 할당된 VM 목록"))
         self.assertTrue(out["ok"], out)
         self.assertEqual(out["data"]["datastores"], [])
-        self.assertIn("5% free", out["note"])
+        self.assertIn("여유 공간이 5% 미만인 데이터스토어가 없어", out["headline"])
 
     def test_it_fits_the_cap(self):
         svc, _ = service(cap=2800)

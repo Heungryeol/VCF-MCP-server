@@ -73,9 +73,10 @@ def solution_query(last_request: str) -> str:
     return f"{text} 해결 방법 troubleshooting".strip()
 
 
-# "상위 5개", "top 5", "가장 큰 VM 3대": the count the user asked for.
+# "상위 5개", "top 5", "가장 큰 VM 3대": the count the user asked for. Not the digits of an address -- "IP 10.0.0.0/24 대역
+# … 이름순 상위 5개" said "상위 24대를 요청하셨지만" (#1077): no digit, "." or "/" right before, and 대 not the start of 대역.
 _TOP_ASK = re.compile(
-    r"(?:상위|하위|top|bottom)\s*(\d{1,3})|(\d{1,3})\s*(?:개|대|건|곳)(?!\s*(?:이상|이하|초과|미만|넘))",
+    r"(?:상위|하위|top|bottom)\s*(\d{1,3})|(?<![0-9./])(\d{1,3})\s*(?:개|대(?!역)|건|곳)(?!\s*(?:이상|이하|초과|미만|넘))",
     re.IGNORECASE)
 _SUPERLATIVE = re.compile(r"상위|하위|top\b|bottom\b|가장|제일|최대|최소|largest|biggest|most|highest|smallest|lowest",
                           re.IGNORECASE)
@@ -106,7 +107,12 @@ def note_short_top(result: dict, request: str, rows: int) -> None:
         return
     head = str(result.get("headline") or "")
     unit = "대" if ("대" in head or re.search(r"호스트|host|vm|머신|서버|엣지|노드|edge|node", request or "", re.I)) else "개"
-    tail = f" 상위 {top}{unit}를 요청하셨지만 전체가 {rows}{unit}뿐이라 모두 표시했습니다."
+    # "7 of 188" that fitted the answer are not all there are: "전체가 7대뿐" was said of 188.
+    counts = [int(m.group(n)) for key, n in (("matched", 1), ("showing", 2)) for m in [re.match(r"(\d+) of (\d+)", str(result.get(key) or ""))] if m]
+    if counts and counts[0] > rows:
+        tail = f" 상위 {top}{unit}를 요청하셨지만 응답 크기 때문에 {rows}{unit}만 표시했습니다. \"나머지 보여줘\" 로 이어서 볼 수 있습니다."
+    else:
+        tail = f" 상위 {top}{unit}를 요청하셨지만 전체가 {rows}{unit}뿐이라 모두 표시했습니다."
     if tail.strip() in head:
         return
     result["headline"] = (head.rstrip() + tail).strip()

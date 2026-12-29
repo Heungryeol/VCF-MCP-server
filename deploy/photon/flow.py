@@ -19,6 +19,7 @@ came back) and the answer the user saw, then flags what went wrong:
   ERROR        the tool answered with an error / no route
   ZERO_LINES   a log answer with 0 lines (often an object that sends no logs)
   EMPTY        the user saw no answer
+  UNREAD       (--webui) the saved chat could not be read: nothing above was judged
 
 Calls come from the gateway's flow log (BRCM_FLOW_LOG, default
 /var/lib/brcm-mcp/flow.jsonl): question, route and answer. For a chat older
@@ -31,12 +32,14 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import http.client
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+import urllib.error
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -130,7 +133,8 @@ def fetch_chat(base: str, key: str, chat: str, insecure: bool) -> Dict[str, Any]
     ctx = ssl._create_unverified_context() if insecure else None
     req = urllib.request.Request(f"{base.rstrip('/')}/api/v1/chats/{urllib.parse.quote(chat_id)}",
                                  headers={"Authorization": f"Bearer {key}"})
-    with urllib.request.urlopen(req, timeout=60, context=ctx) as r:
+    from ask import open_url                 # the key must not follow a redirect to another host
+    with open_url(req, 60, ctx) as r:
         return json.loads(r.read().decode("utf-8", "replace"))
 
 
@@ -475,7 +479,23 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.webui:
         if not (args.key and args.chat_id):
             p.error("--webui needs --key and --chat")
-        fetched = fetch_chat(args.webui, args.key, args.chat_id, args.insecure)
+        from ask import BAD_KEY, bad_key, chat_unread, moved
+        if bad_key(args.key):
+            p.error(BAD_KEY)
+        # Said as a flag lab159 collects: a chat that could not be read has no NO_CALL either, and silence would
+        # read as "the tool was called".
+        try:
+            fetched = fetch_chat(args.webui, args.key, args.chat_id, args.insecure)
+            why = chat_unread(fetched)
+        except urllib.error.HTTPError as exc:
+            why = f"HTTP {exc.code}{moved(exc.code)}"
+        except (ValueError, RecursionError):
+            why = "JSON 아님(이 Open WebUI 판에 없는 경로일 수 있음)"
+        except (OSError, http.client.HTTPException) as exc:
+            why = f"연결 실패({type(exc).__name__})"
+        if why:
+            print(f"UNREAD: 저장된 채팅을 읽지 못함 -- {why}")
+            return 1
         turns, saved = turns_from_chat(fetched), chat_end(fetched)
     elif args.chat:
         with open(args.chat, encoding="utf-8", errors="replace") as fh:

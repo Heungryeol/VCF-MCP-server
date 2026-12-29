@@ -374,5 +374,17 @@ class TestReviewOn51(unittest.TestCase):
             self.assertEqual(vim_client._local_tz().utcoffset(None), dt.timedelta(hours=9))
 
 
+
+class TestTheDayItRunsOut(unittest.TestCase):
+    """2026-12-15: the lab's evaluation licence ran out that day and the row said "0일 남음"."""
+
+    def test_today_is_said_as_today(self):
+        import datetime as dt
+        from vcenter_mcp.tools import _license_expiry
+        today = dt.date(2026, 12, 15)
+        self.assertEqual(_license_expiry("2026-12-15", today), ("2026-12-15 (오늘 만료)", 0))
+        self.assertEqual(_license_expiry("2026-12-16", today), ("2026-12-16 (1일 남음)", 1))
+        self.assertEqual(_license_expiry("2026-12-14", today), ("2026-12-14 (만료됨, 1일 지남)", -1))
+
 if __name__ == "__main__":
     unittest.main()

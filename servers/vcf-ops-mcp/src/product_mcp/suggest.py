@@ -264,7 +264,12 @@ PAD = ("critical24", "runway", "priority", "alert_week", "rightsizing", "idle")
 
 def _core(text: str) -> str:
     """비교용: 괄호 영어를 떼고, 공백·물음표·흔한 꼬리("는?", "알려줘")를 뺀 한국어."""
-    ko = re.sub(r"\s*\([^)]*\)\s*$", "", text or "").lower()
+    # 공백을 먼저 하나로 줄인다 -- 끝에 붙는 `\s*…$` 꼴은 공백 덩어리의 자리마다 끝까지 훑어 제곱 시간이라, 공백 1,600칸
+    # 문장에 칩 후보 수(약 150)만큼 불려 한 요청이 수십~수백 초 걸렸다(#1004 4회차 QA). 결과는 공백을 모두 지우므로 같다.
+    # Whitespace runs are squeezed first: the trailing `\s*…$` patterns are quadratic over a run, and with ~150 chip
+    # candidates a 1,600-space request took minutes. All whitespace is removed at the end, so the result is the same.
+    text = " ".join((text or "").split())
+    ko = re.sub(r"\s*\([^)]*\)\s*$", "", text).lower()
     ko = re.sub(r"(?:은|는|이|가)?\s*\??\s*$|알려\s*줘|보여\s*줘", "", ko)
     return re.sub(r"[\s?.!]", "", ko)
 

@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import glob
 import html
+import http.client
 import os
 import json
 import re
@@ -97,6 +98,68 @@ class Mcp:
             return {"reply": joined}
 
 
+# Where Open WebUI answers its follow-up task (the chips under an answer). Up to 0.13 it is under /api/v1/tasks; 0.14 moved
+# the background generations (titles, follow-ups, tags) under /api/v1/system_model and made /api/v1/tasks a to-do list,
+# so the old path is a 404 there (open-webui 0.14.3 main.py and routers/system_model.py, #1142). The first that answers
+# is kept for the rest of the run.
+FOLLOW_UP_PATHS = ("/api/v1/tasks/follow_up/completions", "/api/v1/system_model/follow_up/completions")
+
+
+class NotJson(ValueError):
+    """Open WebUI answers a GET it has no route for with its own web page and a 200, so a path that moved in a newer
+    version shows up as HTML, not as a 404 (SPAStaticFiles in its main.py, 0.10.2 and 0.14.3)."""
+
+
+def bad_key(key: str) -> bool:
+    """A character no HTTP header takes. http.client refuses it by raising the header's value -- the key -- and that
+    message would go to the screen and the answer file."""
+    return re.search(r"[^\x20-\x7e]", key or "") is not None
+
+
+BAD_KEY = "the Open WebUI key holds a line break or a non-ASCII letter; copy it again (not shown here)"
+
+
+class SameHost(urllib.request.HTTPRedirectHandler):
+    """urllib repeats the Authorization header to wherever a redirect points, so the key would go to a login page's
+    host. A redirect is followed on the same host only: the same port, or the http -> https step a proxy adds."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old, new = urllib.parse.urlsplit(req.full_url), urllib.parse.urlsplit(newurl)
+        port = {"http": 80, "https": 443}
+        same = (old.scheme, old.port or port.get(old.scheme)) == (new.scheme, new.port or port.get(new.scheme))
+        upgraded = old.scheme == "http" and new.scheme == "https" and (new.port or 443) == 443
+        if old.hostname != new.hostname or not (same or upgraded):
+            return None                 # reported as the redirect's own status
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def moved(code: int) -> str:
+    """What to do about a redirect SameHost did not follow."""
+    return " -- 다른 주소로 넘김: Open WebUI 주소(BRCM_WEBUI)에 최종 주소를 적을 것" if 300 <= code < 400 else ""
+
+
+def open_url(req: urllib.request.Request, timeout: float, context: Optional[ssl.SSLContext] = None):
+    handlers = [SameHost()] + ([urllib.request.HTTPSHandler(context=context)] if context else [])
+    return urllib.request.build_opener(*handlers).open(req, timeout=timeout)
+
+
+def chat_unread(got: Any) -> str:
+    """Why a saved chat cannot be read, or "" when it has the shape _answer reads."""
+    if not isinstance(got, dict):
+        return "응답이 채팅 객체가 아님"
+    chat = got.get("chat")
+    if not isinstance(chat, dict):
+        return "chat 칸 없음"
+    history = chat.get("history")
+    messages = history.get("messages") if isinstance(history, dict) else None
+    flat = chat.get("messages")
+    if messages is not None and not isinstance(messages, dict):
+        return "history.messages 모양이 다름"
+    if not messages and not (isinstance(flat, list) and flat):
+        return "메시지 없음(history.messages·messages)"
+    return ""
+
+
 class WebUI:
     """One Open WebUI chat per question, saved where the UI shows it."""
 
@@ -108,15 +171,25 @@ class WebUI:
         self.tool_ids = tool_ids
         self.last_debug = ""
         self.last_chat = ""
+        self.follow_up_paths = list(FOLLOW_UP_PATHS)
+        # Why the last follow_ups() returned None. None alone reads as "no chips" to lab159, and a "#next!" (a chip
+        # must not be offered) then passed on a 401 or a disabled task (#1145 QA F2): the file has to say "not read".
+        self.chips_unread = ""
+        self.delete_failed: Dict[str, int] = {}     # why a delete did not happen -> how many chats
 
     def _req(self, method: str, path: str, body: Optional[dict] = None):
         data = json.dumps(body).encode() if body is not None else None
-        return urllib.request.urlopen(urllib.request.Request(
-            self.base + path, data, self.headers, method=method), timeout=self.timeout, context=self.context)
+        return open_url(urllib.request.Request(self.base + path, data, self.headers, method=method),
+                        self.timeout, self.context)
 
     def _json(self, method: str, path: str, body: Optional[dict] = None) -> Any:
         with self._req(method, path, body) as response:
-            return json.loads(response.read().decode("utf-8", "replace") or "null")
+            kind = response.headers.get_content_type()
+            raw = response.read().decode("utf-8", "replace")
+        try:
+            return json.loads(raw or "null")
+        except (ValueError, RecursionError):
+            raise NotJson(f"{method} {path}: JSON 이 아닌 응답({kind[:40]}) -- 이 Open WebUI 판에 없는 경로일 수 있음") from None
 
     def follow_ups(self, chat_id: str, question: str, answer: str) -> Optional[List[str]]:
         """The chips Open WebUI shows under the answer, or None when it shows none (task off, call failed).
@@ -126,23 +199,59 @@ class WebUI:
         the user is offered (admin, 2026-11-11: the follow-ups are judged with the answer). The completion
         itself turns the automatic task off (background_tasks) -- this asks for it once, explicitly.
         """
-        try:
-            got = self._json("POST", "/api/v1/tasks/follow_up/completions", {
-                "model": self.model, "chat_id": chat_id,
-                "messages": [{"role": "user", "content": question}, {"role": "assistant", "content": answer}]})
-        except (urllib.error.URLError, OSError, ValueError):
-            return None
+        body = {"model": self.model, "chat_id": chat_id,
+                "messages": [{"role": "user", "content": question}, {"role": "assistant", "content": answer}]}
+        self.chips_unread = ""
+        got = None
+        paths = list(self.follow_up_paths)
+        codes: List[str] = []                     # every path's: "405" alone hid the first one's 404 "Model not found" (#1149 P3-3)
+        for i, path in enumerate(paths):
+            try:
+                got = self._json("POST", path, body)
+            except urllib.error.HTTPError as exc:
+                codes.append(str(exc.code))
+                if exc.code in (404, 405) and i + 1 < len(paths):
+                    continue                      # maybe not this Open WebUI's path: try the next, forget nothing
+                return self._unread(f"HTTP {', '.join(codes)}")
+            except ValueError:
+                return self._unread("JSON 아님")
+            except (urllib.error.URLError, OSError) as exc:
+                # The class only: a URLError's reason can carry the host, and nothing here needs more than "it broke".
+                return self._unread(f"연결 실패({type(exc).__name__})")
+            except http.client.HTTPException as exc:
+                # A cut-off body (IncompleteRead) or a garbled status line (BadStatusLine): not an OSError, so it ran
+                # out of the run before (#1149 QA F3). Its message is the server's bytes -- the class name only.
+                return self._unread(f"HTTP 응답 깨짐({type(exc).__name__})")
+            if i:
+                self.follow_up_paths = paths[i:]  # a later path answered: this Open WebUI's from now on
+            break
         if not isinstance(got, dict) or not got.get("choices"):
-            return None                         # {"detail": "Follow-up generation is disabled"}
-        content = ((got["choices"][0] or {}).get("message") or {}).get("content") or ""
-        found = re.search(r"\{.*\}", content, re.S)
+            # Open WebUI's own words for the task switched off; anything else the server said is not copied (it is
+            # the server's text, and the file goes to a PR comment).
+            detail = str(got.get("detail") or "") if isinstance(got, dict) else ""
+            return self._unread("후속 질문 생성 꺼짐(disabled)" if "disabled" in detail.lower() else "choices 없음")
+        choices = got["choices"]
+        first = choices[0] if isinstance(choices, list) else "not a list"
+        message = (first or {}).get("message") if isinstance(first, (dict, type(None))) else "not an object"
+        if not isinstance(message, (dict, type(None))):
+            # choices as a dict or a list of strings raised KeyError / AttributeError out of the run (#1149 QA F3).
+            return self._unread("응답 모양 이상")
+        content = (message or {}).get("content") or ""
+        found = re.search(r"\{.*\}", content, re.S) if isinstance(content, str) else None
         try:
-            chips = json.loads(found.group(0)).get("follow_ups") if found else None
-        except (ValueError, AttributeError):
-            return None
+            parsed = json.loads(found.group(0)) if found else None
+        except (ValueError, RecursionError):
+            parsed = None                       # "{bad}": braces, but not JSON
+        if not isinstance(parsed, dict):
+            return self._unread("칩 JSON 아님")
+        chips = parsed.get("follow_ups")
         if not isinstance(chips, list):
-            return None
+            return self._unread("follow_ups 목록 없음")
         return [c.strip() for c in chips if isinstance(c, str) and c.strip()]
+
+    def _unread(self, why: str) -> None:
+        self.chips_unread = why
+        return None
 
     def model_tools(self) -> List[str]:
         # The browser sends the agent's attached tools; an API caller must too.
@@ -198,11 +307,21 @@ class WebUI:
                 f"{len(rows)} message entries\n    " + "\n    ".join(rows[:12]))
 
     def delete(self, chat_id: str) -> bool:
+        why = ""
         try:
-            self._json("DELETE", f"/api/v1/chats/{chat_id}")
-            return True
-        except (urllib.error.URLError, OSError, ValueError):
-            return False
+            if self._json("DELETE", f"/api/v1/chats/{chat_id}") is not False:
+                return True
+            why = "지우지 않았다고 답함(false)"
+        except urllib.error.HTTPError as exc:
+            # 404 is "already gone", which the closing line says of every chat it did not delete.
+            why = "" if exc.code == 404 else f"HTTP {exc.code}"
+        except ValueError:
+            why = "JSON 아님"
+        except (urllib.error.URLError, OSError) as exc:
+            why = f"연결 실패({type(exc).__name__})"
+        if why:
+            self.delete_failed[why] = self.delete_failed.get(why, 0) + 1
+        return False
 
     def _earlier_turns(self, history: Dict[str, Any]) -> Tuple[List[Dict[str, str]], str]:
         """The chat's turns so far as completion messages, oldest first, and its current message id:
@@ -249,8 +368,11 @@ class WebUI:
         turns = [{"role": "user", "content": question}]
         if continue_chat:
             chat_id = continue_chat
-            history = ((self._json("GET", f"/api/v1/chats/{chat_id}") or {}).get("chat") or {}).get("history") \
-                or {"messages": {}}
+            before = self._json("GET", f"/api/v1/chats/{chat_id}")
+            if chat_unread(before):
+                # Asked without its earlier turns, a "나머지 보여줘" gets an answer to something else.
+                raise ValueError(f"이어 물을 채팅을 읽지 못함 -- {chat_unread(before)}")
+            history = before["chat"].get("history") or {"messages": {}}
             earlier, parent = self._earlier_turns(history)
             turns = earlier + turns
             messages = history.setdefault("messages", {})
@@ -294,8 +416,18 @@ class WebUI:
         # wait on the saved message, not on the stream (lab, 2026-10-15: every
         # answer was empty after a 5 s wait).
         saved, last, still, deadline = "", None, 0, time.monotonic() + self.timeout
+        unread, unread_polls = "", 0
         while time.monotonic() < deadline:
             got = self._json("GET", f"/api/v1/chats/{chat_id}")
+            unread = chat_unread(got)
+            if unread:
+                # The question was saved before the completion, so a chat without messages is one this cannot
+                # read, not one still being answered: a few looks, not the whole timeout for every question.
+                unread_polls += 1
+                if unread_polls >= 3:
+                    break
+                time.sleep(3)
+                continue
             msg = self._answer(got, uid, aid)
             saved = message_text(msg)
             if msg.get("error"):
@@ -311,13 +443,16 @@ class WebUI:
                 break
             last = saved
             time.sleep(3)
-        if not saved:
+        if not saved and not unread:
             # What the server saved, so an empty answer can be explained: every
             # message with its role, parent, length and done flag (lab
             # 2026-10-15: the PAIS pipe answer was in the UI but not found here).
             self.last_debug += "\n  saved chat: " + self._shape(got, uid, aid)
         text = saved or "".join(streamed)
-        if text and not saved:                   # keep the UI and the file the same
+        if unread and not text:
+            return (f"[error] ChatUnread: 저장된 채팅을 읽지 못함 -- {unread} (GET /api/v1/chats/<id>)",
+                    f"{self.base}/c/{chat_id}" + ("  (이어서)" if continue_chat else ""))
+        if text and not saved and not unread:                   # keep the UI and the file the same
             # The update merges only the top level of the chat: send the whole
             # history back, or the question and currentId are lost.
             current = ((self._json("GET", f"/api/v1/chats/{chat_id}") or {}).get("chat") or {})
@@ -330,6 +465,9 @@ class WebUI:
 
 # The heading the products put over their follow-up questions (gateway plain.NEXT_TITLE).
 NEXT_TITLE = "이어서 물어볼 만한 것:"
+# The line in place of the chips when Open WebUI's follow-up task could not be read: "(칩 읽지 못함: HTTP 401)".
+# scripts/lab159.py (CHIPS_UNREAD) reads the same words.
+CHIPS_UNREAD = "(칩 읽지 못함: "
 _SKIP_OUTPUT = {"function_call_output", "tool_result", "tool_call_output", "reasoning", "web_search_call"}
 
 
@@ -456,6 +594,9 @@ def cleanup(args) -> int:
     if not (args.webui and args.key):
         print("ask --cleanup needs --webui and --key")
         return 2
+    if bad_key(args.key):
+        print(f"ask: {BAD_KEY}")
+        return 2
     ids: List[str] = []
     if args.cleanup:                    # result files: their "chat: ..." lines
         for pattern in args.cleanup:
@@ -473,8 +614,10 @@ def cleanup(args) -> int:
     gone = [c for c in ids if webui.delete(c)]
     forget(gone)
     # Only chats ask made are touched: ids come from its own log or result files.
+    failed = ", ".join(f"{why} {n}" for why, n in webui.delete_failed.items())
     print(f"deleted {len(gone)}/{len(ids)} chat(s) made by ask"
-          + ("" if len(gone) == len(ids) else " (the rest were already gone or not yours)"))
+          + ("" if len(gone) == len(ids) else f" (not deleted: {failed})" if failed
+             else " (the rest were already gone or not yours)"))
     return 0
 
 
@@ -518,6 +661,8 @@ def main() -> int:
         parser.error("give a tool and a question, or -f FILE")
     if args.webui and not (args.key and args.model):
         parser.error("--webui needs --key and --model")
+    if args.webui and bad_key(args.key):
+        parser.error(BAD_KEY)
 
     # Not /tmp: results were hard to find among everything else there (admin,
     # 2026-10-15). BRCM_ASK_DIR picks another folder; -o names the file.
@@ -582,6 +727,9 @@ def main() -> int:
                             # lab159's judge see what the user is offered next.
                             text += f"\n\n{NEXT_TITLE}" + "".join(f"\n- {c}" for c in chips) + \
                                 ("" if chips else " (칩 없음)")
+                        else:
+                            # Not under NEXT_TITLE: unread is not "none offered", and lab159 judges no chip on it.
+                            text += f"\n\n{CHIPS_UNREAD}{webui.chips_unread or '이유 모름'})"
                     if args.debug or text == "(empty answer)":
                         emit(f"debug {webui.last_debug}")
                     emit(f"chat: {link}")
@@ -596,10 +744,13 @@ def main() -> int:
                         failed += 1
                     text = shown(answer, args.raw)
             except urllib.error.HTTPError as exc:
-                text, failed = f"[error] HTTP {exc.code} {exc.reason}", failed + 1
+                text, failed = f"[error] HTTP {exc.code} {exc.reason}{moved(exc.code)}", failed + 1
             except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
                 # One odd answer must not end the run for the questions after it.
                 text, failed = f"[error] {type(exc).__name__}: {exc}", failed + 1
+            except http.client.HTTPException as exc:
+                # A cut-off or garbled response is none of the above; its message is the server's bytes.
+                text, failed = f"[error] {type(exc).__name__}: HTTP 응답 깨짐", failed + 1
             emit(f"A ({time.monotonic() - started:.1f}s, {len(text)} chars):\n{text}")
             if webui and args.delete_every and (len(made) >= args.delete_every or n == len(questions)):
                 gone = [c for c in made if webui.delete(c)]

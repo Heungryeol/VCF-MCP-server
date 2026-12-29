@@ -23,7 +23,9 @@ import json
 import logging
 import re
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Tuple
+
+from . import weekspan, weekuntil
 
 log = logging.getLogger("vcenter_mcp.vmotion_tasks")
 
@@ -245,16 +247,18 @@ def task_row(info: Any, stamp) -> Row:
             "_key": str(_attr(info, "key") or "")}
 
 
-def collect_blocking(si: Any, vim: Any, hours: int, stamp=str, now: Optional[datetime] = None) -> List[Row]:
-    """The tasks that ended in error in the last `hours`, newest first, at most TASK_CAP.
+def collect_blocking(si: Any, vim: Any, hours: int, stamp=str, now: Optional[datetime] = None,
+                     span: Optional[Tuple[datetime, datetime]] = None) -> List[Row]:
+    """The tasks that ended in error in the last `hours` -- or in `span`, (start, end) -- newest first, at most TASK_CAP.
 
     The collector is read from its latest page backwards; a page that brings nothing new ends the read, so it stops
     whichever way the collector scrolls. A refused query comes back as [{"_error": ...}], never as "none".
     """
     now = now or datetime.now(timezone.utc)
+    begin, end = span or (now - timedelta(hours=hours), now)
     try:
         spec = vim.TaskFilterSpec()
-        spec.time = vim.TaskFilterSpec.ByTime(beginTime=now - timedelta(hours=hours), endTime=now,
+        spec.time = vim.TaskFilterSpec.ByTime(beginTime=begin.astimezone(timezone.utc), endTime=end.astimezone(timezone.utc),
                                               timeType=vim.TaskFilterSpec.TimeOption.startedTime)
         spec.state = [vim.TaskInfo.State.error]
         collector = si.RetrieveContent().taskManager.CreateCollectorForTasks(filter=spec)
@@ -349,7 +353,7 @@ _PERIOD_MINUTES = re.compile(r"(\d+)\s*(?:분|minutes?|mins?)(?![a-z가-힣])", 
 _PERIOD_MONTH = re.compile(r"지난\s*달|저번\s*달|전\s*달|last\s+month", re.I)
 # A time of day, in every word it is said with: "야간" was a known word with no note, "어젯밤"·"지난밤" were not seen
 # at all (the 밤 inside them) and the commonest way to ask went to the article (Q777r6-2, r6-4).
-_PERIOD_CLOCK = re.compile(r"\d{1,2}\s*시(?!간)|\d{1,2}:\d{2}|새벽|오전|오후|아침|저녁|점심\s*때?|야간|심야|어젯밤|간밤|지난\s*밤"
+_PERIOD_CLOCK = re.compile(r"\d{1,2}\s*시(?!간)|\d{1,2}:\d{2}|새벽|오전|오후|아침|저녁|점심\s*때?|정오(?!류|표)|야간|심야|어젯밤|간밤|지난\s*밤"
                            r"|(?:어제|오늘|그제|그저께|엊그제)\s*밤|(?<![가-힣])밤", re.I)
 
 
@@ -375,12 +379,282 @@ def unread_period(request: str) -> str:
     return ""
 
 
+# A length said beside the week or the day ("지난주 중 최근 3일", "오늘 기준 24시간") is the window; the shared reader has read it.
+_LENGTH_SAID = re.compile(r"\d+\s*(?:시간|일(?!자)|주|hours?|h\b|days?|weeks?)", re.I)
+MAX_DAYS = 7                                    # vim_client.LOGIN_WINDOW_MAX_HOURS, for a length back from now
+_TODAY = r"(?:오늘|금일|(?<![a-z])today(?![a-z]))"
+_YESTERDAY = r"(?:어제|(?<![a-z])yesterday(?![a-z]))"
+_DAY_BEFORE = r"(?:(?<!엊)그제|그저께)"            # 엊그제 is "the other day": no day, said not to be read (unread_period)
+_NOT_THAT_DAY = re.compile(rf"(?:{_TODAY}|{_YESTERDAY}|{_DAY_BEFORE})\s*(?:은|는|이|가|것은|거는|건)?\s*(?:말고|빼고|제외|아[니닌](?!면)|대신)", re.I)
+_ONWARD = r"\s*(?:부터|이후|이래)"
+_COUNTED_DAYS = {"하루": 1, "이틀": 2, "사흘": 3, "나흘": 4, "닷새": 5, "엿새": 6, "열흘": 10, "보름": 15}
+_COUNTED = re.compile("|".join(_COUNTED_DAYS))
+# "이틀에 한 번", "이틀마다" say how often, not since when. After 지난·최근 the count is of that period ("최근 이틀에 5번").
+_HOW_OFTEN = re.compile(rf"(?<!지난)(?<!최근)(?<!지난 )(?<!최근 )(?:{'|'.join(_COUNTED_DAYS)}|한\s*달)\s*에\s*"
+                        r"(?:\d+|한두|두세|서너|한|두|세|네|몇|여러)\s*(?:번|회|차례)"
+                        rf"|(?:{'|'.join(_COUNTED_DAYS)}|한\s*달)\s*(?:간격|마다|주기)")
+# "이틀 전 로그인 실패" asks of one day, not of the two days up to now: no length back, said not to be read ("이틀 전부터" is one).
+# Listed by what may follow the word: "이틀 전체", "이틀 전부" are the whole of the length. (Codex, #1176)
+_DAYS_AGO = re.compile(rf"(?:{'|'.join(_COUNTED_DAYS)}|한\s*달)\s*전(?=에|까지|의|쯤|날|보다|과|대비|[^가-힣]|$)(?!쯤?\s*(?:부터|이후|이래))")
+_LONGER_TO_NOW = re.compile(rf"(?:지난|최근)\s*(?:{'|'.join(w for w in _COUNTED_DAYS if w != '하루')})|(?:{'|'.join(w for w in _COUNTED_DAYS if w != '하루')})\s*(?:동안|간(?![가-힣]))")
+_A_MONTH = re.compile(r"한\s*달", re.I)
+_THIS_MONTH = re.compile(r"이번\s*달|(?<![a-z])this\s+month(?![a-z])", re.I)
+# Minutes and "한 시간" are as often an interval, a threshold or a setting ("10분 간격으로", "5분 내 3회", "세션 타임아웃 30분") as
+# a period: they are the window only where the words beside them say so. "간" ends its word -- "간격", "간헐적" do not count.
+_BACK = r"(?:지난|최근|(?<![a-z])(?:last|past))\s*"
+_NOT_REPEATED = r"(?!\s*(?:간격|마다|주기|후|뒤))"
+# Beside a day or a week these are no second period left unread: "어제 10분 간격으로 로그인 실패" has been read in full.
+_MINUTES_APART = re.compile(r"\d+\s*분\s*(?:간격|마다|주기)|(?<![a-z])every\s+\d+\s*(?:minutes?|mins?)(?![a-z])", re.I)
+_LASTING = r"\s*(?:동안|간(?![가-힣])|전부터)"
+_MINUTES_BACK = re.compile(rf"{_BACK}(\d+)\s*(?:분|minutes?|mins?)(?![a-z가-힣]){_NOT_REPEATED}|(\d+)\s*분{_LASTING}", re.I)
+_AN_HOUR = re.compile(rf"{_BACK}한\s*시간{_NOT_REPEATED}|한\s*시간{_LASTING}|(?<![a-z])(?:last|past)\s+hour(?![a-z])", re.I)
+
+
+class Span(NamedTuple):
+    """A window that is no whole number of hours back from now, or one said by its name: its two ends, and the words the first
+    line says it with."""
+    start: datetime
+    end: datetime
+    said: str
+
+
+def _week_span(request: str, now: datetime) -> Optional[Span]:
+    span = weekspan.span(request, now)
+    if span is None:
+        return None
+    start, end = span
+    which = weekspan.kind(request)
+    closed = which == weekspan.LAST or end < now
+    if which == weekspan.LAST:
+        said = f"지난주({start:%m-%d}~{end - timedelta(days=1):%m-%d}, 월~일)"
+    elif which == weekspan.THIS:
+        said = f"이번 주({start:%m-%d} 월요일 0시부터)"
+    else:
+        said = ("지난주부터" if which == weekspan.SINCE else "지난주~이번 주") + f"({start:%m-%d} 월요일 0시부터" + (
+            f" {end - timedelta(days=1):%m-%d} 까지)" if closed else ")")
+    until = re.search(rf"부터\s*(어제|그제|그저께){_DAY_END}", request) if end == now else None
+    if until:
+        # weekspan reads "지난주부터 어제까지" alone; an end it does not read ran on to now with no word of it.
+        last = now.replace(hour=0, minute=0, second=0, microsecond=0, fold=0) - timedelta(days=0 if until.group(1) == "어제" else 1)
+        if start < last:
+            name = "이번 주" if which == weekspan.THIS else "지난주"
+            return Span(start, last, f"{name}~{until.group(1)}({start:%m-%d} 월요일 0시부터 {last - timedelta(days=1):%m-%d} 까지)")
+    return Span(start, end, said)
+
+
+def _day_span(request: str, now: datetime) -> Optional[Span]:
+    """"오늘", "어제", "그저께" as days of the calendar; to now with "부터" or with "오늘" beside it."""
+    text = _NOT_THAT_DAY.sub(" ", request or "")
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0, fold=0)
+    for back, word, said in ((2, _DAY_BEFORE, "그저께"), (1, _YESTERDAY, "어제")):
+        if not re.search(word, text, re.I):
+            continue
+        start = today - timedelta(days=back)
+        # "login failures from yesterday" are yesterday's; "from" reaches now only where the sentence says so.
+        since = rf"(?<![a-z])since\s+{word}|(?<![a-z])from\s+{word}\s+(?:(?:to|until|till)\s+now|onwards?|on(?!\s*[a-z0-9]))|(?<![a-z])starting\s+from\s+{word}"
+        if back == 2 and re.search(rf"{word}{_ONWARD}.*{_YESTERDAY}{_DAY_END}", text, re.I):     # its end is said: not up to now
+            return Span(start, today, f"그저께~어제({start:%m-%d}~{today - timedelta(days=1):%m-%d})")
+        if re.search(rf"{word}\s*부터\s*{word}{_DAY_END}", text, re.I):          # from that day to that day
+            return Span(start, start + timedelta(days=1), f"{said}({start:%m-%d})")
+        if re.search(rf"{word}{_ONWARD}|{since}|{_TODAY}", text, re.I):
+            return Span(start, now, f"{said}부터({start:%m-%d} 0시부터)")
+        if back == 2 and re.search(_YESTERDAY, text, re.I):
+            return Span(start, today, f"그저께~어제({start:%m-%d}~{today - timedelta(days=1):%m-%d})")
+        return Span(start, start + timedelta(days=1), f"{said}({start:%m-%d})")
+    return Span(today, now, f"오늘({today:%m-%d} 0시부터)") if re.search(_TODAY, text, re.I) else None
+
+
+# "3일 전부터 어제까지": whole days; the length alone ("3일") read it up to now. A time of day at the end ("어제 저녁까지") is said
+# not to be read, and the day is still the end.
+_DAY_END = r"(?:\s*(?:새벽|아침|오전|정오|점심|오후|저녁|밤|자정|\d{1,2}\s*시(?!간)))*\s*까지"
+_COUNT = r"(하루|이틀|사흘|나흘|닷새|엿새|일주일|열흘|보름|한\s*달)"
+_AGO_UNTIL = re.compile(rf"(?:(?<!\d)(\d{{1,3}})\s*일|{_COUNT})\s*전\s*부터\s*(어제|그제|그저께){_DAY_END}")
+# To "오늘" is to now, and the length says how far back: beside it "오늘" was read alone, from midnight (QA of #1176).
+_AGO_TO_TODAY = re.compile(rf"({_COUNT}\s*전\s*부터)\s*(?:오늘|금일){_DAY_END}")
+# One range is written many ways, and each reader below knew "부터 … 까지" alone: the others lost their start with no word of it. They
+# are written that one way first (_plain). Only beside a word of time: "esx01에서 esx02로 어제" is no range.
+_WHEN = (r"(?:전|어제|그제|그저께|오늘|금일|주말|지난\s*주|저번\s*주|이번\s*주|금주|지난\s*달|저번\s*달|이번\s*달|[월화수목금토일]요일"
+         r"|\d\s*월(?:\s*(?:초|중순|말))?|\d\s*일)")
+_UP_TO_DAY = r"(어제|오늘|금일|그제|그저께|지금|현재)"
+_TIMES = r"(?:\s*(?:새벽|아침|오전|정오|점심|오후|저녁|밤|자정|\d{1,2}\s*시(?!간)(?:\s*\d{1,2}\s*분)?|\d{1,2}:\d{2}))+"
+# Only where a day is the end or none is said: "어제 9시부터 11시까지" ends on that day, and "이틀 전 9시부터 한 시간 동안" without its
+# time was the last hour up to now.
+_START_CLOCK = re.compile(rf"({_WHEN}){_TIMES}(?=\s*(?:부터|에서|이후|이래|[~∼〜])(?:\s*{_UP_TO_DAY}|(?!{_TIMES}|.*(?:까지|동안|사이|\d\s*분|시간))))")
+_RANGE_JOINT = re.compile(rf"({_WHEN})\s*(?:에서|이후|이래|부터|[~∼〜])\s*{_UP_TO_DAY}(?=\s*까지|(\s(?!\s*(?:오늘|금일|지금|현재))|$))")
+_RANGE_TILDE = re.compile(rf"\s*[~∼〜]\s*{_UP_TO_DAY}(?=\s*까지|(\s(?!\s*(?:오늘|금일|지금|현재))|$))")
+_RANGE_EN = re.compile(r"(?<![a-z])(?:between\s+([^,]{1,30}?)\s+and|since\s+([^,]{1,30}?)\s+(?:to|until|till|through))\s+(yesterday|today)(?![a-z])", re.I)
+_LAST_WEEK_TO = re.compile(r"(?<![a-z])(?:from\s+)?last\s+week\s+(?:to|until|till|through)\s+(today|now|yesterday)(?![a-z])", re.I)
+
+
+def _plain(request: str) -> str:
+    """The sentence with its range written "…부터 …까지" and no time of day at the start; the caller says the time was not read."""
+    text = _START_CLOCK.sub(r"\1", request or "")
+    for joint, start in ((_RANGE_JOINT, 1), (_RANGE_TILDE, 0)):
+        text = joint.sub(lambda m, n=start: f"{m.group(1) if n else ''}부터 {m.group(n + 1)}{'까지' if m.group(n + 2) is not None else ''}", text)
+    text = _LAST_WEEK_TO.sub(lambda m: "지난주부터 " + ("어제까지" if m.group(1).lower() == "yesterday" else "오늘까지"), text)
+    return _RANGE_EN.sub(lambda m: f"from {m.group(1) or m.group(2)} to {m.group(3)}", text)
+
+
+# "지난주말부터 어제까지" with a start nobody reads: the day alone is answered, and the start left out is said.
+_START_UNREAD = re.compile(rf"((?:(?:지난|저번|이번|\d{{1,2}}\s*월)\s*)?(?:[^\s,]+\s+(?=(?:직?후|때|초|말)\s*부터))?[^\s,]+)\s*부터\s*(?:어제|그제|그저께|오늘|금일){_DAY_END}"
+                           r"|(?<![a-z])from\s+([^,]{1,30}?)\s+(?:to|until|till|through)\s+(?:yesterday|today)(?![a-z])", re.I)
+_START_READ = re.compile(rf"^(?:{_TODAY}|{_YESTERDAY}|{_DAY_BEFORE})$", re.I)
+
+
+_A_DAY_AGO = re.compile(r"(?:하루|(?<!\d)1\s*일)\s*전")                   # which is yesterday
+
+
+def _start_unread(text: str) -> str:
+    m = _START_UNREAD.search(text)
+    said = " ".join((m.group(1) or m.group(2)).split()) if m else ""
+    # A time of day has its own note.
+    if not said or _START_READ.search(said) or _PERIOD_CLOCK.search(said):
+        return ""
+    return f"요청 {said}부터 → 읽지 못함" if m.group(1) else f"요청 from {said} → 읽지 못함"
+
+
+# The last net: one day is answered while another time is said in the sentence, in a form none of the above knows.
+_OTHER_TIME = re.compile(rf"((?:\d{{1,3}}\s*일|{_COUNT}|며칠)\s*전|(?:지난|최근)\s*(?:이틀|사흘|나흘|닷새|엿새|열흘|보름)|\d{{1,2}}\s*월\s*\d{{1,2}}\s*일|(?<![\d/.])\d{{1,2}}/\d{{1,2}}(?![\d/])|(?:(?:지난|저번|이번)\s*)?주말|지난\s*달|저번\s*달|엊그제|\d{{1,2}}\s*월\s*(?:초|중순|말)"
+                         r"|(?<![a-z])(?:last\s+)?(?:mon|tues|wednes|thurs|fri|satur|sun)day(?![a-z]))"
+                         r"(?!\s*(?:말고|빼고|제외|아[니닌]|대신|보다|대비|마다|에\s*비해|과\s*비교|와\s*비교))", re.I)
+
+
+_A_DATE = re.compile(r"\d{1,2}\s*월\s*\d{1,2}\s*일")
+
+
+def _left_over(text: str) -> str:
+    if _A_DAY_AGO.search(text):
+        return ""
+    m = _OTHER_TIME.search(text)
+    return f"요청 {' '.join(m.group(1).split())} → 읽지 못함" if m else ""
+
+
+def _ago_until(request: str, now: datetime) -> Optional[Span]:
+    m = _AGO_UNTIL.search(request or "")
+    if not m:
+        return None
+    n, back = int(m.group(1) or {**_COUNTED_DAYS, "일주일": 7}.get(m.group(2), 30)), 1 if m.group(3) == "어제" else 2
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0, fold=0)
+    if n > MAX_DAYS and m.group(2):
+        # Read as "어제" alone, ten days asked were one day answered with no word of it (QA of #1176).
+        start, end = today - timedelta(days=MAX_DAYS), today - timedelta(days=back - 1)
+        return Span(start, end - timedelta(milliseconds=1), f"{m.group(3)}까지 {MAX_DAYS - back + 1}일({start:%m-%d}~{end - timedelta(days=1):%m-%d}; "
+                                                            f"요청 {' '.join(m.group(2).split())} 전부터 → 최대 {MAX_DAYS}일 전부터 조회)")
+    if not back <= n <= MAX_DAYS:
+        return None                                     # further back than is read: the seven days, said so by the shared reader
+    start, end = today - timedelta(days=n), today - timedelta(days=back - 1)
+    return Span(start, end - timedelta(milliseconds=1), f"{n}일 전부터 {m.group(3)}까지({start:%m-%d}~{end - timedelta(days=1):%m-%d})")
+
+
+def _stretch(request: str, now: datetime) -> Optional[Span]:
+    """"지난주 월요일부터 금요일까지" and the like; one whose end is not read stays with the readers below, which say what they left."""
+    said = weekuntil.until(request, now)
+    if not said or not said[1] or weekuntil.points(request, now):          # "12월 1일부터 어제까지": may be further back than is read here,
+        return None                                                        # and _start_unread says that its start was not read
+    start, end = said[1]
+    # _week_span reads the same week and has its own words; it is not reached beside a length, and says a weekday was not read.
+    if weekspan.span(request, now) == (start, end) and not _LENGTH_SAID.search(request or "") and "요일" not in said[0]:
+        return None
+    last = end if end == now else end - timedelta(milliseconds=1)
+    return Span(start, last, f"{said[0]}({start:%m-%d}~{last:%m-%d})")
+
+
+def _with_hours(request: str, now: datetime) -> Optional[Span]:
+    """"월요일 9시부터 수요일 18시까지": from that hour to that hour. One further back than last week's Monday is left to the readers below, whose
+    first line says what they did not read."""
+    said = weekuntil.clocked(request, now)
+    if not said or not said.span:
+        return None
+    start, end = said.span
+    if start < now.replace(hour=0, minute=0, second=0, microsecond=0, fold=0) - timedelta(days=now.weekday() + 7):
+        return None
+    return Span(start, end if end == now else end - timedelta(milliseconds=1),
+                f"{said.said}({start:%m-%d %H:%M}~{end:%m-%d %H:%M}{'; 끝은 아직 오지 않아 지금까지' if said.cut else ''})")
+
+
+def _length_span(request: str, now: datetime) -> Optional[Span]:
+    """The lengths the shared reader has no number for: "지난 30분", "한 시간 동안", "이틀", "한 달", "이번 달" -- at most MAX_DAYS."""
+    text = request or ""
+    if _DAYS_AGO.search(text):
+        # Minutes beside it are that day's ("이틀 전 10분 동안"), unless they are said to be the last ones.
+        text = _DAYS_AGO.sub(" ", text)
+        if not re.search(_BACK + r"\S", text, re.I):
+            return None
+    minutes = _MINUTES_BACK.search(text)
+    if minutes:
+        if _PERIOD_CLOCK.search(text):              # "9시 30분"
+            return None
+        n = max(1, min(int(minutes.group(1) or minutes.group(2)), MAX_DAYS * 1440))
+        return Span(now - timedelta(minutes=n), now, f"지난 {n}분")
+    if _AN_HOUR.search(text):
+        return Span(now - timedelta(hours=1), now, "지난 1시간")
+    text = _HOW_OFTEN.sub(" ", text)
+    most = now - timedelta(days=MAX_DAYS)
+    if _THIS_MONTH.search(text):
+        first = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0, fold=0)
+        return (Span(first, now, f"이번 달({first:%m-%d} 0시부터)") if first >= most else
+                Span(most, now, f"지난 {MAX_DAYS}일(요청 이번 달 → 최대 {MAX_DAYS}일로 조회)"))
+    counted = _COUNTED.search(text)
+    if not counted and not _A_MONTH.search(text):
+        return None
+    days, word = (_COUNTED_DAYS[counted.group(0)], counted.group(0)) if counted else (30, "한 달")
+    if days > MAX_DAYS:
+        return Span(most, now, f"지난 {MAX_DAYS}일(요청 {word} → 최대 {MAX_DAYS}일로 조회)")
+    return Span(now - timedelta(days=days), now, "지난 24시간" if days == 1 else f"지난 {days}일")
+
+
+def said_span(request: str, hours: int, note: str, now: datetime) -> Optional[Span]:
+    """The window the sentence names by a week, a day, minutes or a counted word, on the calendar of `now`; None when it
+    names none of these, or a length the shared reader (vim_client.event_window: `hours`, `note`) has read -- then
+    window_for says it. One reading for the failed tasks and the login events: "지난주" was seven days in the one and,
+    with no word of it, 24 hours in the other (admin decision 2026-12-22). A time of day or a weekday inside the window
+    is said not to be read."""
+    hours_said = _with_hours(request, now)
+    if hours_said:
+        return hours_said
+    clock, text = _PERIOD_CLOCK.search(request or ""), _plain(request)
+    text = _AGO_TO_TODAY.sub(r"\1 지금까지", text)
+    whole = _ago_until(text, now) or _stretch(text, now)
+    if whole:
+        # The time of day beside it is not read, as beside a day or a week.
+        return whole._replace(said=f"{whole.said[:-1]}; 요청한 시각 범위는 읽지 못함)") if clock else whole
+    # 24 is no length said, 48 "어제", 168 the "week" of "last week" (a number is _LENGTH_SAID's).
+    # "12월 20일" is a date and no twenty days: beside "어제까지" it hid the end and was itself left out with no word.
+    if note or hours not in (24, 48, 168) or _LENGTH_SAID.search(_A_DATE.sub(" ", text)):
+        return None
+    # "오늘까지 이틀 동안" is the length up to now ("오늘 하루 동안" is the day).
+    length = _LONGER_TO_NOW.search(text) and re.search(_TODAY, text, re.I) and not re.search(rf"{_YESTERDAY}|{_DAY_BEFORE}", text, re.I)
+    named = _week_span(text, now) or (_day_span(text, now) if hours != 168 and not length else None)
+    found = named or (_length_span(text, now) if hours != 168 else None)
+    if found is None or found.start > found.end:
+        return None
+    start, end, said = found
+    unread = ("요청한 시각 범위는 읽지 못함" if clock
+              else (f"요청 {m.group(0)} → 읽지 못함" if (m := re.search(r"[월화수목금토일]요일", text)
+                                                        or named and _PERIOD_MINUTES.search(_MINUTES_APART.sub(" ", text))) else ""))
+    if said.startswith(("오늘(", "어제(", "그저께(")) and "요일" not in unread and (start_unread := _start_unread(text) or _left_over(text)):
+        unread = f"{start_unread} · {unread}" if unread else start_unread
+    if unread:
+        said = said[:-1] + f"; {unread})" if said.endswith(")") else f"{said}({unread})"
+    # A millisecond short of midnight where the window ends at one: both ends of the filter are in it.
+    return Span(start, end - timedelta(milliseconds=1) if end != now or weekspan.kind(text) == weekspan.LAST else end, said)
+
+
 def window_for(request: str, hours: int, note: str) -> Tuple[int, str]:
-    """The window and its note after the periods the shared reader does not read: "이번 주·지난주·금주·주말" are read
-    as the seven days the record is asked for at most; a month, "그저께" and a weekday get a note that they were not
+    """The window and its note after the periods the shared reader does not read, where said_span read none: a weekend,
+    and a week whose words are not that week ("지난주 대비", "지지난주"), are read as the seven days the record is asked for at
+    most; a month, "그저께" and a weekday get a note that they were not
     read ("이번 주 vMotion 실패 이력" was answered over 24 hours with no word of it; Q777r2-3)."""
     if note:
-        return hours, note
+        from .vim_client import _local_now
+        said = weekuntil.clocked(request, _local_now()) if "날짜 지정은 지원하지 않아" in note else None
+        # Dates with their hours are read (_with_hours); this one is only further back than is kept to.
+        return hours, "지난주 월요일보다 앞선 기간은 조회하지 않아 기본 24시간으로 조회" if said and said.span else note
+    # "5일 전부터 3일 전까지": one of its two lengths is the window read, up to now, and nothing said that the end was not read.
+    said = weekuntil._POINTS.search((request or "").lower())
+    if said and (said["bago"] or said["cago"]):
+        clock = " · 요청한 시각 범위는 읽지 못함" if _PERIOD_CLOCK.search(said.group(0)) else ""
+        return hours, f"요청 {' '.join(said.group(0).split())} → 읽지 못함{clock}"
     week = _WEEK_SAID.search(request or "")
     if week and hours == 24 and not _PERIOD_MINUTES.search(request or ""):
         return 168, f"요청 {' '.join(week.group(0).split())} → 지난 7일로 조회"
@@ -526,14 +800,16 @@ def named_vm(rows: List[Row], request: str, name: str, asked: str = "",
 
 
 def answer(raw: List[Row], request: str, name: str, window: Tuple[int, str], cap: int,
-           known_vms: Optional[Iterable[str]] = None, asked: str = "") -> Dict[str, Any]:
+           known_vms: Optional[Iterable[str]] = None, asked: str = "", said: str = "") -> Dict[str, Any]:
     """The reply for the failed tasks read: the first line, the table of failed migrations (newest first), what was
     not read. `window` is (hours, note) as the read used it; `known_vms` the inventory's VM names (None when not
-    read) and `asked` the name lifted from the sentence, for named_vm."""
+    read) and `asked` the name lifted from the sentence, for named_vm. `said` names a window that is no length back from now
+    (Span.said)."""
     used = {"source": "vsphere-sdk", "query": "failed_tasks(migration)"}
     hours, note = window
     span = f"지난 {hours // 24}일" if hours % 24 == 0 and hours > 24 else f"지난 {hours}시간"
     span += f"({note})" if note else ""
+    span = said or span
     error = next((r.get("_error") for r in raw or [] if isinstance(r, dict) and r.get("_error")), "")
     if error:
         return {"error": "vim_request_failed", "detail": str(error), "used": used,

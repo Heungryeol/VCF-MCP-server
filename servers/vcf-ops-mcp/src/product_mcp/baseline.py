@@ -40,7 +40,7 @@ MIN_CELL_SAMPLES = 3            # 칸에 표본이 이보다 적으면 "표본 �
 # Sigma floor: on a flat baseline any difference beat mean+2σ, so "40.00 → 40.05 (same)" was flagged (#389). A cell
 # sd below REL_FLOOR of the mean, or below the caller's per-unit floor, is raised to that value.
 REL_FLOOR = 0.05
-MIN_AFTER_POINTS = 3            # T 이후 점이 이보다 적으면 "점 N개 기준" 이라고 적는다 / fewer -> said in the verdict
+MIN_AFTER_POINTS = 3            # T 이후 점이 이보다 적으면 판정 보류(#391 M11) / fewer -> the verdict is held
 BASELINE_DAYS = 14
 # 변화점 탐색: 앞 구간 7일 이상, 뒤 구간 1일 이상, 후보는 하루씩.
 # Change-point search: before >= 7 days, after >= 1 day, candidates one day apart.

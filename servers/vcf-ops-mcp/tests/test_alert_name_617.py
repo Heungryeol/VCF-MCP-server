@@ -14,7 +14,9 @@ where a compute cluster of that very name answered with another object's alerts.
 import asyncio
 import os
 import sys
+import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
@@ -62,6 +64,15 @@ ALERTS = [
 ]
 
 
+class OneMoment(unittest.TestCase):
+    """The clock stands still in a test: the first line names the period to the minute, and two answers compared may stand on either side of one."""
+
+    def setUp(self):
+        still = mock.patch("time.time", return_value=time.time())
+        still.start()
+        self.addCleanup(still.stop)
+
+
 class LabClient:
     """Operations 처럼 name 조회를 부분 일치로 거르는 가짜(substring=False 면 전부 돌려준다). 호출과 name 조회를 센다.
     A fake that filters the name query by substring, as Operations does (substring=False returns everything); every
@@ -105,7 +116,7 @@ def _said(name, kind_ko, kind):
 HOSTS = "호스트(HostSystem) 객체의 알람 4건"
 
 
-class TestTheNameArgumentIsReadAsAName(unittest.TestCase):
+class TestTheNameArgumentIsReadAsAName(OneMoment):
     """A 1~3"""
 
     def test_an_object_by_that_name_is_the_target_after_one_lookup(self):
@@ -187,7 +198,7 @@ class TestTheNameArgumentIsReadAsAName(unittest.TestCase):
                 self.assertEqual(client.name_lookups, [])
 
 
-class TestARealNameBesideAKindWord(unittest.TestCase):
+class TestARealNameBesideAKindWord(OneMoment):
     """QA 618-1: 숫자·하이픈·밑줄·점이 없는 실제 이름 + 종류 낱말. 나머지 조회를 이름꼴 조각이 있을 때만 했더니
     `name="운영디비 VM"` 이 "대상 '운영디비' 알람 1건"(080fcb0)에서 "'운영디비 VM' 이름의 객체는 없어 VM 전체로 답함 … " 이 됐다.
     QA 618-1: a real name with no digit, hyphen, underscore or dot beside a kind word. With the remainder looked up only
@@ -245,7 +256,7 @@ class TestARealNameBesideAKindWord(unittest.TestCase):
                 self.assertEqual(client.calls, 4)
 
 
-class TestANameCutOutOfBracketsIsTheLongerObject(unittest.TestCase):
+class TestANameCutOutOfBracketsIsTheLongerObject(OneMoment):
     """A-2"""
 
     LONG = "vSAN Cluster(ks-mgmt-cl01)"
@@ -297,7 +308,7 @@ class TestANameCutOutOfBracketsIsTheLongerObject(unittest.TestCase):
                 self.assertIn(f"대상(object) '{name}' 알람", first)
 
 
-class TestAKindAnsweredForAMissingNameSaysSo(unittest.TestCase):
+class TestAKindAnsweredForAMissingNameSaysSo(OneMoment):
     """B"""
 
     def test_the_first_line_names_the_missing_object_and_the_kind_then_the_kind_answer_follows_unchanged(self):

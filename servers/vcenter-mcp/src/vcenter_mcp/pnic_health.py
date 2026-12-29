@@ -780,6 +780,11 @@ _NIC_HOST_SIDE = re.compile(r"물리|physical|(?<![a-z0-9])vmnic\d*(?![a-z])|(?<
                             r"|(?<![a-z])esxi?|(?<![a-z])hosts?(?![a-z])|업\s*링크|(?<![a-z])uplinks?(?![a-z])", re.I)
 
 
+def says_physical(request: str) -> bool:
+    """Whether the NIC is said to be a host's own ("물리 NIC", "vmnic2", "업링크"): a bare "NIC" is a VM's word too."""
+    return bool(_NIC_PHYSICAL.search(request or ""))
+
+
 def asks(request: str) -> bool:
     """"vmnic 다운된 것 있어?", "물리 NIC 링크 상태", "esx08 업링크 상태", "NIC 에러 카운터 보여줘",
     "호스트 NIC 패킷 드롭 있어?", "esx08 vmnic2 rx errors"."""

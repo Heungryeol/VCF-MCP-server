@@ -21,7 +21,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import baseline as B
-from . import slowdown
+from . import slowdown, timeofday, weekspan
 from .timeofday import KST
 from .trend import CAPTION_MARK
 
@@ -31,13 +31,15 @@ METRICS: Dict[str, Tuple[str, str]] = {          # word -> (statKey, label)
 }
 # 그 키가 없는 종류에서 대신 읽는 이름. 클러스터(ClusterComputeResource)에는 cpu|usage_average 가 아예 없고
 # cpu|capacity_usagepct_average 만 있다(9.1.1, tools._STAT_KEYS 의 기록) -- "ks-mgmt-cl01 CPU 히트맵" 이 no_data 였다
-# (159, #639; 같은 클러스터의 메모리 히트맵과 호스트 CPU 히트맵은 그려졌다). 호스트에서는 두 값이 소수 둘째 자리까지
-# 같고 VM 에는 대체 이름이 없어, 표의 이름이 오면 그것을 쓰고 없을 때만 대체 이름을 쓴다. 같은 한 번의 호출에 함께 묻는다.
+# (159, #639; 같은 클러스터의 메모리 히트맵과 호스트 CPU 히트맵은 그려졌다). 두 이름은 같은 한 번의 호출에 함께 묻고, 먼저 읽는
+# 이름은 종류가 정한다(12-09 O-33): 호스트·클러스터는 Capacity Usage, VM 은 표의 이름 -- answer() 의 `first`. 호스트에서 두 값이
+# 같다고 적었던 것은 틀렸다: 158 의 esx09 는 DEP 33%, Capacity Usage 66% 였다.
 # The name read instead where a kind lacks the key. A cluster has no cpu|usage_average at all, only
 # cpu|capacity_usagepct_average (9.1.1; see tools._STAT_KEYS) -- "ks-mgmt-cl01 CPU 히트맵" answered no_data on 159
-# (#639) while the same cluster's memory heatmap and a host's CPU heatmap drew. On hosts the two agree to two
-# decimals and a VM has no alternate, so the table's key wins and the alternate is used only without it. Both go in
-# the one stats call.
+# (#639) while the same cluster's memory heatmap and a host's CPU heatmap drew. Both names go in the one stats call
+# and the kind picks the one read first (O-33, 12-09): Capacity Usage for hosts and clusters, the table's key for
+# VMs -- `first` in answer(). The old note that the two agree on hosts was wrong: esx09 on 158 read DEP 33%, Capacity
+# Usage 66%.
 FALLBACK_KEYS: Dict[str, Tuple[str, ...]] = {"cpu|usage_average": ("cpu|capacity_usagepct_average",)}
 _ASK = re.compile(r"히트\s*맵|heat\s*map|요일별\s*시간대|시간대별\s*요일", re.I)
 # 영문 낱말의 경계는 ASCII 로 본다 -- 파이썬의 \b 는 한글도 낱말 글자로 쳐 붙여 쓴 "ks-mgmt-cl01 CPU히트맵" 의 CPU 를 못 읽고
@@ -88,6 +90,9 @@ CHOICES = (1, 2, 4)
 DEFAULT_WEEKS, MAX_WEEKS = 2, 4
 CHOICE_WORDS = {1: "1주", 2: "2주", 4: "한 달"}
 GUIDE = "기간 선택: 1주·2주·한 달."
+# 달력 주로 그린 답의 첫 줄·읽는 법이 말하는 기간. / The period as the head and the caption say it when a calendar week is drawn.
+WEEK_WORDS = {weekspan.LAST: "지난주 월~일", weekspan.THIS: "이번 주 월요일부터", weekspan.BOTH: "지난주 월요일부터",
+              weekspan.SINCE: "지난주 월요일부터"}
 # 낱말 속 글자를 기간으로 읽지 않는다: "제한 달성"·"권한 주체" 의 "한 달"·"한 주", "일주일에 한 번"(주기), "3주차"(몇째 주),
 # "6개월 된 VM"(나이), "지난 13일 장애 이후"(날짜) -- 독립 재QA 611-R3-4·R3-5.
 # Not a period: "한 달"/"한 주" inside another word, "일주일에 한 번" (a frequency), "3주차" (the third week),
@@ -169,6 +174,7 @@ _BEFORE = re.compile(r"\b(instead)\s+of\s+|\b(rather\s+than)\s+|\b(not)\s+", re.
 _ARTICLE = re.compile(r"(?:(?:a|the|last|past)\s+)*", re.I)
 TURNED = "turned"       # the marker period_of returns for such a sentence
 SEVERAL = "several"     # ... and for a sentence naming two of the three
+UNTIL = "until"         # ... and for a week whose end cannot be read ("지난주부터 수요일까지")
 
 
 def _mentions(text: str) -> List[Tuple[int, int, Optional[int], str]]:
@@ -243,11 +249,69 @@ def period_of(request: str, name: str = "") -> Tuple[int, str]:
     if turned:
         return DEFAULT_WEEKS, f"{TURNED}:{turned}"
     picked = sorted({w for _s, _e, w, _t in said if w})
+    if not _lengths(said):
+        week = timeofday.until(text, int(time.time() * 1000))
+        if week is not None:
+            return (1, "") if week[1] else (DEFAULT_WEEKS, f"{UNTIL}:{week[0]}")
     if len(picked) == 1:
         return picked[0], ""
     if len(picked) > 1:
         return DEFAULT_WEEKS, f"{SEVERAL}:" + "·".join(t for _s, _e, w, t in said if w)
     return (DEFAULT_WEEKS, said[0][3]) if said else (DEFAULT_WEEKS, "")
+
+
+def _lengths(said: List[Tuple[int, int, Optional[int], str]]) -> List[str]:
+    """길이로 말한 기간("2주", "지난 7일")만. 달력 주("지난주")는 길이가 아니다. / The lengths said; a calendar week is none."""
+    return [t for _s, _e, w, t in said if w and not weekspan.kind(t)]
+
+
+def says_length(request: str, name: str) -> bool:
+    return bool(_lengths(_mentions(_period_text(request, name))))
+
+
+def _period_text(request: str, name: str) -> str:
+    """기간을 읽을 글: 안내 문구와 대상 이름을 뺀 문장. / The sentence without the guide and the target's name."""
+    text = (request or "").replace(GUIDE, " ").replace("1주·2주·한 달", " ")
+    return text.replace(name, " ") if name else text
+
+
+def _until_said(request: str, name: str, now: int):
+    """끝을 말한 기간(timeofday.until)이 이 그림을 정할 때만 그 값, 길이("2주")를 함께 말하면 그 길이가 정한다. / The stretch whose end is said,
+    only when it sets the period drawn: a length said wins."""
+    text = _period_text(request, name)
+    said = None if _lengths(_mentions(text)) else timeofday.until(text, now)
+    return said if said and said[1] else None
+
+
+def week_said(request: str, name: str = "") -> str:
+    """말한 "지난주"·"이번 주" 의 종류(weekspan.kind), 그 낱말이 이 그림의 기간을 정할 때만. 아니면 "".
+
+    관리자 결정 12-22: 지난주는 지난주 월~일, 이번 주는 월요일 0시부터 지금. 이 히트맵만 "지난주" 를 최근 7일로 그렸고 "이번 주" 는 읽지
+    않아 말없이 기본 2주였다. 고를 수 있는 길이 셋(1주·2주·한 달)은 그대로다: 길이를 함께 말하면("이번 주 2주 히트맵", "지난 7일") 그 길이가 정한다.
+    Which week the sentence says (weekspan.kind), only when that word sets the period drawn; else "". Admin decision 12-22:
+    지난주 is last Monday to Sunday, 이번 주 this Monday to now. This heatmap alone drew "지난주" as the last seven days and did
+    not read "이번 주", silently drawing two weeks. The three lengths on offer are unchanged, and a length said wins."""
+    text = _period_text(request, name)
+    return "" if _lengths(_mentions(text)) or period_of(request, name)[1] else weekspan.kind(text)
+
+
+def window(request: str, name: str, now: int) -> Tuple[int, int, int, str]:
+    """(시작, 끝, 주 수, 첫 줄의 기간 말). 끝은 들어가지 않는다. / (start, end exclusive, weeks, the period as the head says it)."""
+    weeks = period_of(request, name)[0]
+    # 말한 글 그대로 읽는다: 주의 종류로 다시 지은 말("지난주부터")은 "어제까지" 를 버려 오늘 표본이 섞였다.
+    # The sentence itself is read: rebuilt from the kind of week it lost its "어제까지", and today's samples came in.
+    text = _period_text(request, name)
+    ended = _until_said(request, name, now)
+    if ended:
+        begin, end = ended[1]
+        return begin, end, 1 if end - begin <= 7 * 86_400_000 else 2, ended[0]
+    week = week_said(request, name)
+    if week and week != weekspan.SEVEN:
+        begin, end = weekspan.span(text, now, KST)
+        return begin, end, 1 if week in (weekspan.LAST, weekspan.THIS) else 2, WEEK_WORDS[week]
+    # "지난주 대비" 처럼 달력 주로 읽지 않는 "지난주" 는 그렇다고 적는다. / A "지난주" not read as the calendar week says so.
+    said = "최근 7일" if week and weeks == 1 else f"지난 {weeks}주"
+    return now - weeks * 7 * 86_400_000, now, weeks, said
 
 
 def ask_back(odd: str) -> str:
@@ -258,6 +322,8 @@ def ask_back(odd: str) -> str:
     if kind == TURNED:
         return (f"'{word}' 을(를) 빼고 1주·2주·한 달 가운데 하나만 말해 주세요 -- 어느 기간인지 서버가 짐작하지 않습니다"
                 "(not guessed).")
+    if kind == UNTIL:
+        return f"'{word}' 부분을 {timeofday.UNTIL_EXAMPLES} 같은 형식으로 바꿔 다시 물어봐 주세요."
     if kind == SEVERAL:
         return f"히트맵은 한 번에 한 기간만 그립니다 -- '{word}' 중 하나만 골라 주세요(1주·2주·한 달)."
     return (f"히트맵 기간은 1주·2주·한 달 가운데 하나입니다 -- '{odd}' 은(는) 그리지 않습니다(not offered). "
@@ -272,6 +338,13 @@ def _said_suffix(request: str, name: str) -> str:
     # only asked back again when pressed (re-QA 611-R5-6). The bare chip draws the default, which offers the three.
     if odd:
         return ""
+    ended = _until_said(request, name, int(time.time() * 1000))
+    if ended:
+        return " " + ended[0]
+    week = week_said(request, name)
+    if week and week != weekspan.SEVEN:
+        # 칩이 "1주" 를 실으면 누른 답이 최근 7일이 된다. / A chip carrying "1주" would draw the last seven days when pressed.
+        return {weekspan.LAST: " 지난주", weekspan.THIS: " 이번 주"}.get(week, " 지난주부터")
     return "" if weeks == DEFAULT_WEEKS else " " + CHOICE_WORDS[weeks]
 
 
@@ -287,9 +360,9 @@ def period_chips(target: str, metric_word: str, weeks: Optional[int] = None) -> 
 MODES = ("table", "mermaid", "html")
 # 모드 낱말은 이름 안을 보지 않는다 -- "html-web01 CPU 히트맵" 의 html 이 모드로 읽혔다(#339 2-8).
 # The mode word must not match inside a name (#339 2-8): "html-web01" names a VM, not a mode.
-# 밑줄과 점도 이름의 글자다(밑줄은 suspect._W 의 경계와 같고, 점은 여기서만 본다) -- "kr_html_01 CPU 히트맵", "web.html.lab CPU 히트맵" 이 html 모드가 됐다
+# 밑줄과 점도 이름의 글자다(밑줄은 suspect._W 의 경계와 같고, 점은 여기서만 본다) -- "ks_html_01 CPU 히트맵", "web.html.lab CPU 히트맵" 이 html 모드가 됐다
 # (#372 8, #658 O-22). 문장 끝의 마침표("… html.")는 이름이 아니라 그대로 모드다.
-# An underscore and a dot are name characters too (the underscore as in suspect._W; the dot only here): "kr_html_01" and "web.html.lab"
+# An underscore and a dot are name characters too (the underscore as in suspect._W; the dot only here): "ks_html_01" and "web.html.lab"
 # switched the mode. A full stop ending the sentence ("… html.") is not a name and still is the mode.
 _MODE_WORD = re.compile(r"(?<![A-Za-z0-9_-])(?<![A-Za-z0-9]\.)(html|mermaid|머메이드)(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9])", re.I)
 # 칸 표식 두 벌(BRCM_EMOJI, 11-02 관리자): "legacy"(기본) 는 2019년 이전 이모지 글꼴에도 있는 ✅ 🔶 ⚠️ 🔴, "modern" 은
@@ -552,10 +625,11 @@ def week_table(grid: Dict[Tuple[int, int], Tuple[float, int]], step: int) -> str
     return "\n".join(lines)
 
 
-def caption(mode: str, weeks: int, folded: int = 0) -> str:
+def caption(mode: str, weeks: int, folded: int = 0, said: str = "") -> str:
     """히트맵 바로 아래 한 줄(읽는 법). mermaid 격자만 요일이 세로, 시가 가로다 -- 표·html 은 반대다. 숫자는 싣지 않는다.
     One line under the heatmap. Only the mermaid grid has weekdays down and hours across; the table and the html grid are the other
     way round. No numbers."""
+    said = said or f"지난 {weeks}주"
     axes = "가로는 시(KST), 세로는 요일" if mode == "mermaid" else "가로는 요일, 세로는 시(KST)"
     if folded:
         # 접힌 단은 캡션도 줄인다 -- 24행 표의 캡션·note 그대로면 12행으로 접어도 74자가 남아 넘쳤다(#338).
@@ -565,8 +639,8 @@ def caption(mode: str, weeks: int, folded: int = 0) -> str:
         # "가장 높은 1시간" -- "높은 시간의 평균" 은 "높은 시간들의 평균" 으로도 읽혔다(M7 QA L1).
         # "the single highest hour": the shorter wording also read as a mean of the high hours (M7 QA L1).
         return (f"{CAPTION_MARK}읽는 법: {axes} -- 상한에 맞춰 {folded}시간을 한 칸으로 접음(그중 가장 높은 1시간의 값, "
-                f"지난 {weeks}주), 색은 위 구간.")
-    return (f"{CAPTION_MARK}읽는 법: {axes}, 칸 하나는 지난 {weeks}주 그 요일·시의 평균(%)이고 색은 위에 적은 "
+                f"{said}), 색은 위 구간.")
+    return (f"{CAPTION_MARK}읽는 법: {axes}, 칸 하나는 {said} 그 요일·시의 평균(%)이고 색은 위에 적은 "
             f"구간입니다.")
 
 
@@ -631,13 +705,26 @@ async def answer(svc, request: str, name: str, budget: Optional[int]) -> Dict[st
     cap -= slowdown.note_cost(kind_note)
     key, label = METRICS[which]
     now = int(time.time() * 1000)
-    begin = now - weeks * 7 * 86400000
-    tried = (key,) + FALLBACK_KEYS.get(key, ())
-    series = await slowdown._series(svc, picked["id"], [(k, label, "%", True) for k in tried], begin, now, 1)
+    begin, end, weeks, said = window(request, target, now)
+    # 종류마다 먼저 읽는 CPU 키는 추이·용량·overall 과 같은 규칙(_latency_key_for_kind: 호스트·클러스터는 Capacity Usage,
+    # VM 은 (DEP) Usage)으로 고른다 -- 히트맵만 표의 키(DEP)를 먼저 읽어 같은 esx09 가 히트맵 33%, 추이 66% 였고, DEP 가 3점뿐인
+    # 클러스터는 3칸 히트맵이었다(#956 O-33, 관리자 결정 12-09 "Capacity Usage 우선"). 다른 이름은 그 키가 없을 때의 대체로 남는다.
+    # The CPU key read first per kind follows the trend/capacity/overall rule (_latency_key_for_kind: Capacity Usage for
+    # hosts and clusters, (DEP) Usage for VMs). The heatmap alone read the table's key (DEP) first, so the same esx09
+    # was 33% on the heatmap and 66% on the trend, and a cluster with 3 DEP points drew 3 cells (#956 O-33, admin
+    # 12-09 "Capacity Usage first"). The other name stays as the fallback for an object without that key.
+    first = svc._latency_key_for_kind(key, picked.get("kind"))
+    tried = (first,) + tuple(k for k in (key,) + FALLBACK_KEYS.get(key, ()) if k != first)
+    series = await slowdown._series(svc, picked["id"], [(k, label, "%", True) for k in tried], begin, end, 1)
     # 읽은 이름을 답에 남긴다 -- used·data 의 statKey 는 실제로 값을 준 이름이다.
     # The key that actually answered is the one recorded in used/data.
     key = next((k for k in tried if series.get(k)), key)
-    pts = series.get(key) or []
+    # 묶음 시각은 구간의 끝이다(trend.stats_of·timeofday.mask_series 와 같음). 158 의 하루 묶음은 23:59 로 찍혀 제 시간의 칸에 들지만,
+    # 정각으로 찍히면 월요일 0시가 일요일 23~24시의 값이다 -- 1ms 당겨 두 꼴을 같은 칸에 둔다(#1176 Codex: 닫힌 주의 마지막 시간을 버렸다).
+    # A roll-up is stamped at its end. Stamped 23:59:59.999 it is in its own hour already; stamped on the hour, Monday 00:00
+    # is Sunday's last hour, which a closed week lost. One millisecond back puts both in the same cell.
+    # The start bounds an open window too: "this week" would otherwise show last Sunday's 23:00 cell (Codex, e4d398b).
+    pts = [(t - 1, x) for t, x in series.get(key) or [] if begin <= t - 1 and (end == now or t - 1 < end)]
     if not pts:
         # 이 히트맵이 그리는 종류(VM·호스트·클러스터)가 아니면 그렇다고 같은 줄에 -- "데이터스토어 CPU 히트맵" 의 "읽지 못했습니다" 가
         # 수집이 끊긴 것과 그 종류에 지표가 없는 것을 가르지 못했다(#658 O-34, QA R693-5). 판정은 하지 않는다: 값 0개는 사실이고
@@ -647,28 +734,40 @@ async def answer(svc, request: str, name: str, budget: Optional[int]) -> Dict[st
         why = ("" if picked.get("kind") in DRAWN_FOR_ANOTHER_KIND else
                f" -- {slowdown.kind_label(picked.get('kind'))} 종류에는 이 지표가 없을 수 있습니다"
                f"(이 히트맵은 VM·호스트·클러스터의 CPU·메모리 사용률을 그립니다)")
+        # 월요일 0시대의 "이번 주" 는 못 읽은 것이 아니라 아직 묶음이 없다(QA P3). / Before Monday 01:00 no hour of this week has closed: nothing failed.
+        early = end == now and now - begin < 3_600_000
         return slowdown.noted({"ok": True, "status": 200, "data": [], "error": "no_data",
-                "detail": f"{picked['name']} 의 {label}({', '.join(tried)}) 지난 {weeks}주 데이터가 없습니다.",
-                "suggested_reply": f"{picked['name']} 의 {label} 지난 {weeks}주 데이터를 Operations 에서 읽지 못했습니다{why}.",
+                "detail": f"{picked['name']} 의 {label}({', '.join(tried)}) {said} 데이터가 없습니다.",
+                "suggested_reply": (f"{picked['name']} 의 {label} 히트맵 -- 이번 주는 아직 끝난 1시간 구간이 없습니다(월요일 0시부터 지금까지)." if early else
+                                    f"{picked['name']} 의 {label} {said} 데이터를 Operations 에서 읽지 못했습니다{why}."),
                 # 물은 이름을 모두 -- detail 은 둘을 말하는데 used 는 하나만 남겼다(리뷰 F3).
                 # Every name asked: the detail named both while `used` kept one (review F3).
                 "used": {"op_id": "post_suite_api_api_resources_stats_query", "resource": picked["name"],
                          "statKey": ", ".join(tried)}}, kind_note)
     grid = cells(pts)
     ns = [n for _, n in grid.values()]
-    years = {_dt.datetime.fromtimestamp(x / 1000.0, KST).year for x in (begin, now)}
+    years = {_dt.datetime.fromtimestamp(x / 1000.0, KST).year for x in (begin, end - 1)}
     hol = B.holidays_kr(years)
     hol_days = sorted(d.strftime("%m-%d") for d in hol
                       if _dt.datetime.fromtimestamp(begin / 1000.0, KST).date() <= d
-                      <= _dt.datetime.fromtimestamp(now / 1000.0, KST).date() and d.weekday() < 5)
+                      <= _dt.datetime.fromtimestamp((end - 1) / 1000.0, KST).date() and d.weekday() < 5)
     # 동률이면 이른 요일·시 / ties go to the earliest weekday and hour, so the head line is deterministic.
     # 동률이 여럿이면 그렇다고 말한다 -- 158 에서 월~금 14시 90% 다섯 칸을 한 칸인 듯 단언했다(#339 2-6).
     # With several cells tied the head says so (#339 2-6): five 90% cells read as one on 158.
     peak = min(grid.items(), key=lambda kv: (-round(kv[1][0], 6), kv[0][0], kv[0][1]))
     ties = sum(1 for v, _ in grid.values() if round(v, 6) == round(peak[1][0], 6))
     tie_said = f" (동률 {ties}칸 중 첫째)" if ties > 1 else ""
-    head = (f"{picked['name']} {label} 히트맵(heatmap) -- 지난 {weeks}주({slowdown.kst(begin)[:5]}~{slowdown.kst(now)[:5]} KST) "
-            f"요일×시 평균(%), 1시간 롤업, 칸당 표본 {min(ns)}~{max(ns)}개. "
+    # 168칸이 다 차지 않았으면 몇 칸에 값이 있는지 적는다 -- 고른 키("값이 한 점이라도 있는 첫 키")가 듬성하면 칸이 비고,
+    # 빈 표를 "부하 없음" 으로 읽을 수 있었다(#992 2번, R989 P3-1).
+    # Say how many of the 168 cells hold a value when not all do: a sparse first key left cells empty, readable as no load.
+    # 한 칸 모자람은 경계 정렬로 보통이다(vmotion 의 결손 판정과 같은 까닭 -- 정시가 아닌 때의 1주는 167칸, R1000 P3-2).
+    # One cell short is the usual boundary alignment (a 1-week grid asked off the hour has 167 -- R1000 P3-2).
+    filled = len(grid)
+    # 이번 주의 빈 칸은 대개 아직 오지 않은 요일이다. / In this week's grid a blank is mostly a day still to come.
+    blank = "아직 안 온 시간이거나 모름, 0 이 아님" if week_said(request, target) == weekspan.THIS else "0 이 아니라 모름"
+    filled_said = f", 168칸 중 {filled}칸에 값(빈 칸은 {blank})" if filled < 167 else ""
+    head = (f"{picked['name']} {label} 히트맵(heatmap) -- {said}({slowdown.kst(begin)[:5]}~{slowdown.kst(end - 1)[:5]} KST) "
+            f"요일×시 평균(%), 1시간 롤업, 칸당 표본 {min(ns)}~{max(ns)}개{{filled}}. "
             f"가장 높은 칸: {DAYS[peak[0][0]]} {peak[0][1]:02d}시 {peak[1][0]:.0f}%{tie_said}. "
             f"색: {glyphs()[0]}<50 {glyphs()[1]}50~80 {glyphs()[2]}80~95 {glyphs()[3]}≥95"
             + (f". 휴일 처리(holidays, 요일 열에 포함): {', '.join(hol_days)}" if hol_days else "") + "."
@@ -677,11 +776,23 @@ async def answer(svc, request: str, name: str, budget: Optional[int]) -> Dict[st
     # 한 단 내려가 사라졌다(독립 재QA 611-R3-2).
     # The folded rungs drop the guide from the head (the chips carry it): the longer head cost long names their table
     # at a 1,000 cap (re-QA 611-R3-2).
-    bare, head = head, head + " " + GUIDE
+    # 칸 수 구절은 접지 않은 표의 머리줄에만 -- 접는 단의 머리줄(bare)에 넣었더니 상한 1,000 에서 듬성한 표 149개가 머리줄만 남았고
+    # (R1000 P2), 접은 칸은 빈 시간을 보이지 않아 "빈 칸" 이 표와 맞지 않았다(P3-1). 접는 단은 끝에서 짧은 꼴을 자리가 있을 때만 넣는다.
+    # The cell count goes in the unfolded head only: in the folded rungs' head (bare) it cost 149 sparse tables at a 1,000
+    # cap (R1000 P2), and a folded cell shows no blank hour (P3-1). The folded rungs get a short form at the end if it fits.
+    hours = timeofday.time_mask(request)
+    if hours is not None and hours[1] is not None and len(hours[1]) < 24:
+        # "매일 9시~18시 히트맵": 24시간을 다 그리면서 그 말을 버렸다. / All 24 hours were drawn and the words dropped in silence.
+        head += f" 시간대 '{hours[0]}' 은(는) 거르지 않음(all hours drawn)."
+    elif hours is None and timeofday.CLOCKS.search(request):
+        # 날을 말하지 않은 "9시부터 18시까지 히트맵" 도 같다. / The same with no day said.
+        head += f" 시간대 '{timeofday.CLOCKS.search(request).group(0).strip()}' 은(는) 거르지 않음(all hours drawn)."
+    bare = head.replace("{filled}", "")
+    head = head.replace("{filled}", filled_said) + " " + GUIDE
     mode = mode_of(request)
     body = {"mermaid": lambda: mermaid(grid), "html": lambda: html(grid, f"{picked['name']} {label}"),
             "table": lambda: table(grid)}[mode]()
-    reply = head + "\n\n" + body + "\n\n" + caption(mode, weeks)
+    reply = head + "\n\n" + body + "\n\n" + caption(mode, weeks, said=said)
     other = "메모리" if which == "cpu" else "CPU"
     out = {"status": "ok", "ok": True, "reply": reply,
            "data": {"target": picked["name"], "statKey": key, "weeks": weeks,
@@ -696,7 +807,7 @@ async def answer(svc, request: str, name: str, budget: Optional[int]) -> Dict[st
     from .tools import wire_len
     if mode != "table" and wire_len(out) > cap:
         # 격자 그림이 상한을 넘으면 표로 (mermaid 는 약 2,900자, html 약 1,400자). / Past the cap the table is the answer.
-        out["reply"] = head + "\n\n" + table(grid) + "\n\n" + caption("table", weeks)
+        out["reply"] = head + "\n\n" + table(grid) + "\n\n" + caption("table", weeks, said=said)
         out["used"]["heatmap_mode"] = f"{mode} -> table (over cap)"
     else:
         out["used"]["heatmap_mode"] = mode
@@ -716,7 +827,7 @@ async def answer(svc, request: str, name: str, budget: Optional[int]) -> Dict[st
         if wire_len(out) <= cap:
             break
         rows = 24 // step
-        out["reply"] = bare + "\n\n" + table(fold(grid, step), step=step) + "\n\n" + caption("table", weeks, folded=step)
+        out["reply"] = bare + "\n\n" + table(fold(grid, step), step=step) + "\n\n" + caption("table", weeks, folded=step, said=said)
         out["note"] = (f"Print `reply` as is -- the head line, the {rows}-row folded table with the emoji in each "
                        "cell and the ※ line. Do not summarise.")
         out["used"]["heatmap_mode"] = f"{base} -> folded {rows} rows (over cap)"
@@ -728,6 +839,11 @@ async def answer(svc, request: str, name: str, budget: Optional[int]) -> Dict[st
                         "요일·1시간의 값(그 시간 내내가 아님), 색은 위 구간.").replace("요일 열에 포함", "평일 열에 포함")
         out["note"] = "Print `reply` as is -- the head line, the 6-row weekday/weekend table and the ※ line."
         out["used"]["heatmap_mode"] = f"{base} -> weekday/weekend 6 rows (over cap)"
+    if filled_said and out["reply"].startswith(bare) and wire_len(out) <= cap:
+        short = bare.replace(f"칸당 표본 {min(ns)}~{max(ns)}개", f"칸당 표본 {min(ns)}~{max(ns)}개, 값 있는 1시간 칸 {filled}/168", 1)
+        tried = dict(out, reply=short + out["reply"][len(bare):])
+        if wire_len(tried) <= cap:
+            out["reply"] = tried["reply"]
     if wire_len(out) > cap:
         out["reply"] = bare + "\n\n(표가 상한에 들어가지 않아 생략했습니다 -- 가장 높은 칸은 첫 줄에 있습니다.)"
         out["note"] = "Print `reply` as is."

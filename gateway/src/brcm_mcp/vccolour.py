@@ -31,7 +31,7 @@ import os
 import re
 from typing import Any, Dict, List, Optional
 
-from . import incident
+from . import envswitch, incident
 from .vmtopo import fullest_fitting
 
 ROUTE = "vcenter-colour"
@@ -58,7 +58,7 @@ _NOT = re.compile(r"로그|logs?\b|syslog|이벤트|events?\b|변경|바뀐|바�
 
 
 def enabled() -> bool:
-    return os.getenv("BRCM_VC_COLOUR", "on").strip().lower() not in ("0", "off", "false", "no")
+    return envswitch.on("BRCM_VC_COLOUR")
 
 
 def cap() -> int:

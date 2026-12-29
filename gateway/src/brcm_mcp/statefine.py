@@ -30,7 +30,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import infra, issues
+from . import envswitch, infra, issues
 from .fleet import SIDE_READ
 from .incident import FAILED, VC_ALARM_REQUEST, Asker, Call
 from .vmtopo import wire_len
@@ -42,18 +42,14 @@ ASK_SOURCE = "gateway-state-ask"
 FINE_INFRAS = 6
 
 
-def _on(name: str) -> bool:
-    return os.getenv(name, "on").strip().lower() not in ("off", "0", "false", "no")
-
-
 def fine_enabled() -> bool:
     """BRCM_ISSUES_FINE=off: "괜찮아?" is the summary as #780 answered it."""
-    return _on("BRCM_ISSUES_FINE")
+    return envswitch.on("BRCM_ISSUES_FINE")
 
 
 def ask_enabled() -> bool:
     """BRCM_STATE_ASK=off: "vMotion 이후 상태 어때?" is the product's answer as on #780."""
-    return _on("BRCM_STATE_ASK")
+    return envswitch.on("BRCM_STATE_ASK")
 
 
 # ------------------------------------------------------------------ G-65: is it fine?
@@ -221,6 +217,10 @@ def _vc_part(look: Look, alarms: Dict[str, Any], whose: str = "") -> None:
         look.some.append(f"{label} {got[0]}건" + (f"(red {got[1]})" if got[1] else ""))
     else:
         look.zero.append(f"{label} 0건")
+    # The clusters the summary under this verdict calls red or yellow (issues.read_vcenter_only): never beside "정상".
+    bad = (alarms.get("clusters") or {}).get("bad")
+    if bad:
+        look.some.append(f"vCenter{f'({whose})' if whose else ''} 클러스터 상태 주의 {issues.clusters_said(bad)}")
 
 
 NSX_NOT_SUMMED = f" NSX 알람은 정리에 들지 않습니다 — '{issues.NSX_ALARM_REQUEST}' 로 봅니다."
@@ -246,6 +246,35 @@ def _nsx_part(look: Look, alarms: Dict[str, Any], whose: str = "") -> None:
     # The summary under the verdict has no NSX section: the line says where the alarms it counts are seen -- once.
     if NSX_NOT_SUMMED not in look.note:
         look.note += NSX_NOT_SUMMED
+
+
+AVI_KIND = "Avi 문제 객체"
+
+
+def _avi_part(look: Look, avi: Optional[Dict[str, Any]]) -> None:
+    """Avi's problem objects (issues.read_avi), counted only where avi_query is mounted (admin 12-06 21:11)."""
+    avi = avi if isinstance(avi, dict) else {"error": FAILED}
+    if "problems" not in avi:
+        look.unread.append(f"Avi 문제 객체({str(avi.get('error') or FAILED).replace('Avi 가 ', '')})")
+        return
+    look.kinds.append(AVI_KIND)
+    rows = avi["problems"]
+    if rows:
+        look.some.append(f"Avi 문제 객체 {avi.get('count', len(rows))}개")
+    elif not avi.get("complete"):
+        # A summary that could not read every inventory says nothing is wrong only where it looked.
+        look.unread.append("Avi 문제 객체(일부 목록을 읽지 못함)")
+    else:
+        look.zero.append("Avi 문제 객체 0개")
+
+
+def _password_part(look: Look, pw: Optional[Dict[str, Any]]) -> None:
+    """Expired passwords (issues.read_passwords, the read the summary's line shows) are something not fine: "모두 정상"
+    was said over "비밀번호 만료 4개 계정" in the summary under it (admin 12-16 23:00 put them in the summary). Expiring
+    ones alone and a read that failed leave the verdict as it was: the verdict's parts are alerts and alarms, and a
+    password read Operations could not answer is not one of the reads "모두 정상" lists."""
+    if isinstance(pw, dict) and "error" not in pw and pw.get("expired"):
+        look.some.append(f"비밀번호 만료 계정 {pw['expired']}개")
 
 
 @dataclass
@@ -317,7 +346,8 @@ Reads = List[Tuple["infra.Site", Dict[str, Any]]]
 
 def look_mounted(mounted: Dict[str, bool], ops: Dict[str, Any], alarms: Dict[str, Any],
                  others: Optional[Reads] = None, own: str = "", nsx: Optional[Dict[str, Any]] = None,
-                 nsx_others: Optional[List[Tuple[NsxPlace, Dict[str, Any]]]] = None, nsx_own: str = "") -> Look:
+                 nsx_others: Optional[List[Tuple[NsxPlace, Dict[str, Any]]]] = None, nsx_own: str = "",
+                 avi: Optional[Dict[str, Any]] = None) -> Look:
     """The infrastructure the mounted products read: Operations' list and vCenter's alarms, as issues.run read them --
     its other vCenters (`others`: a VCF instance's workload domains, read_sites), each by name, and the mounted NSX's
     alarms (`nsx`, read_nsx_alarms) when nsx_query is mounted, with the instance's other NSX Managers (`nsx_others`,
@@ -341,6 +371,8 @@ def look_mounted(mounted: Dict[str, bool], ops: Dict[str, Any], alarms: Dict[str
         _nsx_part(look, nsx if nsx is not None else {"error": FAILED}, nsx_own if named else "")
         for place, read in nsx_others or []:
             _nsx_part(look, read, place.name)
+    if mounted.get("avi"):
+        _avi_part(look, avi)
     return look
 
 
@@ -522,7 +554,7 @@ async def estate_fine(call: Call, mounted: Dict[str, bool], estate: List["infra.
     a legacy one, another VCF instance's, a workload domain of the mounted instance -- its own copy (read_sites), all
     in parallel under the summary's time and call limits."""
     limit = limit or issues.cap()
-    ask = Asker(call, issues.CALL_TIMEOUT, issues.TOTAL_BUDGET, issues.MAX_CALLS)
+    ask = Asker(call, issues.CALL_TIMEOUT, issues.TOTAL_BUDGET, issues.MAX_CALLS + (1 if mounted.get("avi") else 0))
 
     async def one_of(one: "infra.Infra") -> Look:
         own = next((site for site in one.sites if site.call is call), None)
@@ -552,11 +584,17 @@ async def estate_fine(call: Call, mounted: Dict[str, bool], estate: List["infra.
 
             async def nsx_lane():
                 return await read_nsx_alarms(ask, f"{one.shown}:{NSX_KEY}") if mounted.get("nsx") else None
+
+            async def avi_lane():
+                if not mounted.get("avi"):
+                    return None
+                got, why = await ask(f"{one.shown}:avi_summary", "avi_query", {"request": issues.AVI_SUMMARY_REQUEST})
+                return issues.read_avi(got) if not why else {"error": why}
             others = _same_instance(one, call)
             nsx_own, places = nsx_places(one) if mounted.get("nsx") else ("", [])
-            ops, alarms, nsx, reads, nsx_reads = await asyncio.gather(
-                ops_lane(), vc_lane(), nsx_lane(), read_sites(others, ask), read_nsx_places(places, ask))
-            return look_mounted(mounted, ops, alarms, reads, own.name, nsx, nsx_reads, nsx_own)
+            ops, alarms, nsx, reads, nsx_reads, avi = await asyncio.gather(
+                ops_lane(), vc_lane(), nsx_lane(), read_sites(others, ask), read_nsx_places(places, ask), avi_lane())
+            return look_mounted(mounted, ops, alarms, reads, own.name, nsx, nsx_reads, nsx_own, avi)
         reads = await read_sites(one.sites, ask)
         return look_sites(one, reads)
 
@@ -606,7 +644,8 @@ async def answer(call: Call, mounted: Dict[str, bool], request: str, name: str =
         def lead(ops, alarms, besides=None):
             besides = besides or {}
             look = look_mounted(mounted, ops, alarms, besides.get("sites"), own, besides.get("nsx"),
-                                besides.get("nsx_sites"), besides.get("nsx_own", ""))
+                                besides.get("nsx_sites"), besides.get("nsx_own", ""), besides.get("avi"))
+            _password_part(look, besides.get("passwords"))
             look.unseen = list(unseen)
             # The verdict in `used` as with several infrastructures, measured with the answer (review A783-2: with one
             # infrastructure it was in the reply's words alone).

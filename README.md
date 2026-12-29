@@ -1,20 +1,26 @@
 # VCF MCP Server
 
 VMware Cloud Foundation(VCF)과 vSphere 환경을 자연어로 조회하는 **MCP 서버 어플라이언스**입니다.
-vCenter, NSX, VCF Operations, VCF Operations for Logs를 하나의 MCP 엔드포인트로 묶고,
+vCenter, NSX, VCF Operations, VCF Operations for Logs(그리고 선택으로 Avi Load Balancer·VCF Operations for Networks)를 하나의 MCP 엔드포인트로 묶고,
 제품 문서와 KB 검색도 함께 제공합니다. 모든 호출은 **읽기 전용**입니다.
 
-- 버전: **1.0** (`VERSION` 파일)
+- 버전: **1.1** (`VERSION` 파일)
 - 이 저장소만 있으면 OVA를 직접 만들어 vCenter에 배포할 수 있습니다. KB 묶음(`kb/`)도 함께 들어 있어 따로 받을 것이 없습니다.
 
 ```
 git clone  ──▶  build-ova.sh (Packer)  ──▶  dist/brcm-mcp-<버전>-<커밋>.ova  ──▶  deploy-ova.sh (ovftool)  ──▶  MCP 엔드포인트
 ```
 
+## 1.1에서 달라진 점
+
+Avi Load Balancer와 VCF Operations for Networks를 연결할 수 있고, VM 이름으로 로드밸런서를 찾거나 표의 번호로 이어서 물을 수 있습니다.
+전체 내용은 [릴리스 노트](docs/RELEASE-NOTES-1.1.md)에 있고, 80초짜리 [소개 영상](docs/VCF-MCP-Server-1.1-intro.mp4)도 있습니다(소리 없음).
+
 ## 빠른 시작
 
 준비할 것과 단계별 설명은 [docs/MANUAL.md](docs/MANUAL.md)에 있습니다.
 고객에게 건넬 슬라이드 런북(화면 캡처 포함)은 [docs/VCF-MCP-Server-Runbook-v1.0.pptx](docs/VCF-MCP-Server-Runbook-v1.0.pptx)입니다. 명령과 값의 기준은 매뉴얼입니다.
+Private AI Services(PAIS) 3.0 자체의 구축은 [docs/PAIS3_0_runbook_v1_0_public.pdf](docs/PAIS3_0_runbook_v1_0_public.pdf)를 보십시오. 화면과 값은 랩 환경의 예시입니다.
 
 ```bash
 git clone https://github.com/Heungryeol/VCF-MCP-server.git && cd VCF-MCP-server
@@ -45,13 +51,14 @@ vSphere Client의 "OVF 템플릿 배포"로 배포해도 됩니다. 배포 화�
 
 | 경로 | 내용 |
 |---|---|
-| `gateway/` | 네 제품 서버를 한 엔드포인트로 묶는 게이트웨이 |
-| `servers/` | 제품별 MCP 서버 (vcenter, nsx, vcf-ops, vcf-logs) |
+| `gateway/` | 제품 서버를 한 엔드포인트로 묶는 게이트웨이 |
+| `servers/` | 제품별 MCP 서버 (vcenter, nsx, vcf-ops, vcf-logs, avi, ni) |
 | `kb/` | 적재되는 제품 문서·KB 묶음 |
 | `deploy/ova/` | OVA 빌드(Packer)·배포(ovftool)·첫 부팅 설정 |
 | `deploy/photon/` | 설치·업데이트 스크립트, 설정 템플릿, `brcm-setup` 이 쓰는 도구 |
-| `deploy/airgap/` | 인터넷이 없는 환경으로 옮기는 키트 |
+| `deploy/airgap/` | 업데이트 파일 만들기·적용(`make-update.sh`, `brcm-setup update --file`) |
 | `docs/MANUAL.md` | 매뉴얼 (OVA 만들기 → 배포 → 인프라 연결 → 동작 방식) |
+| `docs/RELEASE-NOTES-1.1.md` | 1.1 릴리스 노트 |
 
 ## 버전
 

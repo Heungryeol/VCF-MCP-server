@@ -43,6 +43,7 @@ import os
 import re
 from typing import Any, Dict, List, Optional
 
+from . import envswitch
 from .plain import finished_chips, with_chips
 from .vmtopo import wire_len
 
@@ -99,7 +100,7 @@ MAX_CHIPS = 6
 
 
 def enabled() -> bool:
-    return os.getenv("BRCM_LOGS_DOCS", "on").strip().lower() not in ("off", "0", "false", "no")
+    return envswitch.on("BRCM_LOGS_DOCS")
 
 
 def cap(tool: str) -> int:

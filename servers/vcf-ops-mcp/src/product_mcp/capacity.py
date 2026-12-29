@@ -12,9 +12,10 @@ from __future__ import annotations
 
 import datetime as _dt
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from . import suggest
+from . import specfit, suggest, weekspan
+from .objname import first_label
 
 KST = _dt.timezone(_dt.timedelta(hours=9))
 
@@ -155,12 +156,16 @@ def asks_vm_fit(request: str) -> bool:
 
 async def vm_fit(svc, request: str, name: str, budget) -> Optional[Dict[str, Any]]:
     """클러스터마다 (남은 CPU ÷ VM 평균 CPU, 남은 메모리 ÷ VM 평균 메모리) 중 작은 쪽. 어림이라고 적는다."""
+    refused = await overlap_refusal(svc, request)
+    if refused is not None:
+        return refused
     found = await svc._pick_clusters(request, name)
     if found is None:
         return {"error": "not_found", "detail": "ClusterComputeResource 0개."}
     clusters, picked, asked, miss = found
     if miss:
         return no_such_cluster(asked, clusters)
+    out_note, out_used = exclusion_not_applied(request, clusters, picked)
     cpu_label, cpu_keys = HEADROOM_KEYS[0][0], HEADROOM_KEYS[0][1]
     mem_label, mem_keys = HEADROOM_KEYS[1][0], HEADROOM_KEYS[1][1]
     ckey, cpu_left = await _first_key(svc, picked, cpu_keys)
@@ -194,6 +199,7 @@ async def vm_fit(svc, request: str, name: str, budget) -> Optional[Dict[str, Any
                       f"올릴 수 있는 것으로 어림됩니다(CPU {r['CPU 기준(by CPU)']}, 메모리 {r['메모리 기준(by memory)']} 중 작은 쪽"
                       + (", 이미 부족" if r["더 올릴 수 있는 VM(estimate)"] == "약 0대" else "") + ")"
                       for r in first) + ".") if first else "어림에 쓸 남은 용량 또는 VM 크기 값 0개입니다."
+    head += out_note
     info = [("계산(Method)", f"남은 용량(Operations 용량 분석 demand, {cpu_label}·{mem_label}) ÷ 켜진 VM 의 평균 실사용량 -- "
                            "VM 구성 사양(할당 vCPU·메모리) 기준과는 다름, HA 예약·정책 버퍼는 Operations 값에 반영, 어림(estimate)")]
     if notes:
@@ -202,7 +208,7 @@ async def vm_fit(svc, request: str, name: str, budget) -> Optional[Dict[str, Any
     if missing:
         info.append(("값 없음(no value for)", ", ".join(missing) + " 남은 용량"))
     return _fit_rows(svc, head, info, rows, budget or svc.config.max_response_chars, "클러스터 이름 순",
-                     {"statKeys": [k for k in (ckey, mkey) if k], "basis": "OnlineCapacityAnalytics"})
+                     dict({"statKeys": [k for k in (ckey, mkey) if k], "basis": "OnlineCapacityAnalytics"}, **out_used))
 
 
 async def _vms_of(svc, cluster_id) -> List[str]:
@@ -243,6 +249,132 @@ RUNWAY_WORDS = ("언제 부족", "부족해", "부족해질", "언제 꽉", "꽉
                 # "ks-mgmt-cl01 얼마나 더 버틸 수 있어?" -- the gateway hands the sentence over by these words
                 # (backends.ops_capacity_words) and "더" sat between (A's L1 on #152, 2026-10-31).
                 "더 버틸", "더 버텨", "버틸 수 있", "버틸수 있")
+# "다음 달 용량 예측" was no_match on 159 (#905): a forecast of capacity is what the runway answer computes. Kept out of
+# RUNWAY_WORDS (the gateway hands sentences over by that list -- "VKS 용량 예측" asked of vcenter_query went to the cluster
+# runway, review R926-P2-1) and taken only with nothing else asked: another object, alerts, how-to, a report.
+# 한 낱말 "예측" 은 넣지 않는다 -- "장애 예측"·"GPU 가용 용량 예측"(자기 경로) 이 여기로 올 수 있다.
+FORECAST_WORDS = ("용량 예측", "용량예측", "capacity forecast")
+_FORECAST_NOT = re.compile(r"슈퍼바이저|네임스페이스|콘텐츠|라이브러리|알림|알람|경보|정확도|설명|설정|방법|어떻게|기능|리포트|보고서|"
+                           r"문서|대비|실제|파드|라이선스|"
+                           r"(?<![a-z])(?:vks|supervisor|namespaces?|content|library|vcenter|nsx|alerts?|alarms?|accuracy|"
+                           r"explain|configure|how|features?|reports?|kb|docs?|documents?|vs|actual|pods?|pvcs?|licen[cs]es?)"
+                           r"(?![a-z])", re.I)
+
+
+# 아직 오지 않은 때(#905): "다음 분기까지 얼마나 버틸 수 있어?" 를 기간 읽기가 못 읽어 _unread_time 이 거절했다 --
+# 남은 기간 예측은 앞을 보는 답이라 그 때는 읽은 기간이 아니라 견줄 끝이다. 이름을 뗀 문장에서만 쓴다(호출부).
+# A time still to come (#905): the period reader cannot read "다음 분기" and _unread_time refused a forecast question.
+# For a runway answer that time is the horizon to compare against, not a window to read.
+# A part of the period after it ("내년 상반기", "다음 달 말", "다음 분기 중반"): read, or "내년 상반기까지" was compared with
+# the end of next year (review R926-P2-2).
+_QUAL = r"(?:\s*(상반기|하반기|초|중순|중반|말|[1-4]\s*분기|1[0-2]\s*월|[1-9]\s*월))?"
+_CAL = re.compile(
+    r"(?<![가-힣])(?:(다음|오는)\s*(주|달|분기|해|년)|(내년|내달|익월|차주))" + _QUAL +
+    # 낱말이 이어지면 다른 말이다("다음 주요 클러스터", "다음 해결 방법", "다음 달력") -- 조사·끝만 받는다.
+    # A glued syllable makes another word ("주요", "해결", "달력"); only an end or a particle follows.
+    r"(?=$|[\s?.!,~]|까지|에|안|동안|내|의|도|쯤|은|는|이)(?!이[가-힣])")
+# A date said as the end ("3월 31일 안에", "2027년 3월 31일까지", "12월 말까지"): its "31일 안에" is no length of 31 days
+# from today -- read so, the verdict said "그때까지 버팀" for a cluster short in March (review R926-P1-1).
+_DATE = re.compile(r"(?<!\d)(?:(?:(?P<y4>\d{4})|'?(?P<y2>\d{2}))\s*년\s*도?\s*)?(?P<mo>\d{1,2})\s*월\s*(?:(?P<d>\d{1,2})\s*일|(?P<end>말))\s*"
+                   r"(?:까지|안에|내에|이내|전에|전까지|까지는)")
+# A year word bound to the date: only a particle, "도" or "기준" between ("내년도 12월 31일까지", "내년 기준 …"). Anywhere
+# before it read "내년 증설 예정인데 12월 말까지" as next December and turned "버팀" into "부족" (review R926r5 P1-1); the
+# nearest word wins ("내년 말고 올해 12월 31일까지"), and "다음 해결 …" is no year.
+_YEAR_WORD = re.compile(r"(?:(?P<nxt>내년|명년|(?:다음|오는)\s*해(?![가-힣])|next\s+year)|(?P<this>올해|금년|이번\s*해(?![가-힣])|this\s+year)|"
+                        r"(?P<last>작년|지난\s*해(?![가-힣])|전년|last\s+year))\s*(?:도|에는|에|의|거|것|기준(?:으로)?|부터)?\s*,?\s*$", re.I)
+# A length is a horizon only with a word that points ahead ("3개월 뒤", "앞으로 30일", "60일 안에"); "지난 30일" is past.
+_LEN = re.compile(
+    r"(?:향후|앞으로)\s*(\d{1,3})(?!\d)\s*(일|주|주일|개월|달|년)(?:\s*(?:뒤|후|동안|간|까지|안에|내에|이내))?"
+    r"|(?<![\d월])(?<!월 )(?<!지난 )(?<!지난)(?<!최근 )(?<!최근)(?<!과거 )(?<!저번 )(\d{1,3})\s*(일|주|주일|개월|달|년)\s*"
+    # Bare, only with a word that points ahead: "30일 이내" says no direction ("과거30일 이내 부족해?" is past -- review
+    # R926r2 P2-b), so it takes "앞으로"/"향후" in front (the first form).
+    r"(?:뒤|후)"
+    r"|\b(?:in|within)\s+(\d{1,3})\s+(days?|weeks?|months?|years?)\b", re.I)
+_EN = re.compile(r"\bnext\s+(week|month|quarter|year)\b", re.I)
+
+
+def _month_end(y: int, mo: int) -> _dt.date:
+    """The last day of month `mo` of year `y`; mo may run past 12 (13 = January of y+1)."""
+    y, mo = y + (mo - 1) // 12, (mo - 1) % 12 + 1
+    return _dt.date(y + mo // 12, mo % 12 + 1, 1) - _dt.timedelta(days=1)
+
+
+def horizon(request: str, today: Optional[_dt.date] = None):
+    """(물은 말, 끝 날짜) 또는 None. 날짜는 그날, 달력 기간은 그 기간(또는 말한 부분: 상반기·초·중순·말)의 마지막 날, 수로 말한
+    길이는 오늘부터. (phrase, last day) or None: a date is that day, a calendar period ends on its last day (or that of the
+    part said), a length counts from today."""
+    today = today or _dt.datetime.now(KST).date()
+    m = _DATE.search(request)
+    if m:
+        w = _YEAR_WORD.search(request[:m.start()])
+        if m.group("y4") or m.group("y2"):
+            # "2027년 12월", "27년 12월 말까지" (review R926r5 P2-1: the two-digit year was read as this year's).
+            year, said = int(m.group("y4") or 2000 + int(m.group("y2"))), True
+        elif w:
+            year, said = today.year + (1 if w.group("nxt") else -1 if w.group("last") else 0), True
+        else:
+            year, said = today.year, False
+        month = int(m.group("mo"))
+        if not 1 <= month <= 12:
+            return None
+        try:
+            end = _month_end(year, month) if m.group("end") else _dt.date(year, month, int(m.group("d")))
+            if end < today and not said and (today - end).days > 31:
+                # "3월 31일 안에" asked in December: next March. A day gone within the month is likely a slip, not guessed
+                # (None) -- "11월 30일까지" on 12-05 was read as next November (review R926r2 P3-c). A year said
+                # ("올해 3월 31일까지", R926r5 P3-3) is kept. 2월 29일 into a common year has no day: None (R926r5 P3-1).
+                end = _month_end(year + 1, month) if m.group("end") else end.replace(year=year + 1)
+        except ValueError:
+            return None
+        # The year word goes into the quote: "물은 '내년 12월 31일까지'" says why the end is next year's.
+        said_text = request[w.start() if w else m.start():m.end()].strip()
+        return (said_text, end) if end >= today else None
+    m = _CAL.search(request)
+    unit = qual = None
+    if m:
+        unit = m.group(2) or {"내년": "해", "내달": "달", "익월": "달", "차주": "주"}[m.group(3)]
+        qual = m.group(4)
+    else:
+        m = _EN.search(request)
+        if m:
+            unit = {"week": "주", "month": "달", "quarter": "분기", "year": "해"}[m.group(1).lower()]
+    if unit:
+        word = m.group(0).strip()
+        if unit == "주":
+            monday = today - _dt.timedelta(days=today.weekday()) + _dt.timedelta(days=7)
+            return word, monday + _dt.timedelta(days={"초": 2, "중순": 3, "중반": 3}.get(qual or "", 6))
+        if unit == "달":
+            last = _month_end(today.year, today.month + 1)
+            d = None if qual else re.match(r"\s*(\d{1,2})\s*일", request[m.end():])
+            if d:
+                # "다음 달 15일까지" is that day, not the month's end (review R926r5 P3-4).
+                try:
+                    return request[m.start():m.end() + d.end()].strip(), last.replace(day=int(d.group(1)))
+                except ValueError:
+                    return None
+            day = {"초": 10, "중순": 20, "중반": 20}.get(qual or "")
+            return word, last.replace(day=day) if day else last
+        if unit == "분기":
+            q = (today.month - 1) // 3 + 1          # this quarter 1..4; next quarter's months are 3q+1..3q+3
+            return word, _month_end(today.year, 3 * q + {"초": 1, "중순": 2, "중반": 2, "상반기": 2}.get(qual or "", 3))
+        y = today.year + 1                          # 해·년
+        part = re.fullmatch(r"([1-4])\s*분기|(\d{1,2})\s*월", qual or "")
+        if part:
+            # "내년 1분기", "내년 3월" (review R926r2 P2-c): that quarter's or month's last day.
+            return word, _month_end(y, 3 * int(part.group(1)) if part.group(1) else int(part.group(2)))
+        return word, {"상반기": _dt.date(y, 6, 30), "중반": _dt.date(y, 6, 30), "중순": _dt.date(y, 6, 30),
+                      "초": _dt.date(y, 1, 31)}.get(qual or "", _dt.date(y, 12, 31))
+    m = _LEN.search(request)
+    if m is None:
+        return None
+    n, u = next(((m.group(i), (m.group(i + 1) or "").lower()) for i in (1, 3, 5) if m.group(i)), (None, None))
+    if n is None or int(n) <= 0:
+        return None
+    days = {"일": 1, "day": 1, "days": 1, "주": 7, "주일": 7, "week": 7, "weeks": 7,
+            "개월": 30, "달": 30, "month": 30, "months": 30, "년": 365, "year": 365, "years": 365}.get(u)
+    if days is None:
+        return None
+    return m.group(0).strip(), today + _dt.timedelta(days=int(n) * days)
 # 표시 이름은 한국어 + 괄호 영어(2026-10-12 사용자 선택). gemma 가 한국어를 틀려도
 # 괄호 안 영어와 숫자로 뜻이 남는다.
 RUNWAY_KEYS = (("메모리(Memory)", "OnlineCapacityAnalytics|mem|demand|timeRemaining",
@@ -259,8 +391,9 @@ def asks_for_runway(svc, request: str) -> bool:
     # "인증서 몇 달 남았어?", "라이선스 몇 달 남았어?" 는 만료 질문이다(QA 7c5bad6 H1).
     if re.search(r"인증서|certificate|cert\b|라이선스|라이센스|license|비밀번호|password|만료|expir|gpu|vsan", low):
         return False
-    return (any(w in low for w in RUNWAY_WORDS)
-            and svc._detect_resource_kind(request) in (None, "ClusterComputeResource"))
+    said = (any(w in low for w in RUNWAY_WORDS)
+            or (any(w in low for w in FORECAST_WORDS) and not _FORECAST_NOT.search(low)))
+    return said and svc._detect_resource_kind(request) in (None, "ClusterComputeResource")
 
 
 def asks_host_runway(svc, request: str) -> bool:
@@ -294,6 +427,10 @@ async def host_runway(svc, request: str, name: str, budget):
     """
     from . import scope
     from .tools import wire_len                         # 순환 import 를 피하려고 함수 안에서 / avoids a cycle
+    # 뺄 이름이 범위로 읽혀 그 호스트만 답했다(overlap_refusal 과 같은 판정, O-70). / As overlap_refusal: the name to leave out was the scope.
+    refused = scope.unread_refusal(svc, request)
+    if refused is not None:
+        return refused
     # 쪽을 넘겨 호스트를 다 읽는다 -- limit=200 한 번이면 200대가 넘는 랩에서 "호스트 N개 중" 의 N 이 전체가 아니었다
     # (#362 F13). 읽기 실패는 0개가 아니다(#359 QA F10): invoke_api 는 HTTP 오류를 error 키가 아니라 ok=False·status 로
     # 주는데 scope.list_kind 가 그것까지 이유로 돌려준다.
@@ -308,11 +445,11 @@ async def host_runway(svc, request: str, name: str, budget):
     out_names = scope.excluded(request)
     # name 이 제외한 호스트를 가리키면 지목이 아니다 -- 모델이 "esx10 제외하고" 의 esx10 을 name 에 넣는다(A 리뷰 #365).
     # A `name` that is the excluded host is no pick: the model puts the X of "X 제외하고" in name (A's review on #365).
-    if name and any(name.lower().split(".")[0] == t.lower().split(".")[0] for t in out_names):
+    if name and any(first_label(name) == first_label(t) for t in out_names):
         name = ""
     if name:
-        short = name.lower().split(".")[0]
-        hosts = {rid: nm for rid, nm in hosts.items() if str(nm).lower().split(".")[0] == short}
+        short = first_label(name)
+        hosts = {rid: nm for rid, nm in hosts.items() if first_label(nm) == short}
         if not hosts:
             # 없는 이름을 다른 호스트로 바꿔 답했다 -- "esx99" 에 esx09 의 예측이 나갔다(#359 QA F1, 규칙 1).
             # An unknown name was answered with another host's forecast (#359 QA F1, rule 1): say 0 match.
@@ -444,6 +581,10 @@ async def host_runway(svc, request: str, name: str, budget):
         head = (f"{hosts[top]} {label}는 {days:g}일 후 (~{(today + _dt.timedelta(days=int(days))).isoformat()}) "
                 f"부족 예상{among}"
                 if days < LONG else f"{hosts[top]} {label}는 {days_text(days)}{among_long}")
+    # The time asked is compared here too (review R926-P3-1: it was taken off the sentence and said nowhere).
+    hz = horizon(request, today)
+    if hz is not None:
+        head += " " + horizon_verdict(hz, today, [(hosts[rid], keyed[rid][0]) for rid in ranked], "가장 짧은 자원", noun="호스트")
     unread = len(hosts) - len(ranked)
     info = [("기준(Basis)", "Operations 용량 예측(Capacity forecast, demand 추세)")]
     if dropped:
@@ -488,6 +629,71 @@ def no_such_cluster(asked: str, clusters: Dict[str, Any]) -> Dict[str, Any]:
                          "호스트·데이터스토어 이름이면 종류를 함께 말해 주세요(예: 'esx08 호스트 …')."}
 
 
+async def overlap_refusal(svc, request: str) -> Optional[Dict[str, Any]]:
+    """띄어쓰기만으로 이은 제외 나열이 겹치거나 제외 나열에 클러스터가 있으면 거절 답, 아니면 None.
+
+    "ks-mgmt-cl01 esx08 빼고 남은 기간" 에서 앞 이름이 범위인지 함께 뺄 이름인지 문장이 정하지 않는다. #1131 이 나열 전부를 뺀 이름으로
+    읽은 뒤 이 경로는 클러스터 이름을 범위에서 빼 모든 클러스터를 냈다(main 은 cl01 만, QA 2회차 P3-A) -- 거절한다.
+    겹침은 호스트 기준으로 본다(클러스터와 그 안의 호스트). 그 밖의 실패(못 찾은 이름 등)는 이 경로의 원래 판정에 맡긴다.
+    A space-joined exclusion list whose names overlap (a cluster and a host in it) does not say whether the first is the
+    scope: refused (#1131 QA r2 P3-A). Other failures are left to this route's own handling."""
+    from . import scope
+    # 읽지 못한 제외("ks-mgmt-cl01 은 빼줘", "without esx08")는 순위 경로와 같이 거절한다 -- 뺄 이름이 범위로 읽혀 그 클러스터만 답했다(O-70).
+    # An exclusion not read is refused as the ranking does: the name to leave out was read as the scope (#956 O-70).
+    refused = scope.unread_refusal(svc, request)
+    if refused is not None:
+        return refused
+    lists = [(names, spaced) for names, spaced in scope._excluded_lists(request) if len(names) > 1]
+    if not lists:
+        return None
+    if any(spaced for _names, spaced in lists):
+        refused = await scope.excluded_overlap(svc, request, "HostSystem")
+        if refused is not None:
+            return refused
+    # 나열에 클러스터가 있으면(#1131 QA 3회차 P3-F) 이 경로는 그것을 빼지 못한다 -- pick_clusters 는 뺀 이름을 고르지 않을 뿐 클러스터를
+    # 표에서 지우지 않고, 호스트는 클러스터 단위 Operations 값에서 뺄 수 없다. 나열 전부를 뺀 이름으로 읽은 뒤 "ks-prod-cl02 esx08 빼고
+    # 남은 기간" 은 모든 클러스터(main 은 cl02 만), "ks-mgmt-cl01, esx08 빼고" 는 뺀 cl01 을 남기고 말이 없었다 -- 거절한다. 이름 하나만
+    # 뺀 문장은 이 PR 전과 같은 길이다(나열이 아니면 여기 오지 않는다).
+    # A list naming a cluster (#1131 QA r3 P3-F) cannot be applied here: pick_clusters only avoids picking an excluded
+    # name, it never takes a cluster out of the table, and a host cannot be taken out of a cluster's Operations figure.
+    # Read as all excluded, "ks-prod-cl02 esx08 빼고 남은 기간" gave every cluster (main: cl02) and "ks-mgmt-cl01, esx08
+    # 빼고" kept cl01 silently -- refused. One excluded name is not a list and keeps the route as before this PR.
+    # A failed list read refuses nothing here: the route's own cluster read and its failure handling follow.
+    clusters, _why = await scope._existing(svc, "ClusterComputeResource")
+    named = [t for names, _spaced in lists for t in names if scope._match(clusters, t)]
+    if not named:
+        return None
+    said = ", ".join(n for names, _spaced in lists for n in names)
+    return svc._cannot_answer(
+        f"exclusion list {said!r} names a cluster: not applied to a cluster capacity figure",
+        f"'{said}' 를 뺀 클러스터 용량·남은 기간은 이 서버가 아직 계산하지 못합니다('{', '.join(named)}' 은(는) 클러스터). "
+        "뺀 클러스터를 남기거나 다른 범위로 바꿔 답하지 않습니다 -- 보고 싶은 클러스터 이름을 말해 주세요.", prefix=False)
+
+
+def exclusion_not_applied(request: str, clusters: Dict[str, Any], picked: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
+    """(첫 줄에 붙일 말, used 에 적을 것) -- 클러스터 값에 적용하지 못한 제외 이름이 있을 때. 없으면 ("", {}).
+
+    "esx08, esx09 빼고 남은 기간"·"esx08 빼고 남은 기간" 이 모든 클러스터의 표를 내고 뺀 것에 말이 없었다(#1131 QA 4회차 P3-b) --
+    호스트는 클러스터 단위 Operations 값에서 뺄 수 없다. 거절하지 않고 답한다: 표 자체는 물은 클러스터 값 그대로 맞고, 빠진 것은
+    제외뿐이라 그것을 첫 줄(모델이 옮기는 줄)에 적는다. 클러스터 이름이 뺀 이름이어도 그 클러스터가 표에 남았으면 같다; 다른 이름을
+    골라 표에서 빠졌으면 적용된 것이라 적지 않는다.
+    An exclusion this route cannot apply (#1131 QA r4 P3-b): a host cannot be taken out of a cluster's Operations figure,
+    and "esx08 빼고 남은 기간" gave every cluster with no word about esx08. Answered, not refused -- the figures are the
+    clusters' own and right; only the exclusion is missing, so the first line (what the model carries) says so. An
+    excluded cluster still in the table is the same; one left out because another was picked was applied."""
+    from . import scope
+    said = []
+    for t in scope.excluded(request):
+        hit = scope._match(clusters, t)
+        if not hit or any(rid in picked for rid in hit):
+            said.append(t)
+    if not said:
+        return "", {}
+    # Cut to a few names and a count (scope.few): 60 names put the reply over the cap (#1131 QA r5 N-2).
+    return (f" 제외 '{scope.few(said)}' 은(는) 클러스터 단위 값에 적용하지 않음(exclusion not applied -- "
+            f"Operations 클러스터 값을 그대로 씀)."), scope.few_used("exclusion_not_applied", said)
+
+
 async def pick_clusters(svc, request: str, name: str):
     """(전체 클러스터, 고른 클러스터, 물은 이름, 못 찾은 안내) -- 클러스터가 없으면 None.
 
@@ -516,8 +722,10 @@ async def pick_clusters(svc, request: str, name: str):
         # 와 같은 말인데 0 match 가 아니었다. 클러스터에 맞는 이름만 그 클러스터로, 어느 클러스터에도 안 맞는 이름은 0 match.
         # A name with no kind word: "ks-prod-cl77 남은 용량" answered ks-mgmt-cl01's figures (11-09 check) where the same
         # sentence with 클러스터 was 0 match. A name matching a cluster picks it; one matching none is 0 match.
-        gone = set(scope.excluded(request))
-        toks = [t for t in sum(scope.candidates(request), []) if t not in gone]
+        # "esx08 제외하지 말고 남은 기간": 호스트는 클러스터를 고르는 말이 아니다. 클러스터 이름은 전처럼 그 클러스터다("ks-mgmt-cl01 빼지 말고", 12-24). / A host not to be left out
+        # picks no cluster; a cluster's name does, as before.
+        gone, kept, polite = set(scope.excluded(request)), scope.kept_in(request), scope.kept_in(request, polite=True)
+        toks = [t for t in sum(scope.candidates(request), []) if t not in gone and t.lower() not in polite and not (t.lower() in kept and not scope._match(clusters, t))]
         hits: Dict[str, str] = {}
         for tok in toks:
             got = scope._match(clusters, tok)
@@ -591,6 +799,9 @@ def asks_for_headroom(svc, request: str) -> bool:
 
 async def headroom(svc, request: str, name: str, budget):
     """클러스터마다 CPU·메모리·스토리지의 남은 용량과 남은 기간(Operations 용량 분석)."""
+    refused = await overlap_refusal(svc, request)
+    if refused is not None:
+        return refused
     found = await svc._pick_clusters(request, name)
     if found is None:
         return {"error": "not_found", "detail": "ClusterComputeResource 0개."}
@@ -631,6 +842,8 @@ async def headroom(svc, request: str, name: str, budget):
         if parts:
             first.append(f"{picked[rid]} 남은 용량: " + ", ".join(parts))
     head = ("; ".join(first) + ".") if first else "남은 용량 값 0개입니다."
+    out_note, out_used = exclusion_not_applied(request, clusters, picked)
+    head += out_note
     info = [("기준(Basis)", "Operations 용량 분석(Capacity analytics, demand 기준 최근값)")]
     # 값이 없는 자원은 물어본 키까지 적는다 -- "데이터 없음" 만으로는 수집이 없는지 키가 틀렸는지 모른다.
     if missing:
@@ -639,7 +852,7 @@ async def headroom(svc, request: str, name: str, budget):
     def build(kept, dropped):
         more = [("표시(shown)", f"{len(kept)}/{len(rows)}")] if dropped else []
         return {"status": "ok", "ok": True, "reply": svc._reply_with_info(head, info + more, kept),
-                "used": {"statKeys": used_keys, "basis": "OnlineCapacityAnalytics"}}
+                "used": dict({"statKeys": used_keys, "basis": "OnlineCapacityAnalytics"}, **out_used)}
     return svc._fit_items(rows, build)
 
 
@@ -672,6 +885,15 @@ async def routes(svc, request: str, name: str, budget):
         return await svc._runway_query(request, name, budget)
     elif asks_host_runway(svc, request):
         return await host_runway(svc, request, name, budget)
+    elif specfit.asks(request, name):
+        # 사양을 말한 "VM 몇 대" 는 평균 실사용량이 아니라 그 사양으로 나눈다(#971) -- "몇 대 더" 꼴(_FIT)보다 먼저.
+        # A stated size divides what is left by that size, not by the average VM (#971): before the "몇 대 더" shape.
+        return await specfit.answer(svc, request, name, budget)
+    elif specfit.refusal(request, name):
+        # 대상의 크기를 말한 꼴·이름 없는 "ESXi 에" 는 계산하지 않지만 main(카탈로그 표)으로도 보내지 않는다(#973 r5).
+        # A target's size or a bare "ESXi 에" is not computed, nor sent to main's catalogue table.
+        return svc._cannot_answer("the stated size is the target's, or no host is named for ESXi; nothing is computed.",
+                                  specfit.refusal(request, name), prefix=False)
     elif asks_vm_fit(request):
         out = await vm_fit(svc, request, name, budget)
     if out is not None:
@@ -684,8 +906,50 @@ async def routes(svc, request: str, name: str, budget):
     return None
 
 
+def horizon_verdict(hz, today: _dt.date, items, label: str, noun: str = "클러스터") -> str:
+    """The first line's comparison with the time asked (#905), short: one clause for all, the short ones named most urgent
+    first (two at most) -- a clause per cluster pushed table rows out at 1,500 and went over 1,000 (review R926-P1-2); with
+    many objects, counts only. Operations gives a far forecast as one large value ("1년 이상"): a value of a year or more
+    against a time a year or more away is not judged (R926-P3-2), while a shortage before it still is (R926r2 P2-a)."""
+    word, end = hz
+    left = (end - today).days
+    head = f"물은 '{word}'(~{end.isoformat()}, {left}일) 기준:"
+    read = [(n, d) for n, d in items if d is not None]
+    if not read:
+        return head + " 예측값이 없어 판정하지 못함(not read)."
+    already = [n for n, d in sorted(read, key=lambda x: x[1]) if d <= 0]
+    # A value of LONG or more is Operations' "1년 이상" (366 on 159), not a day count: never short (review R926r3 P1-1 --
+    # "내년까지 버틸 수 있어?" called every healthy cluster short); against a time a year or more away it is not judged.
+    short = [n for n, d in sorted(read, key=lambda x: x[1]) if 0 < d <= left and d < LONG]
+    open_ = [n for n, d in read if d >= LONG and left >= LONG]
+    held = len(read) - len(already) - len(short) - len(open_)
+    unread = len(items) - len(read)
+    tail = f" (값 없는 {noun} {unread}개는 판정 안 함)" if unread else ""
+    many = len(items) > 6
+
+    def names(ns):
+        if many:
+            return f"{len(ns)}개"
+        return ", ".join(str(n) for n in ns[:2]) + (f" 외 {len(ns) - 2}개" if len(ns) > 2 else "")
+    if not already and not short and not open_:
+        return head + f" {label} " + ("그때까지 버팀." if len(read) == 1 else f"{noun} {len(read)}개 모두 그때까지 버팀.") + tail
+    parts = []
+    if already:
+        parts.append(f"이미 부족 {names(already)}")
+    if short:
+        parts.append(f"그 전에 부족 {names(short)}")
+    if held:
+        parts.append(f"그때까지 버팀 {held}개")
+    if open_:
+        parts.append(f"1년 이상 남아 판정 안 함 {len(open_)}개")
+    return head + f" {label} " + "; ".join(parts) + "." + tail
+
+
 async def runway(svc, request: str, name: str, budget):
     """클러스터마다 Operations 가 계산한 자원별 남은 기간(일)과 예상 날짜."""
+    refused = await overlap_refusal(svc, request)
+    if refused is not None:
+        return refused
     found = await svc._pick_clusters(request, name)
     if found is None:
         return {"error": "not_found", "detail": "ClusterComputeResource 0개."}
@@ -693,6 +957,37 @@ async def runway(svc, request: str, name: str, budget):
     if miss:
         return no_such_cluster(asked, clusters)
     low = request.lower()
+    # 클러스터 이름 속 낱말은 물은 자원이 아니다 -- "ks-storage-cl01 다음 주까지 CPU 버틸 수 있어?" 가 디스크까지 물은 것이 되어
+    # 디스크 2일로 "부족" 이었고, "ks-program-cl01" 의 "ram" 은 메모리였다(R926r6 P3-2, #940 r1 P2-1). 이름을 지우고 읽는다.
+    # A word inside a cluster's name is no resource asked: "ks-storage-cl01 ... CPU" asked of the disk too and "program"
+    # of the memory ("ram"). The names are taken out before the resources are read.
+    # 이름을 줄여 말한 토막(`asked`: "storage 클러스터", "ks-storage")도 지운다. 낱말 경계에서만 -- 경계 없이 지우니 이름이 "c" 인
+    # 클러스터가 "cpu" 를, "ORA" 가 "storage" 를 깼다(#940 r2 P2-1·P3-1).
+    # The part of a name the sentence said (`asked`) goes too; at word boundaries only -- a cluster named "c" broke "cpu".
+    said = {str(n).lower() for n in list(clusters.values()) + list(picked.values()) + [asked] if n}
+    # 고른 클러스터에 맞은 문장의 토막도 지운다 -- 토막으로 클러스터를 고르면 `asked` 가 비어, 마침표가 붙은 "ks-storage." 나
+    # FQDN 꼴 클러스터("ks-storage-cl01.corp.local")를 줄여 말한 "ks-storage-cl01" 의 "storage" 가 디스크를 물은 것이 됐다(#956 O-57).
+    # The sentence's pieces that matched a picked cluster go too: picked by a piece, `asked` stays empty, and "storage" in
+    # "ks-storage." or in "ks-storage-cl01" (said for the FQDN-like "ks-storage-cl01.corp.local") asked of the disk.
+    # 토막은 이름처럼 생긴 낱말(끝의 마침표·쉼표는 뗌)이 고른 클러스터 이름 안에 그대로 있을 때만이다 -- 세 글자 미만이나 글자 없는
+    # 토막은 자원 낱말을 깰 수 있어 보지 않는다(#940 r2 P3-1 의 "c"). / A piece counts only when the name-like word (trailing
+    # full stop or comma dropped) sits inside a picked cluster's name; under three characters or with no letter it is skipped.
+    names_low = [str(n).lower() for n in picked.values() if n]
+    for tok in re.findall(r"(?<![A-Za-z0-9_.\-])[A-Za-z0-9][A-Za-z0-9_.\-]*", request):
+        piece = tok.lower().rstrip(".,")
+        # 맨 낱말("storage"·"ram"·"cpu")은 이름의 앞부분이어도 토막으로 치지 않는다 -- 이름 옆이나 이름 없이 말한 자원일 수 있고,
+        # 이름을 말하지 않으면 picked 가 전체라 "cpu-pool-01" 하나만 있어도 "다음 주까지 CPU 버틸 수 있어?" 의 CPU 가 지워졌다(R994 P1).
+        # 이음표·점·밑줄·숫자가 든 토막만이다("storage 클러스터" 꼴은 `asked` 가 이미 지운다).
+        # A bare word ("storage", "ram", "cpu") is no piece even as a name's head: it may be the resource said beside the name or
+        # with no name, and with no name `picked` is every cluster -- one "cpu-pool-01" erased the CPU of "다음 주까지 CPU 버틸 수
+        # 있어?" (R994 P1). Only a piece with a joiner, dot, underscore or digit ("storage 클러스터" is `asked`'s already).
+        if len(piece) >= 3 and re.search(r"[a-z]", piece) and re.search(r"[-._0-9]", piece) and any(
+                piece in n and piece != n for n in names_low):
+            said.add(piece)
+    for said_name in sorted(said, key=len, reverse=True):
+        # A full stop right after the name ends the sentence, it does not go on with the name: "… 대상은 ks-storage-cl01."
+        # kept the name and its "storage" asked of the disk again (#940 r3 P2-1). ".x" still is a longer name.
+        low = re.sub(r"(?<![a-z0-9_.\-])" + re.escape(said_name) + r"(?![a-z0-9_\-]|\.[a-z0-9])", " ", low)
     # 물은 자원을 앞에(첫 줄의 결론), 나머지 자원도 표에 함께.
     asked_res = [k for k in RUNWAY_KEYS if any(w in low for w in k[2])]
     wanted = asked_res + [k for k in RUNWAY_KEYS if k not in asked_res]
@@ -730,21 +1025,48 @@ async def runway(svc, request: str, name: str, budget):
             for label, _, _ in wanted:
                 if label in trend.get(rid, {}):
                     row[f"{label} 기간 추세(trend)"] = trend[rid][label]
+    # A year or more reads "1 year+" here too, as the table and the host answer do -- "366일 후 (~date) 부족 예상" beside the
+    # verdict's "1년 이상 남아 판정 안 함" contradicted it on one line (review R926r4 P3-b).
+    # 물은 때와 견줄 자원: 자원을 하나 말했으면 그것, 말하지 않았거나 둘 이상 말했으면 그 가운데 클러스터마다 가장 짧은 것 --
+    # 첫 문장도 그 자원으로 쓴다. 첫 문장은 메모리 30일, 판정은 "가장 짧은 자원 그 전에 부족" 이라 CPU 도 3일도 첫 줄에 없었고
+    # (R926r6 P2-1), "CPU랑 메모리 버틸 수 있어?" 는 메모리만 봤다(P2-2). 기간을 묻지 않은 문장의 첫 문장은 그대로다.
+    # The resource judged against the time asked: the one named, or -- none or several named -- each cluster's shortest of
+    # them, and the first sentence names it too (it read "memory in 30 days ... the shortest resource is short before then"
+    # with neither CPU nor its 3 days on the line; two resources named judged memory only). No horizon: as before.
+    hz = horizon(request, today)
+    pool = asked_res or wanted
+    lead = {}
+    for rid in picked:
+        read = [(values[rid][label], i) for i, (label, _, _) in enumerate(pool) if values.get(rid, {}).get(label) is not None]
+        lead[rid] = pool[min(read)[1]][0] if hz is not None and len(pool) > 1 and read else wanted[0][0]
     first = [(f"{picked[rid]} {label}는 이미 부족합니다(already short, 남은 기간 0일)" if values[rid][label] <= 0
+              else f"{picked[rid]} {label}는 {days_text(values[rid][label])} 남은 것으로 예상" if values[rid][label] >= LONG
               else f"{picked[rid]} {label}는 {values[rid][label]:g}일 후 "
                    f"(~{(today + _dt.timedelta(days=int(values[rid][label]))).isoformat()}) 부족 예상")
-             for rid in picked for label, _, _ in wanted[:1] if label in values.get(rid, {})]
+             for rid in picked for label in (lead[rid],) if label in values.get(rid, {})]
     # "이미 부족합니다 -- 예상됩니다" 처럼 한 줄에서 부딪히지 않게(A 리뷰 #399 P3): 0일 항목이 있으면 "됩니다" 를 안 붙인다.
     # No "already short -- expected" clash (A's review on #399): with a zero-day item the head ends without "됩니다".
     already = any("이미 부족" in f for f in first)
     # 첫 줄은 결론만. 없는 이름("Prod") 안내를 첫 줄에 두었더니 gemma 가 "가장 유사한 ks-mgmt-cl01" 로
     # 지어 썼다(2026-10-12·13) -- 안내는 세부 표에, 실제 이유(클러스터가 그것뿐)를 적는다.
     head = ("; ".join(first) + ("." if already else "됩니다.")) if first else "용량 예측값 0개입니다."
+    # "다음 분기까지 버틸 수 있어?" 는 날짜 하나가 아니라 그 끝과 견준 답을 묻는다(#905) -- 모델은 첫 줄만 옮기므로 첫 줄에.
+    # The question asks for the comparison with its horizon (#905), and the model carries the first line only.
+    if hz is not None and first:
+        label = (wanted[0][0] if len(asked_res) == 1
+                 else "·".join(k[0].split("(")[0] for k in asked_res) + " 중 가장 짧은 자원" if asked_res else "가장 짧은 자원")
+        head += " " + horizon_verdict(hz, today, [(picked[rid], values.get(rid, {}).get(lead[rid]))
+                                                  for rid in sorted(picked, key=lambda r: str(picked[r]))], label)
+    out_note, out_used = exclusion_not_applied(request, clusters, picked)
+    head += out_note
     info = [("기준(Basis)", "Operations 용량 예측(Capacity forecast, demand 추세)")]
     if span and trend:
         info.append(("기간 추세(Trend basis)",
                      f"{svc._kst(span[0])[:10]} ~ {svc._kst(span[1])[:10]} 일별 평균 사용률(cpu·mem usage %)의 "
                      f"직선 추세, 100% 까지 남은 일수. Operations 예측(남은 기간)과 계산 방법이 다름"))
+    elif span and span[1] - span[0] < 7 * 24 * 3600 * 1000 and weekspan.kind(request) == weekspan.THIS:
+        # "이번 주" starts on Monday: a trend needs seven days, and nothing was read ("값 0개" would say it was).
+        info.append(("기간 추세(Trend basis)", "이번 주(월요일 0시부터)는 7일이 안 돼 추세를 계산하지 않음 -- Operations 예측만 표시"))
     elif span:
         info.append(("기간 추세(Trend basis)", "질문의 기간으로 계산할 사용률 값 0개 -- Operations 예측만 표시"))
 
@@ -755,7 +1077,7 @@ async def runway(svc, request: str, name: str, budget):
     def build(kept, dropped):
         more = [("표시(shown)", f"{len(kept)}/{len(rows)}")] if dropped else []
         return {"status": "ok", "ok": True, "reply": svc._reply_with_info(head, info + more, kept),
-                "used": {"statKeys": [k for _, k, _ in wanted], "basis": "OnlineCapacityAnalytics"}}
+                "used": dict({"statKeys": [k for _, k, _ in wanted], "basis": "OnlineCapacityAnalytics"}, **out_used)}
     return svc._fit_items(rows, build)
 
 

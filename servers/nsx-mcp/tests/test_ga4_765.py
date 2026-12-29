@@ -220,6 +220,8 @@ MAINS_ROUTE = {
     'NSX 백업 상태': 'nsx_backup',
     'NSX 매니저 백업 상태 어때?': 'nsx_backup',
     'NSX LB 상태 보여줘': 'lb_config',
+    'NSX LB 세션테이블 보여줘': 'lb_config',
+    'ip가 10.1.0.11인 LB 서버 세션테이블 보여줘': 'lb_config',
     'NSX 호스트 스위치 모드 상태': 'host_switch_mode',
     'NSX 터널 상태와 OS 버전': 'node_os',
     'NSX 상태랑 비밀번호 정책': 'node_password_policy',
@@ -354,6 +356,9 @@ class TheHealthSummary(unittest.TestCase):
         out = ask("NSX 상태가 어때?", Nsx(dict(fine_lab(), **{f"{M}/cluster/status": (200, cluster)})))
         self.assertIn("컨트롤 클러스터 상태 미상", out["headline"])
         self.assertNotIn("모두 정상", out["headline"])
+        # #849 N-30: unread, not abnormal -- the headline opens with what it could not tell.
+        self.assertIn("확인하지 못함: NSX Manager 클러스터 STABLE(컨트롤 클러스터 상태 미상)", out["headline"])
+        self.assertIn("정상이 아닌 것 0가지", out["headline"])
 
     def test_every_roll_up_of_the_cluster_counts(self):
         # R818-5: the management cluster's own status and a top-level overall_status.
@@ -584,6 +589,51 @@ class TheTunnelTable(unittest.TestCase):
         out = ask("BFD 터널 상태", name="esx10.rainbow.lab")
         self.assertTrue(out["headline"].startswith("esx10.rainbow.lab: 트랜스포트 노드 1대"), out["headline"])
 
+
+
+class TestTunnelTableNarrowCaps849(unittest.TestCase):
+    """#849 N-30: at 1200 the "나머지 보여줘" chip fell off (the rest was reached only by typing it), at 1000 the first page
+    was 1,097 characters and the later pages shed up/down/bfd."""
+
+    @staticmethod
+    def rows(n, bad):
+        return [{"node_uuid": f"u{i}", "node_display_name": f"ks-vcf-wld01-esx-host-{i:03d}.rainbow.lab",
+                 "node_type": "HostNode", "status": "UP",
+                 "tunnel_status": {"status": "DOWN" if i < bad else "UP", "up_count": 40, "down_count": 2 if i < bad else 0}}
+                for i in range(n)]
+
+    def test_every_page_fits_keeps_the_values_and_offers_the_rest(self):
+        for n, bad in ((80, 40), (32, 8), (200, 3)):
+            for cap in (1000, 1200):
+                with self.subTest(n=n, bad=bad, cap=cap):
+                    svc = ToolService(config(cap), ApiIndex(), Nsx({STATUS: paged(self.rows(n, bad))}))
+                    out = ask("BFD 터널 상태", svc=svc)
+                    self.assertLessEqual(wire_len(out), cap)
+                    shown = len(out["data"]["table"].split("\n")) - 2
+                    if shown < bad:
+                        self.assertEqual((out.get("next") or [None])[0], "나머지 보여줘")
+                    for _ in range(60):
+                        rest = ask("나머지 보여줘", svc=svc)
+                        if not isinstance(rest.get("data"), dict):
+                            break
+                        self.assertLessEqual(wire_len(rest), cap)
+                        self.assertTrue(rest["data"]["table"].startswith("| node | tunnel | up | down | bfd |"),
+                                        rest["data"]["table"][:60])
+
+    def test_the_wide_cap_keeps_the_long_column_guide(self):
+        out = ask("BFD 터널 상태", Nsx({STATUS: paged(self.rows(32, 8))}))
+        self.assertIn("`bfd` the BFD session counts", out["note"])
+
+    def test_the_short_guide_keeps_the_two_facts_and_wide_later_pages_keep_the_long_one(self):
+        svc = ToolService(config(1000), ApiIndex(), Nsx({STATUS: paged(self.rows(80, 40))}))
+        out = ask("BFD 터널 상태", svc=svc)
+        self.assertIn("'-' means NSX gave no tunnel data for that node: unknown, not zero.", out["note"])
+        self.assertIn("Which tunnel is down is not in this read.", out["note"])
+        self.assertEqual(out["data"]["_note"], "Paste `table` as-is.")
+        svc = ToolService(config(2800), ApiIndex(), Nsx({STATUS: paged(self.rows(80, 40))}))
+        ask("BFD 터널 상태", svc=svc)
+        rest = ask("나머지 보여줘", svc=svc)
+        self.assertIn("`bfd` the BFD session counts", str(rest.get("note")))
 
 if __name__ == "__main__":
     unittest.main()

@@ -710,5 +710,39 @@ class TestAnswers(unittest.TestCase):
         self.assertIn("표시(shown)", out["reply"])
 
 
+
+class TestTheCertificateDaysOfTheSupervisor(unittest.TestCase):
+    """#1074 QA P3-3: int() cut -0.5 to "0일 남음" (already expired), and a numeric 0 dropped the line."""
+
+    KEY = "CertificateSummaryPropGroup|NumberOfDaysToExpire"
+
+    def said(self, value):
+        old = PROPS["sup"][self.KEY]
+        PROPS["sup"][self.KEY] = value
+        try:
+            return ask(service(), "VKS 클러스터 상태 알려줘")["reply"]
+        finally:
+            PROPS["sup"][self.KEY] = old
+
+    def test_some_hours_left(self):
+        for value in ("0.5", "0.0", "0", "0.9"):                      # props() hands every value over as a string
+            reply = self.said(value)
+            self.assertIn("인증서 1일 미만 남음", reply, value)
+            self.assertNotIn("인증서 0일 남음", reply, value)
+
+    def test_already_expired(self):
+        self.assertIn("인증서 만료됨(1일 지남)", self.said("-0.5"))
+        self.assertIn("인증서 만료됨(3일 지남)", self.said("-3.0"))
+        self.assertIn("인증서 만료됨(4일 지남)", self.said("-3.2"))
+
+    def test_a_value_that_is_no_day_count_leaves_the_line_out(self):
+        for value in ("inf", "nan", "abc", ""):                       # "inf" raised out of the answer (#1075 review P3-3)
+            reply = self.said(value)
+            self.assertNotRegex(reply, r"인증서 [^\n|]{0,12}(?:남음|지남)", value)
+
+    def test_days_are_unchanged(self):
+        self.assertIn("인증서 1일 남음", self.said("1.9"))
+        self.assertIn("인증서 348일 남음", self.said("348.0"))
+
 if __name__ == "__main__":
     unittest.main()

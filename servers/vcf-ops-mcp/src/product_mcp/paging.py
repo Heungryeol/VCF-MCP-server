@@ -48,6 +48,13 @@ def remember(title: str, rows: List[Dict[str, Any]], shown: int, enabled: bool =
                          unit=unit, caveat=caveat or "")
 
 
+def also_say(text: str) -> None:
+    """맡긴 목록의 다음 쪽에도 적을 말을 더한다. / One more warning for the pages of the list held now."""
+    with _LOCK:
+        if _LAST:
+            _LAST["caveat"] = (_LAST.get("caveat") or "") + text
+
+
 def rest_note(shown: int, total: int, unit: str = "건") -> str:
     """`unit` names what a row is: alert summary rows are kinds ("개"), not alerts -- "나머지 44건"
     read as 44 alerts (admin QA, 2026-10-20)."""
@@ -73,8 +80,7 @@ def next_page(render: Callable[[str, List[Dict[str, Any]]], Dict[str, Any]],
             from . import alert_tiers
             lv, first, limit = alert_tiers.tier_bounds(tiers, start)
             k_lv = alert_tiers.level_index(tiers, lv)
-        k = limit - start
-        while True:
+        def page(k: int) -> Dict[str, Any]:
             end = start + k
             if tiers:
                 head = (f"{title} 이어서(continued): {lv} {limit - first}{unit} 중 {start - first + 1}~{end - first}번째"
@@ -84,10 +90,18 @@ def next_page(render: Callable[[str, List[Dict[str, Any]]], Dict[str, Any]],
             else:
                 head = f"{title} 이어서(continued): 전체 {total}건 중 {start + 1}~{end}번째."
                 note = rest_note(end, total)
-            out = render(head + caveat + (" " + note if note else ""), rows[start:end])
-            if fits(out) or k <= 1:
-                break
-            k -= 1
+            return render(head + caveat + (" " + note if note else ""), rows[start:end])
+        # 맞는 가장 큰 쪽을 이분 탐색으로 찾는다: 남은 행 전체에서 하나씩 줄이면 10,000대에 74초였고 그동안 게이트웨이가 멈췄다(#1188 리뷰).
+        # The largest page that fits, by bisection: taking one row off at a time from all that was left held the gateway 74 s at 10,000 rows.
+        k = limit - start
+        out = page(k)
+        if not fits(out) and k > 1:
+            low, high = 1, k                 # low is taken whatever its size, high does not fit
+            while high - low > 1:
+                mid = (low + high) // 2
+                low, high = (mid, high) if fits(page(mid)) else (low, mid)
+            k, out = low, page(low)
+        end = start + k
         _LAST["shown"] = end
         _LAST["at"] = time.time()
         if end >= total:

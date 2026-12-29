@@ -1,6 +1,7 @@
 """heatmap.py -- "db-01 CPU 히트맵" (이슈 #98, 2026-10-29). 평일 09~18시만 높은 VM: 그 칸들만 🟧/🟥."""
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import os
 import sys
@@ -19,13 +20,141 @@ HOUR = 3600000
 from product_mcp.tools import wire_len  # noqa: E402
 
 
-class HeatClient(S.LabClient):
+class Lab(S.LabClient):
+    """Hourly points stamped as Operations stamps them: at the last millisecond of their hour (the first daily point on 158
+    reads 23:59 UTC), so the heatmap's cell is the hour the value is of."""
+    STAMP = HOUR - 1
+
+
+class HeatClient(Lab):
     KEYS = {"cpu|usage_average": lambda d, t: (90.0 if d.hour == 14 else 60.0) if (d.weekday() < 5 and 9 <= d.hour < 18) else 12.0,
             "mem|usage_average": lambda d, t: 40.0}
 
 
 def svc():
     return S.lab_service(HeatClient())
+
+
+class TestTheCalendarWeek(unittest.TestCase):
+    """관리자 결정 2026-12-22: "지난주" 는 지난주 월~일, "이번 주" 는 월요일 0시부터 지금. 히트맵만 최근 7일·말없는 2주였다.
+    Admin decision 2026-12-22 (weekspan.py): the heatmap alone drew "지난주" as the last seven days and "이번 주" as two weeks."""
+
+    def ask(self, q, **kw):
+        return S.run(svc().query(q, **kw))
+
+    def test_last_week_is_its_monday_to_sunday_with_one_sample_a_cell(self):
+        monday = dt.date(2026, 10, 26)                       # the clock is pinned on Tuesday 2026-10-27 13:00
+        begin, sunday = monday - dt.timedelta(days=7), monday - dt.timedelta(days=1)
+        for q in ("db-01 CPU 히트맵 지난주", "db-01 CPU 히트맵 저번 주", "db-01 CPU heatmap last week", "db-01 CPU 히트맵 이번 주 말고 지난주",
+                  "db-01 CPU 히트맵 지난주 html 로"):
+            with self.subTest(q=q):
+                out = self.ask(q)
+                self.assertIn(f"히트맵(heatmap) -- 지난주 월~일({begin:%m-%d}~{sunday:%m-%d} KST)", out["reply"])
+                self.assertIn("칸당 표본 1~1개.", out["reply"])                  # 168 cells, none of them this week's
+                self.assertIn("칸 하나는 지난주 월~일 그 요일·시의", out["reply"])
+                self.assertEqual(out["next"][:2], ["db-01 CPU 히트맵 2주", "db-01 CPU 히트맵 한 달"])
+
+    def test_the_last_hour_of_a_closed_week_is_drawn_whichever_way_it_is_stamped(self):
+        """A roll-up is stamped at its end: Monday 00:00 is Sunday's 23:00-24:00, the sample a closed week lost (Codex)."""
+        real = S.slowdown._series
+        for stamp, peak in ((0, "일 23시 999%"), (-1, "일 23시 999%"), (1, "월 14시 90%"), (HOUR - 1, "월 14시 90%")):
+            async def with_the_edge(svc_, rid, keys, begin, end, n, stamp=stamp):
+                got = await real(svc_, rid, keys, begin, end, n)
+                return {k: [p for p in v if p[0] < end - HOUR] + [(end + stamp, 999.0)] for k, v in got.items()}
+            with self.subTest(stamp=stamp), unittest.mock.patch("product_mcp.slowdown._series", with_the_edge):
+                self.assertIn(f"가장 높은 칸: {peak}", self.ask("db-01 CPU 히트맵 지난주")["reply"])
+
+    def test_this_week_does_not_draw_last_sundays_last_hour(self):
+        """An open window keeps its start too: Monday 00:00 is Sunday's 23:00-24:00, not this week's (Codex, #1176)."""
+        real = S.slowdown._series
+        for stamp, drawn in ((0, False), (-1, False), (1, True), (HOUR - 1, True)):
+            async def with_the_edge(svc_, rid, keys, begin, end, n, stamp=stamp):
+                got = await real(svc_, rid, keys, begin, end, n)
+                return {k: [(begin + stamp, 999.0)] + [p for p in v if p[0] >= begin + HOUR] for k, v in got.items()}
+            with self.subTest(stamp=stamp), unittest.mock.patch("product_mcp.slowdown._series", with_the_edge):
+                reply = self.ask("db-01 CPU 히트맵 이번 주")["reply"]
+                (self.assertIn if drawn else self.assertNotIn)("999%", reply)
+
+    def test_before_monday_one_oclock_this_week_has_no_hour_yet(self):
+        """Monday 00:30: "읽지 못했습니다" said a read had failed (QA P3). After 01:00, or for a week that has hours, it still does."""
+        async def nothing(svc_, rid, keys, begin, end, n):
+            return {}
+        monday = dt.datetime(2026, 10, 26, tzinfo=dt.timezone(dt.timedelta(hours=9))).timestamp()
+        for minutes, q, early in ((0, "이번 주", True), (30, "이번 주", True), (59, "금주", True), (60, "이번 주", False), (30, "지난주", False), (30, "2주", False),
+                                  (30, "지난주부터", False)):
+            with self.subTest(q=q, minutes=minutes), unittest.mock.patch("product_mcp.slowdown._series", nothing), \
+                    unittest.mock.patch("time.time", return_value=monday + 60 * minutes):
+                out = asyncio.run(svc().query(f"db-01 CPU 히트맵 {q}"))       # S.run would pin the clock back to Tuesday
+                self.assertEqual(out["error"], "no_data")
+                self.assertEqual("이번 주는 아직 끝난 1시간 구간이 없습니다" in out["suggested_reply"], early, out["suggested_reply"])
+                self.assertEqual("읽지 못했습니다" in out["suggested_reply"], not early, out["suggested_reply"])
+
+    def test_this_week_runs_from_monday_to_now_and_says_what_a_blank_is(self):
+        for q in ("db-01 CPU 히트맵 이번 주", "db-01 CPU heatmap this week", "db-01 CPU 히트맵 금주"):
+            with self.subTest(q=q):
+                reply = self.ask(q)["reply"]
+                self.assertIn("-- 이번 주 월요일부터(", reply)
+                self.assertRegex(reply, r"168칸 중 \d+칸에 값\(빈 칸은 아직 안 온 시간이거나 모름, 0 이 아님\)")
+        for q in ("db-01 CPU 히트맵 지난주부터", "db-01 CPU 히트맵 지난주와 이번 주"):
+            with self.subTest(q=q):
+                self.assertIn("-- 지난주 월요일부터(", self.ask(q)["reply"])
+
+    def test_the_end_said_is_the_end_drawn(self):
+        """"지난주부터 어제까지" 가 "지난주부터" 로 다시 지어져 오늘 표본이 섞였다(Codex P2). 첫 줄의 기간과 조회한 창을 견준다.
+        Rebuilt as "지난주부터" it drew today's samples too: the head's dates are held to the window queried."""
+        real, windows = S.slowdown._series, []
+
+        async def seen(svc_, rid, keys, begin, end, n):
+            windows.append((begin, end))
+            return await real(svc_, rid, keys, begin, end, n)
+        kst = dt.timezone(dt.timedelta(hours=9))
+        for said, head, end in (("지난주부터 어제까지", "지난주부터 어제까지(10-19~10-26", "2026-10-27"), ("지난주부터 그제까지", "지난주부터 그제까지(10-19~10-25", "2026-10-26"),
+                                ("이번 주 월요일까지", "이번 주 월요일까지(10-26~10-26", "2026-10-27"), ("지난주 월요일부터 금요일까지", "지난주 월요일부터 금요일까지(10-19~10-23", "2026-10-24"),
+                                ("지난주 월요일부터", "지난주 월요일부터(10-19~10-27", "2026-10-27T13:00"), ("금요일부터 월요일까지", "금요일부터 월요일까지(10-23~10-26", "2026-10-27"),
+                                ("지난주부터 이번 주 월요일까지", "지난주부터 이번 주 월요일까지(10-19~10-26", "2026-10-27"),
+                                ("since last week until yesterday", "지난주 월요일부터(10-19~10-26", "2026-10-27"), ("지난주부터", "지난주 월요일부터(10-19~10-27", "2026-10-27T13:00"),
+                                ("지난주", "지난주 월~일(10-19~10-25", "2026-10-26"), ("이번 주", "이번 주 월요일부터(10-26~10-27", "2026-10-27T13:00")):
+            with self.subTest(said=said), unittest.mock.patch("product_mcp.slowdown._series", seen):
+                windows.clear()
+                self.assertIn(f"히트맵(heatmap) -- {head} KST)", self.ask(f"db-01 CPU 히트맵 {said}")["reply"])
+                begin = dt.datetime.fromtimestamp(windows[0][0] / 1000, kst)
+                self.assertEqual(f"{begin:%m-%d}", head.split("(")[1][:5])
+                self.assertEqual(dt.datetime.fromtimestamp(windows[0][1] / 1000, kst), dt.datetime.fromisoformat(end).replace(tzinfo=kst))
+
+    def test_an_end_not_read_is_asked_back(self):
+        for said in ("지난주부터 수요일까지", "지난주부터 10월 20일까지", "지난주 월요일부터 금요일 아침까지", "월요일부터 금요일까지"):
+            with self.subTest(said=said):
+                out = self.ask(f"db-01 CPU 히트맵 {said}")
+                self.assertEqual(out.get("error"), "period_not_offered")
+                self.assertIn(f"'{said}' 부분을", out["suggested_reply"])
+        self.assertIn("-- 지난 2주(", self.ask("db-01 CPU 히트맵 2주 이번 주 월요일까지")["reply"])          # a length said wins, as before
+        chips = self.ask("db-01 히트맵 지난주부터 어제까지")["next"]
+        self.assertEqual(chips, ["db-01 CPU 히트맵 지난주부터 어제까지", "db-01 메모리 히트맵 지난주부터 어제까지"])
+
+    def test_a_length_or_a_week_not_read_as_the_calendar_keeps_its_days(self):
+        for q, head in (("db-01 CPU 히트맵 1주", "지난 1주"), ("db-01 CPU 히트맵 지난 7일", "지난 1주"), ("db-01 CPU 히트맵 지난 1주", "지난 1주"),
+                        ("db-01 CPU 히트맵 지난주 지난 7일", "지난 1주"), ("db-01 CPU 히트맵 이번 주 2주", "지난 2주"),
+                        ("db-01 CPU 히트맵 이번 주 말고 한 달", "지난 4주"), ("db-01 CPU 히트맵 이번 주말", "지난 2주"), ("db-01 CPU 히트맵", "지난 2주"),
+                        ("db-01 CPU 히트맵 지난주 대비", "최근 7일"), ("db-01 CPU 히트맵 지지난주", "최근 7일")):
+            with self.subTest(q=q):
+                self.assertIn(f"히트맵(heatmap) -- {head}(", self.ask(q)["reply"])
+        for q in ("db-01 CPU 히트맵 지난주 말고 이번 주", "db-01 CPU 히트맵 지난주 한 달"):
+            with self.subTest(q=q):
+                self.assertEqual(self.ask(q).get("error"), "period_not_offered")
+
+    def test_the_metric_chips_carry_the_week_said(self):
+        for said in ("지난주", "이번 주", "지난주부터"):
+            with self.subTest(said=said):
+                chips = self.ask(f"db-01 히트맵 {said}")["next"]
+                self.assertEqual(chips, [f"db-01 CPU 히트맵 {said}", f"db-01 메모리 히트맵 {said}"])
+
+    def test_the_week_heads_fit_every_cap(self):
+        for cap in (700, 1000, 1500, 2800):
+            for q in ("db-01 CPU 히트맵 지난주", "db-01 CPU 히트맵 이번 주"):
+                with self.subTest(cap=cap, q=q):
+                    out = self.ask(q, budget=cap)
+                    self.assertLessEqual(wire_len(out), cap)
+                    self.assertEqual("head only" in out["used"]["heatmap_mode"], cap == 700)
 
 
 class TestRouting(unittest.TestCase):
@@ -108,6 +237,44 @@ class TestTable(unittest.TestCase):
         self.assertIn("| 14 | ✅40 |", out["reply"])
 
 
+class TestTheFilledCellsAreSaid992(unittest.TestCase):
+    """#992 item 2 (R989 P3-1): a key with values only on some cells left the rest blank with nothing said."""
+
+    def test_a_sparse_key_says_how_many_of_the_168_cells_hold_a_value(self):
+        class Sparse(Lab):
+            KEYS = {"cpu|usage_average": lambda d, t: 70.0 if d.weekday() < 5 else None}
+        out = S.run(S.lab_service(Sparse()).query("db-01 CPU 히트맵"))
+        self.assertTrue(out["ok"], out)
+        self.assertIn("168칸 중 120칸에 값(빈 칸은 0 이 아니라 모름)", out["reply"].split("\n")[0])
+
+    def test_a_full_grid_says_nothing_more(self):
+        out = S.run(svc().query("db-01 CPU 히트맵"))
+        self.assertNotIn("168칸 중", out["reply"])
+        # R1000 P3-2: one cell short is the boundary alignment (a 1-week grid asked off the hour).
+        class OneShort(Lab):
+            KEYS = {"cpu|usage_average": lambda d, t: None if (d.weekday(), d.hour) == (2, 3) else 50.0}
+        out = S.run(S.lab_service(OneShort()).query("db-01 CPU 히트맵"))
+        self.assertNotIn("168칸 중", out["reply"])
+        self.assertNotIn("/168", out["reply"])
+
+    def test_a_folded_rung_keeps_its_table_and_says_the_count_only_when_it_fits(self):
+        # R1000 P2: at a 1,000 cap a sparse table lost to the longer head; P3-1: a folded cell shows no blank hour.
+        class Sparse(Lab):
+            KEYS = {"cpu|usage_average": lambda d, t: 70.0 if d.weekday() < 5 else None}
+        for cap in (1000, 1500):
+            with self.subTest(cap=cap):
+                service = S.lab_service(Sparse())
+                service.config.max_response_chars = cap
+                out = S.run(service.query("db-01 CPU 히트맵"))
+                self.assertLessEqual(wire_len(out), cap)
+                self.assertNotIn("head only", out["used"]["heatmap_mode"])
+                head = out["reply"].split("\n")[0]
+                self.assertNotIn("빈 칸은", head)
+                # R1000b P3-a: with room left the short form is there (removing it, or its cap re-check, now fails).
+                self.assertRegex(out["used"]["heatmap_mode"], "folded|weekday/weekend")
+                self.assertIn("값 있는 1시간 칸 120/168", head)
+
+
 class TestTheAxisWordIsNotAPeriod(unittest.TestCase):
     """#590: CLAUDE.md 가 예문으로 든 "db-01 메모리 사용률 요일별 시간대 히트맵" 이 no_match
     ("time phrase '요일' was not understood")로 끝났다 -- "요일별" 은 히트맵의 축인데 못 읽은 기간으로 봤다.
@@ -163,7 +330,7 @@ class TestFoldKeepsThePeak391(unittest.TestCase):
     다른 말을 했다. 접은 칸은 그 시간들 중 가장 높은 칸이다.
     #391 M7: folding by two-hour means turned 96 and 12 into 54 and contradicted the head line's peak."""
 
-    class Spike(S.LabClient):
+    class Spike(Lab):
         KEYS = {"cpu|usage_average": lambda d, t: 96.0 if (d.weekday() < 5 and d.hour == 14) else 12.0,
                 "mem|usage_average": lambda d, t: 40.0}
 
@@ -524,8 +691,7 @@ class TestTheNameAndTheWeekendAreNotAPeriod599(unittest.TestCase):
 
     def test_the_sibling_words_of_a_choice_are_read_like_it(self):
         # 611-R3-3: "지난달" 은 한 달인데 "저번 달"·"전월" 은 말없이 2주였다. / Sibling words of a choice read alike.
-        for q, n in (("db-01 CPU 히트맵 지난주", 1), ("db-01 CPU 히트맵 저번 주", 1), ("db-01 CPU heatmap last week", 1),
-                     ("db-01 CPU heatmap one week", 1), ("db-01 CPU 히트맵 두 주", 2), ("db-01 CPU heatmap two weeks", 2),
+        for q, n in (("db-01 CPU heatmap one week", 1), ("db-01 CPU 히트맵 두 주", 2), ("db-01 CPU heatmap two weeks", 2),
                      ("db-01 CPU 히트맵 저번 달", 4), ("db-01 CPU 히트맵 전월", 4), ("db-01 CPU heatmap four weeks", 4),
                      ("db-01 CPU 히트맵 네 주", 4)):
             with self.subTest(q=q):
@@ -582,12 +748,12 @@ class TestClusterCpuKey639(unittest.TestCase):
     cpu|capacity_usagepct_average 만 있다. 같은 클러스터의 메모리 히트맵과 호스트 CPU 히트맵은 그려졌다.
     #639: a cluster has only cpu|capacity_usagepct_average, so its CPU heatmap answered no_data."""
 
-    class ClusterLike(S.LabClient):
+    class ClusterLike(Lab):
         # 표의 CPU 키가 없는 객체 / an object without the table's CPU key
         KEYS = {"cpu|capacity_usagepct_average": lambda d, t: 71.0 if d.hour == 13 else 20.0,
                 "mem|usage_average": lambda d, t: 40.0}
 
-    class Neither(S.LabClient):
+    class Neither(Lab):
         KEYS = {"mem|usage_average": lambda d, t: 40.0}
 
     def test_an_object_without_the_usage_key_draws_from_the_capacity_usage_key_in_one_call(self):
@@ -607,7 +773,7 @@ class TestClusterCpuKey639(unittest.TestCase):
         self.assertEqual(len(posts), 1)            # both names in the one stats call
 
     def test_the_tables_key_wins_when_both_answer(self):
-        class Both(S.LabClient):
+        class Both(Lab):
             KEYS = {"cpu|usage_average": lambda d, t: 33.0, "cpu|capacity_usagepct_average": lambda d, t: 99.0,
                     "mem|usage_average": lambda d, t: 40.0}
         out = S.run(S.lab_service(Both()).query("db-01 CPU 히트맵"))
@@ -795,3 +961,56 @@ class TestCapLadder20261106(unittest.TestCase):
         self.assertEqual(heatmap.mode_of("mermaid-01 메모리 히트맵"), "table")
         self.assertEqual(heatmap.mode_of("ks-ops CPU 히트맵 html 로"), "html")
         self.assertEqual(heatmap.mode_of("db-01 CPU 히트맵 머메이드로"), "mermaid")
+
+
+class TestCpuKeyFollowsTheKindRule956(unittest.TestCase):
+    """#956 O-33 (관리자 결정 12-09 "Capacity Usage 우선"): 호스트·클러스터의 CPU 히트맵은 추이·용량·overall 과 같이 Capacity Usage 를
+    먼저 읽는다 -- 히트맵만 (DEP) Usage 를 먼저 읽어 esx09 가 히트맵 33%, 추이 66% 였다. VM 은 (DEP) Usage 그대로.
+    #956 O-33: a host's or cluster's CPU heatmap reads Capacity Usage first like the trend, capacity and overall
+    answers; the heatmap alone read (DEP) Usage first (esx09: 33% here, 66% on the trend). A VM keeps (DEP) Usage."""
+
+    @staticmethod
+    def _client(kind, keys):
+        class Kinded(Lab):
+            KEYS = keys
+
+            async def send(self, prepared):
+                if prepared.method == "GET" and "esx09" in ((prepared.query or {}).get("name") or []):
+                    return 200, {"resourceList": [{"identifier": "h9", "resourceKey": {
+                        "name": "esx09", "resourceKindKey": kind, "adapterKindKey": "VMWARE"}}]}, {}
+                return await super().send(prepared)
+        return Kinded()
+
+    BOTH = {"cpu|usage_average": lambda d, t: 33.0, "cpu|capacity_usagepct_average": lambda d, t: 66.0,
+            "mem|usage_average": lambda d, t: 40.0}
+
+    def test_a_host_draws_capacity_usage_when_both_answer(self):
+        for kind in ("HostSystem", "ClusterComputeResource"):
+            with self.subTest(kind=kind):
+                out = S.run(S.lab_service(self._client(kind, self.BOTH)).query("esx09 CPU 히트맵"))
+                self.assertEqual(out["used"]["statKey"], "cpu|capacity_usagepct_average", out.get("reply"))
+                self.assertIn("66%", out["reply"])
+                self.assertNotIn("33%", out["reply"])
+
+    def test_a_cluster_with_a_few_dep_points_is_not_drawn_from_them(self):
+        # DEP 3점뿐인 클러스터(O-33)는 3칸 히트맵이었다 -- Capacity Usage 가 먼저라 칸이 찬다.
+        # A cluster with 3 DEP points drew 3 cells; Capacity Usage comes first and fills the grid.
+        sparse = {"cpu|usage_average": lambda d, t: 33.0 if (t // 3600000) % 100 == 0 else None,
+                  "cpu|capacity_usagepct_average": lambda d, t: 66.0, "mem|usage_average": lambda d, t: 40.0}
+        out = S.run(S.lab_service(self._client("ClusterComputeResource", sparse)).query("esx09 CPU 히트맵"))
+        self.assertEqual(out["used"]["statKey"], "cpu|capacity_usagepct_average")
+
+    def test_a_host_without_capacity_usage_falls_back_to_dep(self):
+        only_dep = {"cpu|usage_average": lambda d, t: 33.0, "mem|usage_average": lambda d, t: 40.0}
+        out = S.run(S.lab_service(self._client("HostSystem", only_dep)).query("esx09 CPU 히트맵"))
+        self.assertEqual(out["used"]["statKey"], "cpu|usage_average")
+        self.assertIn("33%", out["reply"])
+
+    def test_a_host_asks_capacity_usage_first_in_the_one_call(self):
+        c = self._client("HostSystem", self.BOTH)
+        S.run(S.lab_service(c).query("esx09 CPU 히트맵"))
+        self.assertEqual(c.bodies[-1]["statKey"], ["cpu|capacity_usagepct_average", "cpu|usage_average"])
+
+    def test_a_vm_keeps_dep_first(self):
+        out = S.run(S.lab_service(self._client("VirtualMachine", self.BOTH)).query("esx09 CPU 히트맵"))
+        self.assertEqual(out["used"]["statKey"], "cpu|usage_average")

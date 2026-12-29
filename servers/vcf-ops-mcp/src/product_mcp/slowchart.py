@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .chartfit import (MAX_AXIS_LABELS, _BLANKS, _INIT_LINE, _blank, chart_init, lean_init,  # noqa: F401 (re-exported)
                        thin_labels)
+from .objname import first_label
 from .timeofday import KST
 
 log = logging.getLogger("product_mcp.slowchart")
@@ -84,7 +85,7 @@ def asks_next(request: str) -> bool:
                 return not _OTHER_NAME.search(request or "")
             aside = str((_SET_ASIDE.get("picked") or {}).get("name") or "")
             rest = re.sub(re.escape(aside), " ", request or "", flags=re.I) if aside else (request or "")
-            rest = re.sub(re.escape(aside.split(".")[0]), " ", rest, flags=re.I) if aside else rest
+            rest = re.sub(re.escape(first_label(aside)), " ", rest, flags=re.I) if aside else rest
             if _OTHER_NAME.search(rest):
                 return False
             _PENDING.clear()
@@ -95,8 +96,8 @@ def asks_next(request: str) -> bool:
     if target:
         text = re.sub(r"(?<![A-Za-z0-9_.\-])" + re.escape(target) + r"(?![A-Za-z0-9_.\-])\s*(?:의|은|는|도)?\s*", " ", text,
                       flags=re.I)
-        short = target.split(".")[0]
-        if short and short.lower() != target.lower():
+        short = first_label(target)
+        if short and short != target.lower():
             text = re.sub(r"(?<![A-Za-z0-9_.\-])" + re.escape(short) + r"(?![A-Za-z0-9_.\-])\s*(?:의|은|는|도)?\s*", " ", text,
                           flags=re.I)
     return bool(_NEXT.search(text) or _NEXT_PHRASE.search(text))
@@ -134,7 +135,7 @@ def clear() -> None:
 class Group(list):
     """그림 하나의 키들 + 그 그림의 주인공 라벨("" 면 주인공이 그 그림에 없다).
     `_to_scale` 이 이것을 필요로 한다: 주인공은 그 그림이 존재하는 이유인데, HOST_KEYS 에서는
-    주인공(`cpu|readyPct`)이 제 계열의 첫 키가 아니다 -- `cpu|usage_average` 가 먼저다. 첫 선을
+    주인공(`cpu|readyPct`)이 제 계열의 첫 키가 아니다 -- `cpu|capacity_usagepct_average` 가 먼저다. 첫 선을
     주인공으로 가정했더니 호스트 질문에서는 아무 선도 빠지지 않아 #225 가 그대로 남아 있었다
     (QA, 2026-11-03). 주인공이 없는 그림(네트워크 드롭이 끌고 온 처리량 rx/tx)에서는 뺄 기준이
     없으므로 아무것도 빼지 않는다 -- 거기서는 큰 선이 바로 답이다.
@@ -265,11 +266,16 @@ async def _span_lines(svc, picked: Dict[str, Any], group, begin: int, end: int, 
     The span's (label, points) lines plus the names dropped for scale; under 3 points also dropped."""
     from . import slowdown
     series = await slowdown._series(svc, picked["id"], group, begin, end, hours, minutes=minutes)
+    # Name each line from the read just made, as the answer's table rows are: a datastore line read from the
+    # physical-disk alternate under the plain datastore label named another thing in the title and the
+    # glossary while the row beside it said "(물리 디스크 기준)" (#391 M10, QA on #872). Read right after
+    # this _series call -- the next call overwrites what it records.
+    named = {label: slowdown.row_label(key, label) for key, label, _u, _f in group}
     lines: List[Tuple[str, List[Tuple[int, float]]]] = []
     for key, label, unit, _ in group:
         pts = [(t, x) for t, x in series.get(key) or [] if begin <= t <= end]
         if len(pts) >= 3:
-            lines.append((label, pts))
+            lines.append((named[label], pts))
     # 159 showed a chip and no chart with nothing to say why (2026-10-30): the point counts tell
     # "no 15-minute data at T" from "did not fit the cap" (attach logs the latter).
     log.info("slowchart %s %s points=%s", picked.get("name"), tail,
@@ -278,8 +284,9 @@ async def _span_lines(svc, picked: Dict[str, Any], group, begin: int, end: int, 
     # 어긋난다. 그 선이 이 창에서 어디에 있었는지 한 조각 붙인다(QA O5 on #225, 2026-11-03).
     # The name alone reads as "did it not move?", costing another turn: carry its range in this window.
     points = dict(lines)
-    units = {label: unit for _key, label, unit, _flag in group}
-    lines, dropped = _to_scale(lines, getattr(group, "lead", ""))
+    units = {named[label]: unit for _key, label, unit, _flag in group}
+    lead = getattr(group, "lead", "")
+    lines, dropped = _to_scale(lines, named.get(lead, lead))
     dropped = [f"{label}(이 창에서 {min(x for _t, x in points[label]):.1f}"
                f"~{max(x for _t, x in points[label]):.1f} {units.get(label, '')})".replace(" )", ")")
                for label in dropped]
@@ -311,6 +318,11 @@ TERMS = {
     "네트워크 수신 드롭": "받다가 버린 패킷 수(rx drop) — 0 이 아니면 포트·MTU·버퍼를 본다",
     "네트워크 송신 드롭": "보내다가 버린 패킷 수(tx drop) — 0 이 아니면 포트·MTU·버퍼를 본다",
 }
+# A datastore line read from the physical-disk alternate (#391 M10) is not "time on the datastore": say what
+# it is, so the glossary does not explain the LUN value with the datastore meaning.
+for _verb in ("읽기", "쓰기"):
+    TERMS[f"데이터스토어 {_verb} 지연 (물리 디스크 기준)"] = (
+        f"호스트가 본 물리 디스크(LUN)의 {_verb} 한 번에 걸린 시간 — 데이터스토어 지연 지표를 읽지 못해 대신 보인 값")
 
 
 def _step_words(hours: int, minutes: int) -> str:
@@ -502,7 +514,9 @@ def onset_ko(ms: int) -> str:
     """칩에 넣는 시점 "10월 26일 15시" -- "…부터" 가 붙으면 baseline.onset_in 이 다시 읽는다(분은 버린다: 변화점은 정시).
     The onset for a chip, "10월 26일 15시" -- with "…부터" baseline.onset_in reads it back (minutes dropped)."""
     d = _dt.datetime.fromtimestamp(ms / 1000.0, KST)
-    return f"{d.month}월 {d.day}일 {d.hour}시"
+    # An onset with minutes keeps them: the chip "9시부터 …" asked again at 09:00 and contradicted the 09:30 answer
+    # (review R924 P2-2); slowdown.onset_ms now reads "9시 30분부터" back.
+    return f"{d.month}월 {d.day}일 {d.hour}시" + (f" {d.minute}분" if d.minute else "")
 
 
 async def attach(svc, picked, entries: List[Dict[str, Any]], out: Dict[str, Any], cap: int,

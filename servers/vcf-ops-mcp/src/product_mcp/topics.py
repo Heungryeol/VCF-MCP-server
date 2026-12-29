@@ -57,6 +57,29 @@ class Topic:
 # VCF Operations 가 다루지 않는 주제. Operations 는 관측·분석 도구이므로
 # "인프라를 바꾸는" 요청은 다른 제품으로 보낸다. 정확한 경계는 실제 질문으로
 # 다듬는다(LESSONS 참고) -- 아래는 명백한 것만 담은 출발점이다.
+# vks·tkg 는 넣지 않는다: Ops 의 VKS 경로(vks.docs_answer)가 받던 문장을 vCenter 문서로 돌리면 vCenter 가 Kubernetes 를 Ops 로 되돌린다(R981b P2-1).
+# Not vks/tkg: their sentences belong to Ops' VKS path, and vCenter hands Kubernetes back to Ops (R981b P2-1).
+_TS_PRODUCT = r"(?:vmotion|브이모션|vsan|vcenter|esxi?|nsx|psod|hcx|drs|ha|vcf|vsphere)"
+_TS_ASK = (r"(?:알려\s*줘|알려\s*주세요|알려|방법|어떻게\s*해|어떻게|해\s*줘|해\s*주세요|하는\s*법|가이드|절차|체크리스트|순서|좀"
+           r"|how\s+to|guide|steps?|please)")
+TROUBLESHOOT_HOWTO = (rf"^\s*(?:{_TS_PRODUCT}\s*(?:의\s*)?)*(?:실패\s*(?:시\s*)?)?(?:트러블\s*슈팅|trouble\s*-?\s*shoot\w*)"
+                      rf"(?:\s*(?:을|를|은|는|좀))?(?:\s*{_TS_ASK}(?:요)?)*\s*[?.!]*\s*$")
+
+
+
+def troubleshoot_howto_only(request: str) -> bool:
+    """문서 주제가 TROUBLESHOOT_HOWTO 패턴으로만 맞는가(낱말 목록의 "방법"·"가이드" 같은 말 없이). 이름 인자가 따로 오면 호출부가
+    이 판정을 지운다(R981b P2-2: name="esx08" + "트러블슈팅 알려줘" 가 esx08 의 알림 대신 일반 문서 안내가 됐다).
+    Whether the documentation topic matches only through TROUBLESHOOT_HOWTO, not its words; a caller with a separate
+    name argument drops it (R981b P2-2)."""
+    low = (request or "").lower()
+    if not re.search(TROUBLESHOOT_HOWTO, low):
+        return False
+    text = re.sub(r"[^a-z0-9가-힣]+", "", low)
+    doc = next(t for t in TOPICS if t.key == "documentation")
+    return not any(_strip(w) in text for w in doc.words)
+
+
 TOPICS: List[Topic] = [
     # 제품의 보안 인증(CC 인증·보안기능확인서·CSAP) -- 매년 KISA 에 직접 받아 처리하는 서류이고 어느 제품의
     # API 에도 없다. 이 서버는 이 질문을 가만히 두었더니 "vCenter CC 인증 받았어?" 가 엉뚱한 오퍼레이션을
@@ -136,7 +159,10 @@ TOPICS: List[Topic] = [
     Topic(key="upgrade_precheck",
           words=["precheck", "pre-check", "프리체크", "사전 점검", "사전점검",
                  "업그레이드 실패", "업그레이드가 실패", "upgrade failed"],
-          owner="SDDC Manager(Precheck 결과)와 Operations for Logs(로그)"),
+          owner="SDDC Manager(Precheck 결과)와 Operations for Logs(로그)",
+          # 원인을 읽지 않았다고 같은 줄에: 모델이 다른 알람(만료된 비밀번호)을 "실패 원인일 가능성이 높다" 고 이었다(#1164 3번).
+          # The cause was not read, said on the same line: the model went on with an unrelated alert as the likely cause (#1164).
+          second="VCF Operations에 있는 이 정보: 0건(not in Operations). 실패 원인은 읽지 못했습니다(cause not read)."),
     # 문서·절차 질문. Operations 는 인벤토리와 지표를 보는 도구이지 문서를
     # 읽어 주는 도구가 아니다.
     # 2026-09-15: "요약해" 와 "왜 그래" 는 뺐다. "심각한 경고 요약해서 보여줘"
@@ -144,6 +170,12 @@ TOPICS: List[Topic] = [
     # 답할 진단 질문이다. 문서 질문 5개는 두 낱말 없이도 전부 걸린다. 이걸 막지 않으면 "업그레이드가 실패해" 같은
     # 문서 질문에 리소스 목록 표를 그려서 내놓는다 -- 그럴듯해서 더 나쁘다.
     Topic(key="documentation",
+          # "vMotion 실패 트러블슈팅 알려줘" 가 알림 낱말 "트러블" 에 맞아 진행 중 알림 전체(158 45건)로 나갔다(#943 10번). 트러블슈팅 방법을
+          # 묻는 문장은 문서다 -- 받는 꼴은 허용 목록(TROUBLESHOOT_HOWTO, 리뷰 R981-1): 제품 낱말·"실패"·트러블슈팅·묻는 말뿐인 문장만.
+          # 대상 종류·이름·기간·"필요한" 이 붙으면("트러블슈팅 필요한 호스트", "esx08 어제 트러블슈팅") main 의 알림 그대로다.
+          # A troubleshooting how-to is a document (#943 item 10: it listed every alert). Only the allow-listed shape
+          # (product words, "실패", the word, asking words); a kind, name, period or "필요한" keeps main's alert answer.
+          patterns=[TROUBLESHOOT_HOWTO],
           words=["kb ", "kb:", "문서", "절차", "방법", "how to", "가이드",
                  "매뉴얼", "설명서", "목차", "업그레이드", "upgrade",
                  "설치 실패", "해결 방법", "조치 방법",

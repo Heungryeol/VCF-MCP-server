@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "avi-mcp"
+version = "0.1.0"
+description = "MCP server for VMware Avi Load Balancer: virtual service state, health scores, pool servers, service engines and alerts (read-only)"
+requires-python = ">=3.10"
+dependencies = [
+    "fastmcp>=2.11,<3",
+    "httpx>=0.27",
+    "uvicorn>=0.30",
+]
+
+[project.scripts]
+avi-mcp = "avi_mcp.server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

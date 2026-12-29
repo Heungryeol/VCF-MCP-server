@@ -19,6 +19,7 @@ import os
 import sys
 from typing import List, Optional
 
+from . import envswitch
 from .backends import BACKENDS, Backend, build_backend, close_all, wanted
 
 log = logging.getLogger("brcm_mcp")
@@ -87,7 +88,7 @@ def compose(backends: List[Backend], targets=None):
     # Outermost, so the hand-over and the fleet still read the products' JSON
     # and only the final answer is turned into plain text (plain.py).
     # BRCM_PLAIN_REPLY=false sends every result as JSON again.
-    if os.getenv("BRCM_PLAIN_REPLY", "true").strip().lower() not in ("0", "false", "no", "off"):
+    if envswitch.on("BRCM_PLAIN_REPLY"):
         from .plain import make_plain_middleware
         parent.add_middleware(make_plain_middleware())
     # Inside the plain-text layer: it records the products' JSON and where the

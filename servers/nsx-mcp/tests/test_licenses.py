@@ -265,5 +265,27 @@ class TestReviewOn52(unittest.TestCase):
             self.assertEqual(routes._user_tz().utcoffset(None), timedelta(hours=9))
 
 
+
+class TestTheDayItRunsOut(unittest.TestCase):
+    """2026-12-15: the lab's evaluation licence ran out that day and the row said "0일 남음"."""
+
+    def test_today_is_said_as_today(self):
+        import datetime as dt
+        from nsx_mcp.routes import _user_tz
+        tz = _user_tz()
+        noon = dt.datetime.now(tz).replace(hour=12, minute=0, second=0, microsecond=0)
+        for days, want in ((0, "(오늘 만료)"), (1, "(1일 남음)"), (-1, "(만료됨, 1일 지남)")):
+            when = noon + dt.timedelta(days=days)
+            row = license_row({"license_key": "X", "is_eval": True, "expiry": int(when.timestamp() * 1000)})
+            self.assertEqual(row["expires"], f"{when.date().isoformat()} {want}", days)
+
+    def test_expired_wins_over_today(self):
+        # #1074 QA P3-2: NSX says is_expired on the day itself once the hour has passed -- "만료됨", not "오늘 만료".
+        import datetime as dt
+        from nsx_mcp.routes import _user_tz
+        noon = dt.datetime.now(_user_tz()).replace(hour=12, minute=0, second=0, microsecond=0)
+        row = license_row({"license_key": "X", "is_eval": True, "is_expired": True, "expiry": int(noon.timestamp() * 1000)})
+        self.assertEqual(row["expires"], f"{noon.date().isoformat()} (만료됨)")
+
 if __name__ == "__main__":
     unittest.main()

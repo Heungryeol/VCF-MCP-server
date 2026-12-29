@@ -228,6 +228,9 @@ class TestGetMetricWithoutAName352(unittest.TestCase):
                 return wrap
         mod = types.ModuleType("fastmcp")
         mod.FastMCP = KeepFns
+        # The real module goes back: popped, a later test's build_server imported a second fastmcp beside the Client already
+        # loaded, and every call failed with "Invalid request parameters" (test_v11_ops_1224 in the whole run, 159 12-24).
+        real = sys.modules.get("fastmcp")
         sys.modules["fastmcp"] = mod
         try:
             from product_mcp import server
@@ -238,6 +241,8 @@ class TestGetMetricWithoutAName352(unittest.TestCase):
                                 SweepFake(OBJECTS))
         finally:
             sys.modules.pop("fastmcp", None)
+            if real is not None:
+                sys.modules["fastmcp"] = real
         return fns["ops_get_metric"]
 
     def test_name_is_optional_and_the_sentence_is_read(self):

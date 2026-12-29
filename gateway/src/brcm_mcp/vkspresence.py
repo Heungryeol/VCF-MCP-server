@@ -25,15 +25,23 @@ to: both facts are true whatever was asked, where word rules for "a presence que
 - vCenter has none: the sentence above.
 - vCenter has Supervisors and Operations lacks the Supervisor objects themselves: that, with their names and state
   -- the collection is to blame only when one of them is RUNNING.
-- Operations lacks a deeper kind (pods ...) and vCenter has Supervisors, or vCenter failed, was slow or has no such
-  list: Operations' answer as it was.
+- Operations lacks a deeper kind (pods ...) and vCenter has Supervisors, or vCenter was slow: Operations' answer as
+  it was.
+- vCenter answered that it could not read the list (403 for an account without the privilege, 401, 404 on a vCenter
+  older than 8.0 U1, a sign-in failure, a timeout of its own -- the product's VKS_CERT_TIMEOUT, 8 s, is shorter than this
+  check's 10 s, so a slow vCenter usually lands here): Operations' answer and one sentence that vCenter was tried and not
+  read, with the cause (#852 G-27). Only this call raising or running past BRCM_VKS_PRESENCE_TIMEOUT keeps Operations'
+  answer alone.
 
 BRCM_VKS_PRESENCE=off turns it off; BRCM_VKS_PRESENCE_TIMEOUT (seconds, default 10) bounds the vCenter read.
 """
 from __future__ import annotations
 
 import os
+import re
 from typing import Any, Dict, Optional
+
+from . import envswitch
 
 # A copy of vcenter_mcp.vks_certs.PRESENCE_MARK; gateway/tests/test_vks_presence.py checks the two are the same.
 PRESENCE_MARK = "[supervisor-presence-only]"
@@ -44,7 +52,7 @@ _SUPERVISOR_LEVEL = ("SupervisorCluster",)
 
 
 def enabled() -> bool:
-    return os.getenv("BRCM_VKS_PRESENCE", "on").strip().lower() not in ("0", "off", "false", "no")
+    return envswitch.on("BRCM_VKS_PRESENCE")
 
 
 def timeout() -> float:
@@ -98,9 +106,77 @@ def ops_found_none(payload: Any) -> str:
     return detail[3:] if detail.startswith("no ") else ""
 
 
+_SUMMARIES_HTTP = re.compile(r"summaries\s+HTTP\s+(\d{3})")
+_EXC = re.compile(r"\(([A-Za-z_][A-Za-z0-9_]*(?:Error|Exception|Failed|Timeout))\)")
+
+
+def _unread_why(vcenter: Dict[str, Any]) -> Optional[str]:
+    """Why vCenter's Supervisor list was not read, said for an operator, or None when the failure is not that list's.
+
+    401 is not authenticated and 403 is not allowed in the vSphere Automation API: only a 403 from the list itself
+    is a permission hint (R907-P2-1; a LoginFailed carries its own "/api/session: HTTP 401", which is the sign-in, not the
+    list). 404 is a vCenter older than 8.0 U1 with no such list (R907-P3-3). Otherwise the product's own cause --
+    ConnectError, TimeoutError, an unexpected body -- is kept, not folded into "읽기 실패" (R907-P3-1)."""
+    if vcenter.get("error") != "query_failed":
+        return None
+    detail = str(vcenter.get("detail") or "")
+    reply = str(vcenter.get("suggested_reply") or "")
+    if "Supervisor" not in reply and "summaries" not in detail:
+        return None
+    m = _SUMMARIES_HTTP.search(detail) or re.search(r"Supervisor 목록을 읽지 못했습니다\(HTTP (\d{3})\)", reply)
+    if m:
+        code = m.group(1)
+        if code == "403":
+            return "HTTP 403 -- 연결 계정에 Supervisor 목록(Namespace Management) 읽기 권한이 없을 수 있습니다"
+        if code == "401":
+            return "HTTP 401 -- vCenter 가 연결 계정의 인증을 받아들이지 않았습니다"
+        if code == "404":
+            return "HTTP 404 -- 이 vCenter 에 Supervisor 목록 API 가 없습니다, 8.0 U1 이전일 수 있음"
+        return f"HTTP {code}"
+    if "LoginFailed" in detail or "login failed" in detail.lower():
+        # Only a sign-in the vCenter refused (401/403) is the account's; a sign-in that never reached it (ConnectError,
+        # TLS) or a vCenter restarting (503) is not -- telling the operator to change a good password is wrong (R907r2).
+        # Both session paths: a vCenter older than 7.0 U2 refuses on /rest/com/vmware/cis/session, and that refusal
+        # was said as "연결 안 됨" -- a vCenter that answered (R907-P3).
+        sm = re.search(r"(?:/api/session|/rest/com/vmware/cis/session):\s*HTTP\s*(\d{3})", detail)
+        if sm and sm.group(1) in ("401", "403"):
+            return "vCenter 로그인 실패 -- 연결 계정·비밀번호를 확인하세요"
+        if "no session id" in detail:
+            # Reached and answered 200 without a session: not a password, not a network fault.
+            return "vCenter 로그인 응답에 세션이 없음(no session id)"
+        cause = _EXC.search(f"({detail.rsplit('-- ', 1)[-1].split(':', 1)[0].strip()})")
+        return f"vCenter 로그인 실패: {cause.group(1) if cause else (f'HTTP {sm.group(1)}' if sm else '연결 안 됨')}"
+    if "모양" in reply or "unexpected body" in detail:
+        return "응답 모양이 예상과 다름"
+    m = _EXC.search(reply) or _EXC.search(detail)
+    return m.group(1) if m else "읽기 실패"
+
+
+def _unread(ops: Dict[str, Any], vcenter: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Operations' answer with one more sentence: vCenter's Supervisor list was asked and could not be read.
+
+    A read-only account that may not list Supervisors (HTTP 403) turned this check off without a word (#852 G-27,
+    R582-6): the user saw Operations' "없다고 판단하지 않음" and nothing said the second source was tried. Not a fact
+    about Supervisors -- only that it was not checked, and why. The vCenter is named as merge names it: the answer's
+    own host first (the fleet router writes the domain it asked, R907-P1), then the env."""
+    why = _unread_why(vcenter)
+    if why is None:
+        return None
+    vc_host = str(vcenter.get("vcenter") or "") or _host("VC_HOST")
+    vc_name = f"vCenter({vc_host})" if vc_host else "연결된 vCenter"
+    note = f"{vc_name}의 Supervisor 목록도 읽어 보았지만 읽지 못해 함께 확인하지 못했습니다({why})"
+    base = str(ops.get("suggested_reply") or ops.get("reply") or "").rstrip()
+    out = dict(ops)
+    out["suggested_reply"] = f"{base} {note}." if base else f"{note}."
+    out["used"] = {**(ops.get("used") or {}), "checked": "vCenter Supervisor 목록 (읽지 못함)"}
+    return out
+
+
 def merge(ops: Dict[str, Any], vcenter: Any, kind: str) -> Optional[Dict[str, Any]]:
     """Operations' "0 objects" answer with vCenter's fact written in, or None to keep it as it is."""
-    if not isinstance(vcenter, dict) or not vcenter.get("ok"):
+    if isinstance(vcenter, dict) and not vcenter.get("ok"):
+        return _unread(ops, vcenter)
+    if not isinstance(vcenter, dict):
         return None
     count = vcenter.get("supervisor_count")
     if not isinstance(count, int) or isinstance(count, bool) or count < 0:

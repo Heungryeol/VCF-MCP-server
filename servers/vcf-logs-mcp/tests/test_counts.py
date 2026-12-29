@@ -471,5 +471,48 @@ class TestTheSupervisorCountMatchesItsLabel(unittest.TestCase):
         self.assertNotIn("spherelet", str(body))
 
 
+class TestTheErrorWordOfATopicCount(unittest.TestCase):
+    """158, 2026-12-28: "vMotion 실패 로그 시간대별로 몇 건" gave every vMotion line's count, 실패 gone without a word."""
+
+    def ask(self, text, cap=2800):
+        client = AggClient(hist())
+        return run(service(client, cap).query(text))
+
+    def test_the_word_that_is_not_in_the_number_is_said_first(self):
+        for text, word, what in (("지난 24시간 vMotion 실패 로그 시간대별로 몇 건이야", "실패", "vMotion"),
+                                 ("esx08 vSAN 에러 로그를 시간대별로 세어줘", "에러", "vSAN"),
+                                 ("vMotion failed 로그 시간대별 몇 건", "fail", "vMotion"),
+                                 ("지난 24시간 i40en 오류 로그 시간대별 몇 건", "오류", "i40en")):
+            for cap in (1000, 1500, 2800):
+                with self.subTest(f"{cap} {text}"):
+                    out = self.ask(text, cap)
+                    self.assertTrue(out["reply"].startswith(
+                        f"문장의 '{word}' 은(는) 건수에 적용하지 않음(not applied) -- 아래는 {what} 줄 전체의 수. 로그(Logs) "))
+                    self.assertIn("4,707,852건", out["reply"])     # the count itself is the topic's, as before
+                    self.assertLessEqual(wire_len(out), cap)
+
+    def test_a_topic_left_out_is_said_and_the_count_is_made(self):
+        # "vMotion 실패 말고 로그" was vMotion's lines, with 실패 not applied. What is turned down is "vMotion 실패", and the lines
+        # of everything are asked for: they are counted, and the first sentence says those of vMotion 실패 are among them.
+        for text, what in (("vMotion 실패 말고 로그 시간대별 몇 건", "vMotion 실패"), ("hostd 빼고 에러 로그 시간대별 몇 건", "hostd"),
+                           ("로그인 실패 빼고 오류 로그 시간대별 몇 건", "로그인 실패")):
+            for cap in (1000, 1500, 2800):
+                with self.subTest(f"{cap} {text}"):
+                    out = self.ask(text, cap)
+                    self.assertTrue(out["reply"].startswith(f"'{what}' 만 빼고 찾는 조회는 지원하지 않아 그 줄도 들어 있음(not left out). 로그(Logs) 전체 호스트"), out["reply"][:160])
+                    self.assertIn("4,707,852건", out["reply"])
+                    self.assertLessEqual(wire_len(out), cap)
+
+    def test_counts_that_were_right_are_as_they_were(self):
+        # A topic that is a fault itself, a pod state, an event ID; no error word; no topic.
+        for text in ("vMotion 로그 시간대별 몇 건", "APD 오류 로그 시간대별 몇 건", "로그인 실패 로그 시간대별 몇 건",
+                     "Xid 에러 로그 시간대별 몇 건", "HA 장애 조치 로그 시간대별 몇 건", "CrashLoopBackOff 오류 로그 시간대별 몇 건",
+                     "esx.problem.storage.connectivity.lost 오류 시간대별 몇 건", "오류 로그 시간대별 몇 건"):
+            with self.subTest(text):
+                out = self.ask(text)
+                self.assertNotIn("not applied", out["reply"])
+                self.assertNotIn("문장의", out["reply"])
+
+
 if __name__ == "__main__":
     unittest.main()

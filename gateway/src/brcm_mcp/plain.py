@@ -29,6 +29,8 @@ import json
 import logging
 from typing import Any, Dict, Optional
 
+from . import language
+
 log = logging.getLogger("brcm_mcp.plain")
 RAW_HEADER = "x-brcm-raw"
 
@@ -97,16 +99,45 @@ def make_plain_middleware():
                     for t in tools]
 
         async def on_call_tool(self, context, call_next):
-            result = await call_next(context)
+            if wants_raw():
+                return await call_next(context)     # test clients read the JSON and structuredContent
+            # An English question gets its answer marked for English (language.py, #654 admin decision 12-01).
+            # Decided before the call, so the gateway's own lines inside it (infraline.py) are written in it too.
+            english = language.enabled() and language.answer_language(
+                str((context.message.arguments or {}).get("request") or "")) == "en"
+            token = language.set_current("en" if english else "ko")
+            try:
+                result = await call_next(context)
+            except Exception:
+                language.offer([])          # nothing was shown: no chip of an earlier answer stays pressable
+                raise
+            finally:
+                language._current.reset(token)
             payload: Dict[str, Any] = getattr(result, "structured_content", None) or {}
             # FastMCP wraps a non-object return as {"result": ...}.
             if set(payload) == {"result"}:
                 payload = payload["result"]
-            if wants_raw():
-                return result                       # test clients read the JSON and structuredContent
+            if english and isinstance(payload, dict):
+                # Pressed, these Korean lines are this English user's next question (language.pressed_chip).
+                block = finished_chips(payload.get("note"))
+                language.offer([*(payload.get("next") if isinstance(payload.get("next"), list) else []),
+                                *(block[1] if block else [])])
+            else:
+                # A Korean answer's chips are Korean questions, and an English answer with no chips (text, a list)
+                # shows none: either way no earlier chip stays pressable (#887 review P3-1).
+                language.offer([])
             text = plain_text(payload)
+            if text is not None and english:
+                text = language.for_english(text)
+            if text is None and english and isinstance(payload, dict) and payload:
+                payload = {"answer_language": language.ENGLISH_LINE, **payload}
             if text is None:
                 if not getattr(result, "structured_content", None):
+                    texts = [c.text for c in (getattr(result, "content", None) or []) if getattr(c, "type", "") == "text"]
+                    if english and texts:
+                        # A text-only answer is printed as is too, so it is marked the same way.
+                        return ToolResult(content=[TextContent(type="text", text=language.for_english(
+                            "\n".join(texts)))], structured_content=None)
                     return result                   # a text-only result: nothing to re-serialise
                 # Still JSON (a KB answer, a table, a hand-over note), but as its text only, Hangul as
                 # is: the client re-serialised structuredContent with json.dumps defaults, every
@@ -114,8 +145,10 @@ def make_plain_middleware():
                 # wrongly every run ("스냅샷" -> "스토립", "형이거 일치도"; 159 on aa9260c) while the
                 # English it translated came out clean. No tool has an output schema (on_list_tools),
                 # so no client requires structuredContent.
-                return ToolResult(content=[TextContent(type="text", text=json.dumps(
-                    payload, ensure_ascii=False, indent=1))], structured_content=None)
+                body = json.dumps(payload, ensure_ascii=False, indent=1)
+                if english and not isinstance(payload, dict):
+                    body = language.for_english(body)     # a bare string or list result
+                return ToolResult(content=[TextContent(type="text", text=body)], structured_content=None)
             if payload.get("error"):
                 log.warning("CALL %s -> error: %s %s", context.message.name, payload.get("error"),
                             str(payload.get("detail") or payload.get("suggested_reply") or "")[:300])

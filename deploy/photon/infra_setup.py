@@ -6,6 +6,9 @@
     brcm-setup infra add --type 3|4 ... --disable-ops        vSphere primary where Operations is (VVF unsupported)
     brcm-setup infra list                each registered infrastructure, its hosts, which account keys are set
     brcm-setup infra remove <name>       shows the keys it would change, then asks (--yes to skip)
+    brcm-setup infra add --type 5        Avi Load Balancer (AVI_*): signs in before anything is written
+    brcm-setup infra add --type 6        VCF Operations for Networks (NI_*): the same
+    brcm-setup infra remove avi | ni     empties that product's keys (its tools leave at the next restart)
 
 Non-interactive (tests, automation): every answer has a flag. Passwords never do -- a value on the
 command line lands in the shell history, `ps` and the audit log. They come from a hidden prompt or
@@ -930,20 +933,30 @@ def _set_ops(env: EnvFile, io: IO, host: str, user: str, password: str) -> None:
 def add(env: EnvFile, ask: Asker, io: IO, transport=None) -> List[Check]:
     a = ask.args
     if a.type:
+        product = product_of(a.type)
+        if product:
+            return add_product(env, product, ask, io, transport)
         kind = kind_of(a.type)
         if kind is None:
-            raise Abort("--type 은 1 2 3 4 (또는 vcf-9 vcf-5 vsphere-8.0 vsphere-7.0) 중 하나입니다")
+            raise Abort("--type 은 1 2 3 4 5 6 (또는 vcf-9 vcf-5 vsphere-8.0 vsphere-7.0 avi ni) 중 하나입니다")
     else:
         if not io.interactive:
-            raise Abort("종류가 필요합니다: --type 1|2|3|4")
+            raise Abort("종류가 필요합니다: --type 1|2|3|4|5|6")
         io.say("등록할 인프라 종류를 고르세요:")
         for k in KINDS:
             io.say(f"  {k.number}. {k.label}")
+        for p in PRODUCTS:
+            if installed(p):
+                io.say(f"  {p.number}. {p.label}")
         kind = None
         while kind is None:
-            kind = kind_of(io.ask("번호: "))
+            answer = io.ask("번호: ")
+            product = product_of(answer)
+            if product:
+                return add_product(env, product, ask, io, transport)
+            kind = kind_of(answer)
             if kind is None:
-                io.warn("1, 2, 3, 4 중 하나를 고르세요")
+                io.warn("1, 2, 3, 4, 5, 6 중 하나를 고르세요")
     io.say(f"[{kind.label}]")
     return add_vcf(env, kind, ask, io, transport) if kind.vcf else add_vsphere(env, kind, ask, io)
 
@@ -1441,6 +1454,200 @@ def verify(checks: List[Check], env: EnvFile, io: IO, transport=None) -> None:
                     f"잘못 골랐으면: brcm-setup infra remove {c.host} 뒤 다시 add")
 
 
+# ---------------------------------------------------------------- Avi / Operations for Networks
+# The admin (2026-12-01): Avi and Operations for Networks are registered the way a VCF is -- "pick it, answer
+# its questions" -- not by hand in the env file. Each is one appliance beside the VMware estate (product
+# servers #878/#881, mounted only when AVI_HOST / NI_HOST is set), so registering it is one set of keys and
+# adding again replaces it. The sign-in is tried BEFORE anything is written, with the product server's own
+# client (so what passes here is what the gateway will do at start): a wrong password costs a question, not a
+# restart that comes up without the tools.
+@dataclass(frozen=True)
+class Product:
+    number: str
+    key: str
+    label: str
+    prefix: str
+    aliases: Tuple[str, ...]
+
+
+PRODUCTS = (
+    Product("5", "avi", "Avi Load Balancer", "AVI_", ("alb", "avi load balancer", "nsx alb", "nsx advanced load balancer")),
+    Product("6", "ni", "VCF Operations for Networks", "NI_",
+            ("vrni", "network insight", "operations for networks", "vcf operations for networks", "ops for networks")),
+)
+# Keys `remove avi|ni` empties: what mounts the product and signs it in. The rest (tenant, TLS, caps) is left.
+PRODUCT_KEYS = {"avi": ("AVI_HOST", "AVI_USER", "AVI_PASSWORD"), "ni": ("NI_HOST", "NI_USER", "NI_PASSWORD")}
+
+
+def product_of(text: str) -> Optional[Product]:
+    t = " ".join((text or "").strip().lower().split())
+    for p in PRODUCTS:
+        if t in (p.number, p.key, p.label.lower()) or t in p.aliases:
+            return p
+    return None
+
+
+def _yes_no(value: str) -> Optional[str]:
+    return None if value.strip().lower() in ("true", "false") else "true 또는 false 로 적으세요"
+
+
+class _TenantError(Exception):
+    def __init__(self, status: int):
+        super().__init__(f"tenant read failed ({status})")
+        self.status = status
+
+
+def _sign_in(product: Product, values: Dict[str, Any], transport=None) -> Tuple[str, str]:
+    """(what was read, why it failed): ("Avi 31.1.1", "") or ("", reason). The product server's own client and
+    Config, so the check is the gateway's own sign-in."""
+    secrets = [values.get("password", "")]
+    src = os.path.join(HERE, "..", "..", "servers", f"{product.key}-mcp", "src")
+    if os.path.isdir(src) and src not in sys.path:
+        sys.path.append(src)            # a clone without the venv, as for brcm_mcp above; the venv's copy wins
+
+    async def run() -> str:
+        if product.key == "avi":
+            from avi_mcp.api_client import AviClient
+            from avi_mcp.config import Config as AviConfig
+            client = AviClient(AviConfig(host=values["host"], user=values["user"], password=values["password"],
+                                         tenant=values.get("tenant") or "admin", verify_ssl=values["verify_ssl"],
+                                         ca_bundle=values.get("ca_bundle", ""), timeout=TIMEOUT), transport=transport)
+            try:
+                version = await client.login()
+                # /login does not look at the tenant; X-Avi-Tenant is applied from the next call on (#890 review P3-1).
+                # One small read under it, so a tenant the account cannot see fails here and not at the first question.
+                try:
+                    await client.get("/api/virtualservice", {"page_size": 1, "fields": "name"})
+                except Exception as exc:  # noqa: BLE001 - said as the tenant's problem below
+                    raise _TenantError(getattr(exc, "status", 0)) from exc
+            finally:
+                await client.aclose()
+            return (f"Avi {version}" if version else "Avi (버전 알 수 없음)") + f", 테넌트 {values.get('tenant') or 'admin'} 읽기 확인"
+        from ni_mcp.api_client import NiClient
+        from ni_mcp.config import Config as NiConfig
+        client = NiClient(NiConfig(host=values["host"], user=values["user"], password=values["password"],
+                                   domain_type=values["domain_type"], domain_value=values.get("domain_value", ""),
+                                   verify_ssl=values["verify_ssl"], ca_bundle=values.get("ca_bundle", ""),
+                                   timeout=TIMEOUT), transport=transport)
+        try:
+            await client.login()
+        finally:
+            await client.aclose()
+        return "Operations for Networks 토큰 받음"
+
+    try:
+        return asyncio.run(asyncio.wait_for(run(), TIMEOUT * 2)), ""
+    except ImportError:
+        return "", f"{product.key}_mcp 가 설치되어 있지 않음(brcm-setup update 로 최신 코드를 받으세요)"
+    except _TenantError as exc:
+        return "", (f"로그인은 됐지만 테넌트 '{values.get('tenant') or 'admin'}' 로 가상 서비스를 읽지 못함"
+                    + (f"(HTTP {exc.status})" if exc.status else "") + " -- 테넌트 이름과 그 테넌트에 대한 계정 권한 확인")
+    except Exception as exc:  # noqa: BLE001 - every failure is a reason to say, never a traceback
+        status = getattr(exc, "status", 0)
+        if status in (401, 403):
+            hint = "계정·비밀번호" + ("·도메인(LOCAL/LDAP)" if product.key == "ni" else "") + " 확인"
+            return "", f"HTTP {status} -- {hint}"
+        why = _why(exc, secrets, TIMEOUT * 2)
+        if "CERTIFICATE_VERIFY_FAILED" in why or "certificate verify failed" in why.lower():
+            # The first failure in a lab with self-signed certificates (#890 review P3-4).
+            why += (f" -- 자체 서명 인증서면 인증서 검증을 false 로(--{product.key}-verify-ssl false), 운영 환경이면 "
+                    f"발급 CA 를 /etc/brcm-mcp/ 에 두고 {product.prefix}CA_BUNDLE 로 지정")
+        return "", why
+
+
+def installed(product: Product) -> bool:
+    """Whether this tree holds the product's server: the public release ships a subset (1.1: no vDefend),
+    and registering one it lacks failed later with an ImportError at the sign-in check (#916 review P2-1)."""
+    # The tree, not the venv: an old venv without the product is "run brcm-setup update" (said at the sign-in
+    # check), while a tree without its folder cannot get it from any update.
+    from pathlib import Path
+    return (Path(__file__).resolve().parents[2] / "servers" / f"{product.key}-mcp").is_dir()
+
+
+def instructions_file(env: EnvFile) -> str:
+    """The paste text for the optional products registered now, by its path in this tree (the public release has
+    release/public/ at its root)."""
+    from pathlib import Path
+    kinds = "".join(f"-{p.key}" for p in PRODUCTS if env.get(f"{p.prefix}HOST").strip())
+    root = Path(__file__).resolve().parents[2]
+    folder = "release/public/pais" if (root / "release" / "public" / "pais").is_dir() else "pais"
+    return f"{folder}/agent-instructions{kinds}.txt"
+
+
+def add_product(env: EnvFile, product: Product, ask: Asker, io: IO, transport=None) -> List[Check]:
+    if not installed(product):
+        raise Abort(f"{product.label} 서버가 이 배포에 들어 있지 않습니다 -- 등록할 수 없습니다")
+    io.say(f"[{product.label}]")
+    pre = product.prefix
+    old = env.get(f"{pre}HOST").strip()
+    if old:
+        io.say(f"  이미 등록된 {product.label}({shown(old)})를 이 값으로 바꿉니다 -- 하나만 둡니다")
+    values: Dict[str, Any] = {}
+    flag = f"--{product.key}"
+    what = "Controller(또는 클러스터 VIP)" if product.key == "avi" else "플랫폼 노드"
+    values["host"] = ask.host(f"{product.label} {what} 주소", f"{flag}-host", default=host_of(old) or "" if old else "")
+    values["user"] = ask.user("계정 (읽기 전용이면 충분)" if product.key == "avi" else "계정 (auditor 면 충분)",
+                              f"{flag}-user", default=env.get(f"{pre}USER"))
+    values["password"] = ask.password("비밀번호", f"{flag}-password-env")
+    if product.key == "avi":
+        values["tenant"] = ask.text("테넌트", "--avi-tenant", default=env.get("AVI_TENANT") or "admin", check=_bad_text)
+    else:
+        def domain_check(value: str) -> Optional[str]:
+            return None if value.strip().upper() in ("LOCAL", "LDAP") else "LOCAL 또는 LDAP 로 적으세요"
+        values["domain_type"] = ask.text("도메인 종류 (LOCAL / LDAP)", "--ni-domain-type",
+                                         default=env.get("NI_DOMAIN_TYPE") or "LOCAL", check=domain_check).strip().upper()
+        if values["domain_type"] == "LDAP":
+            values["domain_value"] = ask.text("LDAP 도메인 (예: corp.local)", "--ni-domain-value",
+                                              default=env.get("NI_DOMAIN_VALUE"), check=_bad_text)
+    verify = ask.text("인증서 검증 (true / false -- 랩의 자체 서명 인증서면 false)", f"{flag}-verify-ssl",
+                      default=env.get(f"{pre}VERIFY_SSL") or "true", check=_yes_no).strip().lower()
+    values["verify_ssl"] = verify == "true"
+    values["ca_bundle"] = env.get(f"{pre}CA_BUNDLE")
+    if not (ask.args.dry_run or ask.args.no_verify):
+        io.say("  로그인을 시험합니다 (아직 아무것도 쓰지 않았습니다) ...")
+        read, why = _sign_in(product, values, transport)
+        if why:
+            message = f"{product.label} 에 로그인하지 못했습니다: {why}"
+            if not (io.interactive and ask.ask_yes(message + " -- 그래도 저장할까요?", False)):
+                raise Abort(message + " -- 아무것도 바꾸지 않았습니다 (값을 고쳐 다시 add, 확인 없이 쓰려면 --no-verify)")
+        else:
+            io.say(f"  확인: {read}")
+    env.set(f"{pre}HOST", values["host"])
+    env.set(f"{pre}USER", values["user"])
+    env.set(f"{pre}PASSWORD", values["password"])
+    if product.key == "avi":
+        env.set("AVI_TENANT", values["tenant"])
+    else:
+        env.set("NI_DOMAIN_TYPE", values["domain_type"])
+        if values.get("domain_value"):
+            env.set("NI_DOMAIN_VALUE", values["domain_value"])
+        else:
+            env.delete("NI_DOMAIN_VALUE")
+    env.set(f"{pre}VERIFY_SSL", verify)
+    tool = "avi_query" if product.key == "avi" else "ni_query"
+    io.say(f"  다시 시작하면 {tool} 가 뜹니다. PAIS 에서 새 tool 을 승인하고, 에이전트의 Instructions 를"
+           f" {instructions_file(env)} 의 내용으로 바꾸세요")
+    return []
+
+
+def remove_product(env: EnvFile, product: Product) -> Infra:
+    keys = PRODUCT_KEYS[product.key]
+    host = env.get(keys[0]).strip()
+    if not host:
+        raise Abort(f"{product.label} 은(는) 등록되어 있지 않습니다 ({keys[0]} 가 비어 있음)")
+    for key in keys:
+        env.set(key, "")
+    return Infra(role="product", name=product.label, kind=product.key, hosts=[("주소", shown(host))], accounts=[], host=host)
+
+
+def show_products(env: EnvFile, io: IO) -> None:
+    for p in PRODUCTS:
+        host = env.get(f"{p.prefix}HOST").strip()
+        if host:
+            have = _have(env, f"{p.prefix}USER", f"{p.prefix}PASSWORD")
+            io.say(f"- {p.label}: {shown(host)}" + (f"  (계정: {', '.join(have)})" if have else "  (계정 키 없음)"))
+
+
 # ---------------------------------------------------------------- remove
 def _pick(env: EnvFile, name: str) -> Infra:
     want = (name or "").strip().lower()
@@ -1550,6 +1757,15 @@ def _drop_sddc_account(env: EnvFile) -> None:
 
 # ---------------------------------------------------------------- list
 def show(env: EnvFile, io: IO) -> None:
+    try:
+        _show_vmware(env, io)
+    finally:
+        if any(env.get(f"{p.prefix}HOST").strip() for p in PRODUCTS):
+            io.say("함께 등록된 제품:")
+            show_products(env, io)
+
+
+def _show_vmware(env: EnvFile, io: IO) -> None:
     infras = registered(env)
     lone_ops = "" if env.get("VC_HOST") else shown(ops(env, "HOST"))
     if lone_ops:
@@ -1599,15 +1815,23 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--env", default=DEFAULT_ENV)
     sub = p.add_subparsers(dest="command", required=True, parser_class=Parser)
     a = sub.add_parser("add", help="인프라 등록 (대화형, 또는 아래 옵션)")
-    a.add_argument("--type", help="1 VCF 9.x | 2 VCF 5.x | 3 vSphere 8.0 | 4 vSphere 7.0")
+    a.add_argument("--type", help="1 VCF 9.x | 2 VCF 5.x | 3 vSphere 8.0 | 4 vSphere 7.0 | 5 Avi | 6 Operations for Networks")
     for role in ("ops", "sddc", "vc", "nsx"):
         a.add_argument(f"--{role}-host")
     for role in ("ops", "sddc", "sso", "vc", "nsx"):
         a.add_argument(f"--{role}-user")
         a.add_argument(f"--{role}-password-env", metavar="ENV_NAME",
                        help="비밀번호를 담은 환경 변수의 이름 (값이 아니라 이름)")
+    for role in ("avi", "ni"):
+        a.add_argument(f"--{role}-host")
+        a.add_argument(f"--{role}-user")
+        a.add_argument(f"--{role}-password-env", metavar="ENV_NAME", help="비밀번호를 담은 환경 변수의 이름 (값이 아니라 이름)")
+        a.add_argument(f"--{role}-verify-ssl", metavar="true|false")
+    a.add_argument("--avi-tenant")
+    a.add_argument("--ni-domain-type", metavar="LOCAL|LDAP")
+    a.add_argument("--ni-domain-value")
     a.add_argument("--no-discover", action="store_true", help="SDDC Manager 에서 vCenter·NSX 주소를 읽지 않음")
-    a.add_argument("--no-verify", action="store_true", help="저장 뒤 vCenter 버전 확인을 건너뜀")
+    a.add_argument("--no-verify", action="store_true", help="저장 뒤 vCenter 버전 확인(Avi·NI 는 저장 전 로그인 시험)을 건너뜀")
     a.add_argument("--swap-primary", action="store_true",
                    help="지금 주 VCF 보다 새로운 VCF 를 더할 때 그것을 주 VCF 로 바꾸고 지금 주 VCF 는 추가 VCF 로 (--yes 로는 바꾸지 않음). "
                         "--ops-host 를 함께 주면 Operations 도 새 VCF 의 것으로")
@@ -1625,7 +1849,7 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
-PASSWORD_FLAGS = tuple(f"--{role}-password-env" for role in ("ops", "sddc", "sso", "vc", "nsx"))
+PASSWORD_FLAGS = tuple(f"--{role}-password-env" for role in ("ops", "sddc", "sso", "vc", "nsx", "avi", "ni"))
 
 
 def _refuse_password_values(argv: List[str]) -> None:
@@ -1649,7 +1873,7 @@ def _refuse_gone_flags(argv: List[str]) -> None:
 
 # Keys whose value decides what is registered. Two lines with different values are read differently:
 # systemd and this wizard take the last, the gateway's load_env_file (brcm-setup check, ask) the first.
-WATCHED = ("VC_", "NSX_", "OPS_", "API_", "LOGS_HOST", "BRCM_PRIMARY_", "FLEET_")
+WATCHED = ("VC_", "NSX_", "OPS_", "API_", "LOGS_HOST", "BRCM_PRIMARY_", "FLEET_", "AVI_", "NI_")
 
 
 def duplicates(env: EnvFile) -> List[str]:
@@ -1686,7 +1910,8 @@ def main(argv: Optional[List[str]] = None, io: Optional[IO] = None, transport=No
             checks = add(env, ask, io, transport)
             infra = None
         else:
-            infra = remove(env, args.name, ask, io)
+            product = product_of(args.name)
+            infra = remove_product(env, product) if product else remove(env, args.name, ask, io)
             checks = []
         if not env.changes:
             io.say("바뀐 것이 없습니다.")

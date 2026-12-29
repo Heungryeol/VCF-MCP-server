@@ -114,6 +114,30 @@ class TestThePageCarriesWhatWasAskedFor(unittest.TestCase):
         self.assertEqual(out.get("resolved_name"), "bvx-testvm01", out)
         self.assertEqual(out["used"]["source"], "vsphere-sdk")
 
+    def test_a_pointer_reaches_the_vm_when_the_ledger_row_is_read(self):
+        # W-779 step 4, group object: what the gateway keeps of the first answer (the box's out, as a ledger row) is read by a
+        # product that started again, and "이 VM 사양" reaches the same page as with the product's own memory.
+        import time
+        from vcenter_mcp.turn_memory import CONTEXT_BOX, ContextBox
+        alone = ask(self.svc, "bvx-testvm01 tools 버전")
+        expected = ask(self.svc, "이 VM 사양 알려줘")
+        box = ContextBox({}, read=("doc", "rest", "fleet", "object"))
+        token = CONTEXT_BOX.set(box)
+        try:
+            ask(demo_dryrun.build(cap=2800), "bvx-testvm01 tools 버전")
+        finally:
+            CONTEXT_BOX.reset(token)
+        self.assertTrue(box.out, "the first answer wrote nothing to the box")
+        seed = {target: {"ts": time.time(), "slot": slot} for target, slot in box.out.items()}
+        token = CONTEXT_BOX.set(ContextBox(seed, read=("doc", "rest", "fleet", "object")))
+        try:
+            out = ask(demo_dryrun.build(cap=2800), "이 VM 사양 알려줘")      # a new service: nothing of its own
+        finally:
+            CONTEXT_BOX.reset(token)
+        self.assertEqual(out.get("resolved_name"), "bvx-testvm01", out)
+        self.assertEqual(out.get("resolved_name"), expected.get("resolved_name"))
+        self.assertEqual((out.get("used") or {}).get("source"), (expected.get("used") or {}).get("source"))
+
     def test_the_remembered_vm_is_the_page_vm_for_the_next_question(self):
         ask(self.svc, "bvx-testvm01 상세 사양")
         out = ask(self.svc, "디스크 목록 보여줘")

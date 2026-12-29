@@ -127,6 +127,31 @@ NODE_STATUS = {
 }
 LOCALE_SERVICES = {"t0-mgmt": [{"id": "default", "path": "/infra/tier-0s/t0-mgmt/locale-services/default",
                                 "edge_cluster_path": "/infra/sites/default/enforcement-points/default/edge-clusters/ec-1"}]}
+# #1170 Q-2: Tier0Interface as specs/nsx_policy_api.json has it (not seen on a lab). Two uplinks, one of them without an
+# admin_state (the spec's default is UP), and a loopback that is no uplink.
+_T0_IF = "/infra/tier-0s/t0-mgmt/locale-services/default/interfaces"
+_EDGE_AT = "/infra/sites/default/enforcement-points/default/edge-clusters/ec-1/edge-nodes"
+T0_INTERFACES = {"t0-mgmt/default": [
+    {"id": "up-1", "display_name": "t0-uplink-01", "type": "EXTERNAL", "admin_state": "UP", "mtu": 9000,
+     "subnets": [{"ip_addresses": ["192.168.100.11"], "prefix_len": 24}], "path": f"{_T0_IF}/up-1",
+     "edge_path": f"{_EDGE_AT}/tn-edge1", "segment_path": "/infra/segments/seg-vlan100"},
+    {"id": "up-2", "display_name": "t0-uplink-02", "type": "EXTERNAL", "mtu": 9000,
+     "subnets": [{"ip_addresses": ["192.168.100.12"], "prefix_len": 24}], "path": f"{_T0_IF}/up-2",
+     "edge_path": f"{_EDGE_AT}/tn-edge2", "segment_path": "/infra/segments/seg-vlan100"},
+    {"id": "lo-1", "display_name": "t0-loopback", "type": "LOOPBACK", "path": f"{_T0_IF}/lo-1",
+     "subnets": [{"ip_addresses": ["10.255.0.1"], "prefix_len": 32}]}]}
+REALIZED = {f"{_T0_IF}/up-1": "SUCCESS", f"{_T0_IF}/up-2": "SUCCESS"}
+# #1170 Q-3: NodeInterfaceProperties and NodeInterfaceStatisticsProperties of specs/nsx_api.json. A counter of an Edge
+# only (rx_misses ...) is absent on its management port.
+EDGE_NICS = {eid: [{"interface_id": "lo", "link_status": "UP"}, {"interface_id": "eth0", "link_status": "UP"},
+                   {"interface_id": "fp-eth0", "link_status": "UP"}] for eid in ("tn-edge1", "tn-edge2")}
+EDGE_NIC_STATS = {
+    ("tn-edge1", "eth0"): {"rx_dropped": 0, "tx_dropped": 0},
+    ("tn-edge1", "fp-eth0"): {"rx_dropped": 0, "tx_dropped": 0, "rx_misses": 0, "rx_nombufs": 0, "tx_drops": 0,
+                              "rx_drop_no_match": 7},
+    ("tn-edge2", "eth0"): {"rx_dropped": 0, "tx_dropped": 0},
+    ("tn-edge2", "fp-eth0"): {"rx_dropped": 0, "tx_dropped": 0, "rx_misses": 1532, "rx_nombufs": 0, "tx_drops": 0,
+                              "rx_drop_no_match": 0}}
 BGP_STATUS = {"t0-mgmt/default": [
     {"edge_path": "/infra/sites/default/enforcement-points/default/edge-clusters/ec-1/edge-nodes/tn-edge1",
      "neighbor_address": "192.168.100.1", "remote_as_number": "65000", "connection_state": "ESTABLISHED",
@@ -281,6 +306,27 @@ LB_SERVICE_STATUS = {"lb-prod": {"intent_path": "/infra/lb-services/lb-prod", "r
      "pools": [{"pool_path": "/infra/lb-pools/pool-web", "status": "PARTIALLY_UP",
                 "members": [{"ip_address": "10.1.0.11", "port": "443", "status": "UP"},
                             {"ip_address": "10.1.0.12", "port": "443", "status": "DISABLED"}]}]}]}}
+# GET /policy/api/v1/infra/lb-services/{id}/statistics (LBServiceStatistics, specs/nsx_policy_api.json): the counters
+# (LBStatisticsCounter) of each virtual server, pool and pool member. Not seen on a lab yet.
+LB_SERVICE_STATS = {"lb-prod": {"intent_path": "/infra/lb-services/lb-prod", "results": [
+    {"enforcement_point_path": "/infra/sites/default/enforcement-points/default", "service_path": "/infra/lb-services/lb-prod",
+     "virtual_servers": [{"virtual_server_path": "/infra/lb-virtual-servers/vs-web",
+                          "statistics": {"current_sessions": 15, "max_sessions": 40, "total_sessions": 910}},
+                         {"virtual_server_path": "/infra/lb-virtual-servers/vs-api",
+                          "statistics": {"current_sessions": 0, "max_sessions": 2, "total_sessions": 7}}],
+     "pools": [{"pool_path": "/infra/lb-pools/pool-web",
+                "statistics": {"current_sessions": 15, "max_sessions": 40, "total_sessions": 910},
+                "members": [{"ip_address": "10.1.0.11", "port": "443",
+                             "statistics": {"current_sessions": 11, "max_sessions": 30, "total_sessions": 620,
+                                            "current_session_rate": 2.5}},
+                            {"ip_address": "10.1.0.12", "port": "443",
+                             "statistics": {"current_sessions": 4, "max_sessions": 12, "total_sessions": 290}}]}]}]}}
+# GET /api/v1/fabric/vifs?owner_vm_id=...: the VM's interfaces with the IPs VM Tools reported (ip_address_info).
+VIFS = {"5000-1": [{"owner_vm_id": "5000-1", "device_name": "Network adapter 1",
+                    "ip_address_info": [{"source": "VM_TOOLS", "ip_addresses": ["10.1.0.11", "fe80::1"]}]}],
+        "5000-3": [{"owner_vm_id": "5000-3", "device_name": "Network adapter 1", "ip_address_info": []}],
+        "6000-1": [{"owner_vm_id": "6000-1", "device_name": "Network adapter 1",
+                    "ip_address_info": [{"source": "VM_TOOLS", "ip_addresses": ["10.9.9.9"]}]}]}
 # GET /api/v1/cluster/{id}/node/services/ntp and .../status (#553): two servers, running.
 NTP_CONFIG = {"service_name": "ntp", "service_properties": {"servers": ["ntp1.rainbow.lab", "192.168.110.1"],
                                                             "start_on_boot": True}}
@@ -347,7 +393,12 @@ class FakeNsx:
             f"{P}/orgs/default/projects/default/vpcs/vpc-vks/attachments": VPC_ATTACHMENTS,
         }
         if path in table:
-            return 200, _paged(table[path]), {}
+            rows = table[path]
+            if path.endswith(("/security-policies", "/gateway-policies")) \
+                    and (prepared.query or {}).get("include_rule_count") != "true":
+                # The manager fills rule_count only when asked (spec; 158, 12-28).
+                rows = [{k: v for k, v in r.items() if k != "rule_count"} for r in rows]
+            return 200, _paged(rows), {}
         if path == f"{M}/cluster/status":
             return 200, CLUSTER, {}
         if path == f"{M}/node/version":
@@ -373,6 +424,13 @@ class FakeNsx:
                 return 200, config, {}
             if path == f"{M}/transport-nodes/{eid}/node/services/ntp/status":
                 return 200, status, {}
+        for sid, status in LB_SERVICE_STATS.items():
+            if path == f"{P}/infra/lb-services/{sid}/statistics":
+                if (prepared.query or {}).get("source") == "realtime":
+                    return 400, {"error_code": 300, "error_message": "Invalid query parameter"}, {}
+                return 200, status, {}
+        if path == f"{M}/fabric/vifs":
+            return 200, _paged(VIFS.get((prepared.query or {}).get("owner_vm_id"), [])), {}
         for sid, status in LB_SERVICE_STATUS.items():
             if path == f"{P}/infra/lb-services/{sid}/detailed-status":
                 return 200, status, {}
@@ -395,8 +453,20 @@ class FakeNsx:
             if path == f"{P}/infra/tier-0s/{t0}/locale-services":
                 return 200, _paged(services), {}
             for ls in services:
+                if path == f"{P}/infra/tier-0s/{t0}/locale-services/{ls['id']}/interfaces":
+                    return 200, _paged(T0_INTERFACES.get(f"{t0}/{ls['id']}", [])), {}
                 if path == f"{P}/infra/tier-0s/{t0}/locale-services/{ls['id']}/bgp/neighbors/status":
                     return 200, _paged(BGP_STATUS.get(f"{t0}/{ls['id']}", [])), {}
+        if path == f"{P}/infra/realized-state/status":
+            word = REALIZED.get((prepared.query or {}).get("intent_path"))
+            if word:
+                return 200, {"publish_status": "REALIZED", "consolidated_status": {"consolidated_status": word}}, {}
+        for eid, nics in EDGE_NICS.items():
+            if path == f"{M}/transport-nodes/{eid}/network/interfaces":
+                return 200, _paged(nics), {}
+        for (eid, nic), counts in EDGE_NIC_STATS.items():
+            if path == f"{M}/transport-nodes/{eid}/network/interfaces/{nic}/stats":
+                return 200, dict(counts, interface_id=nic), {}
         return 404, {"error_message": f"no such path {path}"}, {}
 
     async def health(self):
@@ -463,6 +533,8 @@ QUESTIONS = [
     ("H6", "LB API 설정 정보 추출", "lb_config"),
     ("H7", "로드밸런서 상태", "lb_config"),
     ("K4", "엣지 노드 OS 버전", "node_os"),
+    ("U1", "T0 업링크 상태 보여줘", "tier0_uplinks"),
+    ("U2", "엣지 노드 패킷 드롭 있어?", "edge_drops"),
     ("J1", "NSX on DVPG 활성화 돼 있어?", "host_switch_mode"),
     ("J2", "호스트 스위치 모드 보여줘", "host_switch_mode"),
     ("J3", "security only 모드 상태", "host_switch_mode"),

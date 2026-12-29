@@ -291,6 +291,12 @@ class TestTheGatewaysMark(unittest.TestCase):
         import json
         return json.dumps(payload, ensure_ascii=False, sort_keys=True)
 
+    def test_a_declined_clause_does_not_rewrite_a_marked_sentence(self):
+        # #921 review R921-6/9: declined_rest runs before the mark is read; a marked sentence keeps its own words.
+        for q in ("vmnic 로그는 필요 없고, hostd 로그 위치", "호스트 로그 말고, vpxd.log 경로"):
+            with self.subTest(q=q):
+                self.assertIs(self.marked(self.service(), q).get("log_component"), True)
+
     def test_the_marked_sentence_is_answered_with_the_rows_or_with_no(self):
         for q in self.COMPONENT + self.TAKEN_BY_A_RUNG:
             with self.subTest(rows=q):

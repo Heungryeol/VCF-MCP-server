@@ -250,7 +250,17 @@
     "hosts": []
    }
   },
-  "ops": [],
+  "ops": [
+   [
+    "GET",
+    "/resources",
+    {
+     "name": "ks-vsp",
+     "pageSize": 200
+    },
+    null
+   ]
+  ],
   "searches": [
    "size=0 order=asc sha1=f921f5c1f03d3e4e",
    "size=1000 order=asc sha1=eb82c12b19c766f6",
@@ -272,7 +282,17 @@
     "hosts": []
    }
   },
-  "ops": [],
+  "ops": [
+   [
+    "GET",
+    "/resources",
+    {
+     "name": "ks-vsp",
+     "pageSize": 200
+    },
+    null
+   ]
+  ],
   "searches": [
    "size=0 order=asc sha1=f921f5c1f03d3e4e",
    "size=1000 order=asc sha1=eb82c12b19c766f6",
@@ -294,7 +314,17 @@
     "hosts": []
    }
   },
-  "ops": [],
+  "ops": [
+   [
+    "GET",
+    "/resources",
+    {
+     "name": "ks-vsp",
+     "pageSize": 200
+    },
+    null
+   ]
+  ],
   "searches": [
    "size=0 order=asc sha1=f921f5c1f03d3e4e",
    "size=1000 order=asc sha1=eb82c12b19c766f6",

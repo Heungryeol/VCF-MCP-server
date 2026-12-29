@@ -63,6 +63,14 @@ class IgnoresTheScope(FakeClient):
 class TestSupervisorAlertScope(unittest.TestCase):
     Q = "Supervisor 심각 문제 원인"
 
+    def test_with_no_node_nothing_is_said_of_its_logs(self):
+        """An alert of another time than the one asked: its logs are not read here, and were said to stand around it."""
+        out = run(service(client(resources=RESOURCES + [SUP])).incident("그제 " + self.Q))
+        self.assertIn("에 시작한 알림이 아님", out["reply"])
+        self.assertIn("로그를 읽을 호스트를 정하지 못함", out["reply"])
+        self.assertIn("지금 진행 중이라 고른 것임.", out["reply"])
+        self.assertNotIn("앞뒤의 것임", out["reply"])
+
     def test_the_supervisors_alert_answers_not_the_worst_alert_anywhere(self):
         c = client()
         out = run(service(c).incident(self.Q))
@@ -100,6 +108,8 @@ class TestSupervisorAlertScope(unittest.TestCase):
         self.assertIn("다른 객체의 가장 심각한 알림으로 대신 답하지 않음", first)
         self.assertNotIn("vSAN vMotion ping test failed", out["reply"])
         self.assertNotIn("alert", out["used"])
+        night = run(service(client(alerts=[VSAN_ALERT])).incident("야간 " + self.Q))["reply"]
+        self.assertTrue(night.startswith("말한 때 중 '야간' 은(는) "), night[:120])
         self.assertEqual(out["used"]["hosts"], NODES)
 
     def test_no_supervisor_alert_and_no_node_reads_no_host_at_all(self):

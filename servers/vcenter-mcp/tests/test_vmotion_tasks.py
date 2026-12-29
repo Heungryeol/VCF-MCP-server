@@ -343,8 +343,8 @@ class TestTheAnswer(unittest.TestCase):
         self.assertEqual(V.unread_period("지난 30분 vMotion 실패 있어?"), "요청 30분 → 분 단위는 읽지 못함")
         self.assertEqual(V.unread_period("지난달 vMotion 실패 이력"), "요청 지난달 → 달 단위는 읽지 못함")
         self.assertEqual(V.unread_period("어제 밤 2시 vMotion 실패 있었어?"), "요청한 시각 범위는 읽지 못함")
-        # Q777r2-3: a week is read as the seven days the record goes back at most; a month, "그저께", a weekday are
-        # said not to be read.
+        # Q777r2-3: a week whose words are not that calendar week (test_week_calendar_1222) is read as the seven days the
+        # record goes back at most; a month, "그저께", a weekday are said not to be read.
         for q, word in (("이번 주 vMotion 실패 이력", "이번 주"), ("지난주 마이그레이션 실패 이력", "지난주"),
                         ("금주 vMotion 실패 있어?", "금주"), ("주말 동안 vMotion 실패 있어?", "주말")):
             self.assertEqual(V.window_for(q, 24, ""), (168, f"요청 {word} → 지난 7일로 조회"), q)
@@ -585,11 +585,12 @@ class TestThroughTheService(unittest.TestCase):
         self.assertEqual(svc._last_question[0], "호스트 목록 보여줘")          # the hint is that one answer's
         self.assertEqual(svc._solution_reply, ("", 0.0))
         out = ask(demo_dryrun.build(cap=2800), "지난 30분 vMotion 실패 있어?")
-        self.assertTrue(out["reply"].startswith("지난 24시간(요청 30분 → 분 단위는 읽지 못함) 실패한 vMotion"), out["reply"][:80])
+        self.assertTrue(out["reply"].startswith("지난 30분 실패한 vMotion"), out["reply"][:80])
         self.assertNotIn("solution_about", out)
         self.assertNotIn("solution_fixed", out)
         week = ask(demo_dryrun.build(cap=2800), "이번 주 vMotion 실패 이력")
-        self.assertTrue(week["reply"].startswith("지난 7일(요청 이번 주 → 지난 7일로 조회) 실패한 vMotion"), week["reply"][:80])
+        # The calendar week since the admin's decision of 2026-12-22 (test_week_calendar_1222).
+        self.assertRegex(week["reply"], r"^이번 주\(\d\d-\d\d 월요일 0시부터\) 실패한 vMotion")
 
     def test_a_host_a_cluster_or_an_unknown_name_is_not_told_none(self):
         # Through the service: the inventory says which names are VMs (bvx-testvm02 is one, with no failure).
@@ -842,7 +843,7 @@ class TestQaRound6(unittest.TestCase):
         # Q777r6-1: "이번 주말" was read as "이번 주" and the "말" left over sent the sentence back to the article.
         for q, said in (("이번 주말 vMotion 실패 있어?", "이번 주말"), ("지난 주말 vMotion 실패 이력", "지난 주말"),
                         ("이번 주말에 vMotion 실패 있었어?", "이번 주말"), ("지난주말 vMotion 실패 있었어?", "지난주말"),
-                        ("주말에 vMotion 실패 있었어?", "주말"), ("이번 주 vMotion 실패 이력", "이번 주"), ("저번주 vMotion 실패 이력", "저번주")):
+                        ("주말에 vMotion 실패 있었어?", "주말")):       # "이번 주", "저번주": test_week_calendar_1222
             with self.subTest(q):
                 self.assertTrue(V.asks(q))
                 self.assertEqual(V.window_for(q, 24, ""), (168, f"요청 {said} → 지난 7일로 조회"))
@@ -851,7 +852,7 @@ class TestQaRound6(unittest.TestCase):
     def test_a_time_the_window_does_not_read_is_said(self):
         # Q777r6-2, r6-4: "야간" and "저번" were words that meant nothing to the answer; "어젯밤" was not taken at all.
         for q in ("야간 vMotion 실패 있었어?", "야간 마이그레이션 실패 있어?", "어젯밤 vMotion 실패 있었어?", "지난밤 vMotion 실패 있었어?",
-                  "간밤에 vMotion 실패 있었어?", "새벽 vMotion 실패 있었어?"):
+                  "간밤에 vMotion 실패 있었어?", "새벽 vMotion 실패 있었어?", "정오 vMotion 실패 있었어?"):
             with self.subTest(q):
                 self.assertTrue(V.asks(q))
                 self.assertEqual(V.unread_period(q), "요청한 시각 범위는 읽지 못함")
@@ -865,8 +866,17 @@ class TestQaRound6(unittest.TestCase):
         self.assertEqual(V.unread_period("저번 달 vMotion 실패 이력"), "요청 지난달 → 달 단위는 읽지 못함")
         # Inside a day and with the newest time in the first line: nothing to add.
         self.assertTrue(self.first_line("방금 vMotion 실패 있었어?").startswith("지난 24시간 실패한 vMotion"))
-        for q, said in (("이틀 vMotion 실패 있었어?", "요청 이틀 → 읽지 못함"), ("사흘간 vMotion 실패 이력", "요청 사흘 → 읽지 못함"),
-                        ("아침 vMotion 실패 있었어?", "요청한 시각 범위는 읽지 못함"), ("어제 저녁 vMotion 실패 있었어?", "요청한 시각 범위는 읽지 못함")):
+        # "이틀", "사흘" and the day of "어제 저녁" are read since 12-22 (vmotion_tasks.said_span, test_week_calendar_1222).
+        for q, said in (("이틀 vMotion 실패 있었어?", "지난 2일"), ("사흘간 vMotion 실패 이력", "지난 3일")):
+            with self.subTest(q):
+                self.assertTrue(V.asks(q))
+                self.assertTrue(self.first_line(q).startswith(said + " 실패한 vMotion"), self.first_line(q)[:60])
+        # So many days ago is one day, which is not read, and no length back from now (Codex, #1176).
+        for q, word in (("이틀 전 vMotion 실패 있었어?", "이틀"), ("사흘 전 vMotion 실패 이력", "사흘"), ("한 달 전 vMotion 실패 이력", "한 달")):
+            with self.subTest(q):
+                self.assertTrue(self.first_line(q).startswith(f"지난 24시간(요청 {word} → 읽지 못함) 실패한 vMotion"), self.first_line(q)[:80])
+        self.assertRegex(self.first_line("어제 저녁 vMotion 실패 있었어?"), r"^어제\(\d\d-\d\d; 요청한 시각 범위는 읽지 못함\) 실패한 vMotion")
+        for q, said in (("아침 vMotion 실패 있었어?", "요청한 시각 범위는 읽지 못함"),):
             with self.subTest(q):
                 self.assertTrue(V.asks(q))
                 self.assertIn(f"({said}) 실패한 vMotion", self.first_line(q)[:60])
@@ -876,7 +886,8 @@ class TestQaRound6(unittest.TestCase):
             with self.subTest(word):
                 self.assertIsNone(V._KNOWN_WORD.fullmatch(word))
                 self.assertTrue(V.asks(f"{word} vMotion 실패 있었어?"))
-                self.assertIn("(요청", self.first_line(f"{word} vMotion 실패 있었어?")[:30])
+                self.assertRegex(self.first_line(f"{word} vMotion 실패 있었어?")[:30], {
+                    "이틀": "^지난 2일 ", "사흘": "^지난 3일 ", "그제": r"^그저께\("}.get(word, r"\(요청"))
 
     def test_related_is_a_word_of_the_record_only_before_the_failure_word(self):
         # Q777r6-3: "vMotion 관련 실패 이력 보여줘" was answered "과거 시점의 값은 vCenter API 가 제공하지 않아".

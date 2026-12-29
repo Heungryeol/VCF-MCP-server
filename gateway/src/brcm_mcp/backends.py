@@ -5,7 +5,11 @@ product_mcp). The gateway only calls the same three functions each package's
 own main() calls -- Config.from_env(), load_index(), build_server() -- so a
 backend behaves here exactly as it does when run on its own port. Nothing in
 a backend package is edited to make it fit; that keeps "fix one product
-without touching the others" true after the merge.
+without touching the others" true after the merge. The two exceptions
+(CLAUDE.md rule 1): the marker calls (R582-5), and the conversation ledger's
+context (W-779, 2026-11-30) -- vCenter's own memory hands what it wrote to a
+box the gateway sets in contextvars (turn_context below), and with no box a
+product behaves as it did.
 
 Adding a product (VCF Operations for Logs, VKS, Avi, ...) is one more entry
 in BACKENDS.
@@ -15,9 +19,10 @@ from __future__ import annotations
 import importlib
 import logging
 import os
+import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Set, TypeVar
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, TypeVar
 
 log = logging.getLogger("brcm_mcp.backends")
 
@@ -107,6 +112,31 @@ BACKENDS: List[BackendSpec] = [
         host_env="LOGS_HOST", spec_env="LOGS_PATTERN_SOURCE",
         default_spec=os.path.join(os.getenv("BRCM_KB_ROOT", "/opt/brcm-mcp-data/kb"), "logs"),
         tool_prefix="logs_",
+    ),
+    BackendSpec(
+        # Avi Load Balancer (#654 meeting 12-01: Avi and Network Insight as their own products, not NSX
+        # branches -- a unique prefix per product, CLAUDE.md rule 2). Loaded only when AVI_HOST is set.
+        name="avi", title="Avi Load Balancer",
+        package="avi_mcp", client_module="api_client", client_class="AviClient",
+        host_env="AVI_HOST", spec_env="AVI_SPEC_SOURCE",
+        default_spec=os.path.join(SPEC_ROOT, "avi"), tool_prefix="avi_",
+    ),
+    BackendSpec(
+        # vDefend (NSX security: IDS/IPS, distributed firewall hits, security alarms), its own product server with a
+        # unique prefix like Avi (#915, admin 12-04 "새 vdefend_query 서버"). Loaded only when VDEFEND_HOST is set;
+        # VDEFEND_HOST=auto signs in to NSX_HOST with the NSX account (vdefend_mcp.config).
+        name="vdefend", title="vDefend",
+        package="vdefend_mcp", client_module="api_client", client_class="VdefendClient",
+        host_env="VDEFEND_HOST", spec_env="VDEFEND_SPEC_SOURCE",
+        default_spec=os.path.join(SPEC_ROOT, "vdefend"), tool_prefix="vdefend_",
+    ),
+    BackendSpec(
+        # VCF Operations for Networks (Network Insight), its own product server like Avi (#654 meeting 12-01). Loaded
+        # only when NI_HOST is set.
+        name="ni", title="VCF Operations for Networks",
+        package="ni_mcp", client_module="api_client", client_class="NiClient",
+        host_env="NI_HOST", spec_env="NI_SPEC_SOURCE",
+        default_spec=os.path.join(SPEC_ROOT, "ni"), tool_prefix="ni_",
     ),
 ]
 
@@ -234,8 +264,8 @@ def close_all(backends: List[Backend]) -> Callable:
 # told ONCE per process at WARNING with the traceback. At debug only (QA round 2) a broken helper
 # turned cause routing off with nothing in the default log.
 #
-# GUARDED is the list CLAUDE.md rule 1 keeps by hand; test_gateway compares it with the import
-# lines of this file, so the hand-written list cannot fall behind the code.
+# GUARDED is the list CLAUDE.md rule 1 is about (docs/GATEWAY-RULES.md 1.1 says why each is there); test_gateway compares it
+# with the import lines of this file, so it cannot fall behind the code.
 # ---------------------------------------------------------------------------------------------
 GUARDED = (
     "logs_mcp.timewin.object_name",
@@ -245,11 +275,16 @@ GUARDED = (
     "logs_mcp.service.k8s_states",              # pod states (CrashLoopBackOff …) as a Kubernetes cause (#503 QA-6)
     "logs_mcp.service.EXPORT",                  # an export/download Logs answers itself, kept from the documents (#766 L-14)
     "product_mcp.tools.ToolService",            # its class data _DETAIL_TOPIC and _ALERT_WORDS_KO
+    "product_mcp.topics.unsupported_topic",     # ... and its topic gate, asked with its readers what a sentence is to it (#1164)
     "product_mcp.capacity",                     # RUNWAY_WORDS, HEADROOM_WORDS, _FIT
+    "product_mcp.uptime",                       # the name Operations reads in "<name> 업타임", asked before a hand-over (#1167)
     "vcenter_mcp.tools.asks_datastore_space_users",
+    "vcenter_mcp.tools.order_refused",          # an order to change a VM, a host ... asked of another product's tool (158 sweep, 12-29)
     "vcenter_mcp.vim_client.match_fleet_query", "nsx_mcp.routes.match_route",
     "vcenter_mcp.kb.host_connection_hint",
+    "vcenter_mcp.ip_owner.asked",               # whose address, or its uptime: vCenter's vmks and guests (admin, 12-24)
     "vcenter_mcp.kb.alert_symptom",             # an alarm name told as a symptom is the documents' (#393)
+    "product_mcp.topology.KIND_WORD",           # the kinds Operations writes before a name in its not-GREEN list (#1144)
     "product_mcp.netdrop.asks",                 # a VM's packet drops are Operations' counters (#418)
     "vcenter_mcp.pnic_health.drop_window",      # a host NIC's drops: the last hour is vCenter's table, longer Operations' (G-62)
     "vcenter_mcp.pnic_health.asked_minutes",    # ... the length vCenter read, to compare with Operations' (R786-2)
@@ -257,9 +292,22 @@ GUARDED = (
     "vcenter_mcp.vks_certs.asks_vks_certificates",  # Supervisor / VKS certificate expiry is vCenter's (11-12)
     "vcenter_mcp.followup.asks_for_solution",   # "해결 방법" about the last answer, now the gateway's to route (#669)
     "nsx_mcp.kb.asks_nsx_alarm_cause",          # "NSX 알람 원인 알려줘" is NSX's alarm table with each alarm's cause (#652)
+    "vcenter_mcp.host_connection.asked",       # "연결 안 된 호스트 있어?" asked of nsx_query is vCenter's host list (#1158 QA)
+    "vcenter_mcp.vmotion_tasks.asks",           # "실패한 vMotion 있어?" asked of ops_query is vCenter's failed tasks (158, 12-28)
+    "vcenter_mcp.vcsa.asks_other_certificates",  # ... "STS 인증서 만료일" its certificate table
+    "vcenter_mcp.tools.asks_vc_licenses",       # ... and "평가판으로 도는 호스트 있어?" its licence table
     "vcenter_mcp.kb.asks_vsphere_eos",          # a vSphere release's end of support is vCenter's lifecycle table (#768 G-49)
+    "vcenter_mcp.vm_scope.lists_all_of",        # "ks-m01 의 꺼진 VM" + name=ks-m01: the default domain's name is the list's place, no object
+    "vcenter_mcp.vcf_eos.asks",                 # VCF's (and NSX 4.x's, Aria 8.18's) end of support is vCenter's sourced line, any tool
     "vcenter_mcp.kb.eos_part",                  # ... but for a part (NFS, controller): its own page or vCenter's miss (R771-2)
     "vcenter_mcp.kb.support_bundle_hint",       # where a vCenter support bundle is got: the memo's section (#830 G-02)
+    "avi_mcp.check.asks_check",                 # a VIP / Avi service that cannot be reached is Avi's service check (12-06)
+    "vcenter_mcp.turn_memory.CONTEXT_BOX",      # the box vCenter's memory writes into, set by the gateway (W-779 step 2)
+    "vcenter_mcp.turn_memory.ContextBox",
+    "vcenter_mcp.turn_memory.asks_for_rest",    # what vCenter reads as "the rest": held right after a not-found answer (W-779 step 5)
+    "nsx_mcp.turn_context.CONTEXT_BOX",         # the variable NSX's continuation memory reads its box from (#1025, NSX step 1)
+    "nsx_mcp.turn_context.TARGET",              # ... the key of NSX's slot in the box and in the ledger's follow column
+    "nsx_mcp.turn_context.FOLLOW_GROUPS",       # ... and the fields of its groups (the gateway empties a group by them)
 )
 
 _T = TypeVar("_T")
@@ -412,9 +460,21 @@ def logs_reads_period(request: str) -> bool:
     the document route for logs_query is off -- main, not a guess (handover._lines_asked)."""
     def load():
         from logs_mcp.timewin import parse_window
-        return not str(parse_window(request or "")[2]).endswith("(default)")
+        how = str(parse_window(request or "")[2])
+        # Its default may go on with what it could not read ("(default); '작년' 은(는) 읽지 못함"), and a whole month is a period of the
+        # lines only: "12월 패치 후 로그 번들 수집 방법" is the documents', as it was before Logs read a month (QA 12-29).
+        return "(default)" not in how and not re.search(r"\d{4}년 \d{1,2}월 (?:한 달|1일부터 지금까지)", how)
     return _guarded("logs_mcp.timewin.parse_window", load, True,
                     "logs_mcp.timewin.parse_window unavailable; logs_query's document questions stay with Logs (main)")
+
+
+def logs_period_how(request: str) -> str:
+    """How Logs reads the period of the sentence ("그날 하루", "지난 7일"), by its own reader; "" without Logs."""
+    def load() -> str:
+        from logs_mcp.timewin import parse_window
+        return str(parse_window(request or "")[2])
+    return _guarded("logs_mcp.timewin.parse_window", load, "",
+                    "logs_mcp.timewin.parse_window unavailable; a chart chip keeps the period word as it was cut (main)")
 
 
 def logs_searched_phrases(request: str) -> tuple:
@@ -467,6 +527,17 @@ def logs_topic_label(sentence: str) -> str:
                     "against the week before")
 
 
+def ops_kind_words():
+    """The kinds Operations writes before an object's name in its not-GREEN list ("K8s 클러스터 vks01 -- RED"), the longest first:
+    product_mcp.topology.KIND_WORD, pure module data, and the one word the picture adds to it. A shorter copy here left
+    "K8s 클러스터" on the name and Operations knew no such object (QA of #1144). () with product_mcp missing -- its list is then not there either."""
+    def load():
+        from product_mcp.topology import KIND_WORD
+        return tuple(sorted({*KIND_WORD.values(), "단독 호스트"}, key=len, reverse=True))
+    return _guarded("product_mcp.topology.KIND_WORD", load, (),
+                    "product_mcp.topology.KIND_WORD unavailable; a RED object's name keeps its kind")
+
+
 def ops_capacity_words():
     """(runway words, headroom words, the VM-fit regex) from Operations' capacity.py -- pure module data
     (RUNWAY_WORDS, HEADROOM_WORDS, _FIT). The gateway hands "클러스터별 남은 용량", "VM 몇 대 더" asked of
@@ -494,6 +565,17 @@ def vcenter_asks_space_users(request: str) -> bool:
         return bool(asks_datastore_space_users(request))
     return _guarded("vcenter_mcp.tools.asks_datastore_space_users", load, False,
                     "vcenter_mcp.tools.asks_datastore_space_users unavailable; space questions stay put")
+
+
+def vcenter_order_refused(request: str, name: str = "") -> str:
+    """The line vCenter puts in front of its answer to an order ("유휴 VM 다 지워줘", "web-01 재부팅해줘"), "" for no order: tools.order_refused
+    with change_orders.ordered in it, pure functions of the sentence. The same order asked of ops_query was answered with a list alone.
+    "" without vcenter_mcp: such an order is then answered as before."""
+    def load():
+        from vcenter_mcp.tools import order_refused
+        return str(order_refused(request, name, vm=False) or "")
+    return _guarded("vcenter_mcp.tools.order_refused", load, "",
+                    "vcenter_mcp.tools.order_refused unavailable; an order about a VM asked of another tool gets no read-only line")
 
 
 # The sweep fleet queries and NSX routes (docs/fleet-sweeps-20261102.md, 11-02): the model sent "VMware Tools 버전
@@ -568,6 +650,18 @@ def nsx_asks_vm_pair(request: str) -> bool:
                     "nsx_mcp.routes.match_route unavailable; sweep sentences stay put")
 
 
+def avi_asks_check(request: str, name: str = "") -> bool:
+    """Does avi_query answer the sentence with its one-service check (avi_mcp.check.asks_check: a check word and a target)?
+
+    One definition, in the product (admin 12-06 21:07): "VIP 10.0.0.10 접속이 안 돼" asked of another tool. False without
+    avi_mcp: the sentence stays where it was sent."""
+    def load():
+        from avi_mcp.check import asks_check
+        return bool(asks_check(request, name))
+    return _guarded("avi_mcp.check.asks_check", load, False,
+                    "avi_mcp.check.asks_check unavailable; Avi service sentences stay put")
+
+
 def ops_asks_packet_drop(request: str) -> bool:
     """Does ops_query answer the sentence with its packet-drop counters (netdrop.asks)?
 
@@ -635,6 +729,104 @@ def ops_drop_period_minutes(request: str) -> int:
                     "product_mcp.netdrop.period_of unavailable; host NIC drop sentences over a longer period stay put")
 
 
+def ops_topic(request: str, name: str = "") -> str:
+    """What ops_query answers `request` with, of the subjects opsown.py moves: "disconnect", "precheck", "rightsize",
+    "definitions", "ha", "gpu" -- or "" for anything else, a period it says it cannot read included.
+
+    Operations' own readers in the order its query asks them, on a bare instance (they read class data only, as in
+    ops_drop_period_minutes). The gateway's copy of these words took sentences Operations then had no answer for: "통신
+    끊김", "무응답" and "과배정된 VM" came back as no_match in place of the answer they had (QA of #1164, P2-1).
+    test_ops_own runs Operations' query beside this for every sentence it moves. "" without product_mcp: nothing moves.
+    """
+    def load():
+        from product_mcp.tools import ToolService
+        from product_mcp.topics import unsupported_topic
+        svc = ToolService.__new__(ToolService)
+        low = request.lower()
+        if svc._asks_about_disconnect(request):
+            return "" if any(w in low for w in ("방법", "절차", "how to", "kb")) else "disconnect"
+        blocked = unsupported_topic(request)
+        if blocked is not None:
+            return "precheck" if blocked.key == "upgrade_precheck" else ""
+        if svc._unread_time(request) is not None:
+            return ""
+        opt = svc._detect_optimization(request)
+        if name and not (opt is not None and svc._NOT_AN_OBJECT.fullmatch(name.strip())):
+            return "ha" if svc._asks_admission(request) else ""
+        if svc._asks_to_compare(request) or any(w in low for w in svc._PRIORITY_WORDS):
+            return ""
+        if opt is not None:
+            return "rightsize" if opt[0] == "rightsize" else ""
+        if svc._detect_alert_query(request) is not None:
+            return "definitions" if any(w in low for w in svc._DEFINITION_WORDS) else ""
+        if svc._gpu_ops_mode(request) is not None:
+            return ""
+        if svc._asks_about_ha(request):
+            return "ha"
+        return "gpu" if svc._asks_about_gpu(request) else ""
+    return _guarded("product_mcp.topics.unsupported_topic", load, "",
+                    "product_mcp topic readers unavailable; the subjects only Operations answers stay where they were sent")
+
+
+def ops_words_out(request: str, topic: str) -> Tuple[str, int]:
+    """(`request` without the words Operations reads as `topic`, how many there were) for "disconnect" and "rightsize": what is
+    left is judged by opsown.py. The words are Operations' class data. (`request`, 0) without product_mcp."""
+    def load():
+        from product_mcp.tools import ToolService
+        if topic == "disconnect":
+            words = "|".join(re.escape(w) for w in sorted(ToolService._DISCONNECT_WORDS, key=len, reverse=True))
+            # The word's own ending goes with it: "끊겼어", "호스트가 다운된", "응답하지 않은", "disconnected".
+            rx = (rf"(?:{words})(?:긴|김|겼|어진|어졌|어짐|진|된|됐|되었)?(?:어|나|지|는지|을까|어요)?(?:\s*않(?:은|는|았어|아))?(?:ed|ion)?")
+        else:
+            words = "|".join(re.escape(w) for w in ToolService._OVERSIZED_WORDS)
+            rx = (rf"(?:(?:자원|리소스|v?cpu|메모리)\s*)?(?:{ToolService._ALLOCATED_SHORT.pattern})"
+                  rf"|(?:{ToolService._UNDERSIZED.pattern}|{ToolService._OVERSIZED_SAID.pattern}|{words})(?:ing|ed|드|된|한|d)?")
+        return re.subn(rx, " ", request, flags=re.I)
+    return _guarded("ops_words_out", load, (request, 0),
+                    "product_mcp topic words unavailable; the subjects only Operations answers stay where they were sent")
+
+
+def ops_period(request: str, now_ms: int) -> Optional[Tuple[int, int]]:
+    """The period (epoch ms) Operations reads in `request` at `now_ms`; None for none, or without product_mcp."""
+    def load():
+        from product_mcp.tools import ToolService
+        return ToolService.__new__(ToolService)._parse_time_range(request, now_ms)
+    return _guarded("ops_period", load, None,
+                    "product_mcp period reader unavailable; host disconnect sentences stay where they were sent")
+
+
+def ops_reads_the_words(request: str, words: Sequence[str], now_ms: int) -> bool:
+    """Whether Operations' period reader used every one of `words` in `request` (ToolService._reads_the_words)."""
+    def load():
+        from product_mcp.tools import ToolService
+        return ToolService.__new__(ToolService)._reads_the_words(request, words, now_ms)
+    return _guarded("ops_period", load, False,
+                    "product_mcp period reader unavailable; host disconnect sentences stay where they were sent")
+
+
+def ops_uptime_named(request: str) -> str:
+    """The one object name Operations reads in an uptime sentence that came without `name` (product_mcp.uptime.named), else "".
+
+    One definition, in the product: the gateway moved "esx08 호스트 업타임 보여줘요" to Operations, whose own reader does not
+    take that ending, so the name was dropped and every host listed (Codex on #1167). "" without product_mcp: a named
+    sentence then stays where it was sent."""
+    def load():
+        from product_mcp import uptime
+        return str(uptime.named(request) or "")
+    return _guarded("product_mcp.uptime.named", load, "",
+                    "product_mcp.uptime.named unavailable; named host uptime sentences stay where they were sent")
+
+
+def vcenter_ip_owner(request: str, name: str = "") -> str:
+    """The one address whose owner or uptime the sentence asks for (vcenter_mcp.ip_owner.asked), else "". One definition, in the
+    product that answers it. "" without vcenter_mcp: the sentence stays where it was sent."""
+    def load():
+        from vcenter_mcp.ip_owner import asked
+        return str(asked(request, name) or "")
+    return _guarded("vcenter_mcp.ip_owner.asked", load, "",
+                    "vcenter_mcp.ip_owner.asked unavailable; address questions stay where they were sent")
+
+
 def vcenter_asks_vks_certs(request: str) -> bool:
     """Does vcenter_query answer the sentence with the Supervisor / VKS certificate expiry table?
 
@@ -661,6 +853,43 @@ def asks_for_solution(request: str) -> bool:
         return bool(rule(request))
     return _guarded("vcenter_mcp.followup.asks_for_solution", load, False,
                     "vcenter_mcp.followup.asks_for_solution unavailable; solution follow-ups stay where they were sent")
+
+
+def vcenter_reads_rest(request: str) -> bool:
+    """Whether vCenter reads this sentence as "show me the rest" (vcenter_mcp.turn_memory.asks_for_rest -- wider than the
+    gateway's own: "VM 나머지 보여줘", "1번 나머지 보여줘", "다음 페이지"). The gateway holds such a sentence right after its own
+    "찾지 못했습니다" by the product's rule instead of by looking at what the product answered. False without vcenter_mcp."""
+    def load():
+        from vcenter_mcp.turn_memory import asks_for_rest as rule
+        return bool(rule(request))
+    return _guarded("vcenter_mcp.turn_memory.asks_for_rest", load, False,
+                    "vcenter_mcp.turn_memory.asks_for_rest unavailable; only the bare rest is held after a not-found answer")
+
+
+def turn_context() -> Tuple[Any, Any]:
+    """(CONTEXT_BOX, ContextBox) of vcenter_mcp.turn_memory -- the contextvar the gateway sets before a call so vCenter's own
+    memory hands over what it wrote (W-779 step 2, the ledger's follow column) and the class of what it sets. (None, None)
+    without vcenter_mcp: vCenter's slot is then never written and vCenter answers from its own memory, and the gateway's
+    cover of an NSX answer it dropped stays on too -- the box is given to neither product (handover.nsx_reads_the_ledger,
+    #1105 QA r1 P2-1; QA r2 P3-a)."""
+    def load():
+        from vcenter_mcp.turn_memory import CONTEXT_BOX, ContextBox
+        return CONTEXT_BOX, ContextBox
+    return _guarded("vcenter_mcp.turn_memory.CONTEXT_BOX", load, (None, None),
+                    "vcenter_mcp.turn_memory.CONTEXT_BOX unavailable; the ledger's follow column stays empty")
+
+
+def nsx_turn_context() -> Tuple[Any, str, Dict[str, Tuple[str, ...]]]:
+    """(CONTEXT_BOX, TARGET, FOLLOW_GROUPS) of nsx_mcp.turn_context -- the contextvar the gateway sets beside vCenter's so
+    NSX's continuation memory hands over what it wrote, the key of NSX's slot in the box and in the ledger's follow column,
+    and the fields of its groups (W-779; #1025, the NSX part, step 1). (None, "", {}) without nsx_mcp: NSX's slot is then
+    never written and NSX reads nothing from the ledger -- it answers from its own memory, and the gateway's cover of an
+    NSX answer it dropped stays on (handover.nsx_reads_the_ledger, #1105 QA r1 P2-1)."""
+    def load():
+        from nsx_mcp.turn_context import CONTEXT_BOX, FOLLOW_GROUPS, TARGET
+        return CONTEXT_BOX, TARGET, dict(FOLLOW_GROUPS)
+    return _guarded("nsx_mcp.turn_context.CONTEXT_BOX", load, (None, "", {}),
+                    "nsx_mcp.turn_context.CONTEXT_BOX unavailable; NSX's slot of the ledger's follow column stays empty")
 
 
 def product_handoff_env() -> Dict[str, str]:
@@ -706,6 +935,49 @@ def nsx_asks_alarm_cause(request: str) -> bool:
                     "nsx_mcp.kb.asks_nsx_alarm_cause unavailable; NSX alarm-cause sentences stay put")
 
 
+def vcenter_picks_hosts_by_connection(request: str) -> bool:
+    """Does the whole sentence pick hosts by their connection to vCenter (vcenter_mcp.host_connection.asked)?
+
+    Asked of nsx_query, "연결 안 된 호스트 있어?" and "응답 없는 호스트 있어?" got an NSX document (#1158 QA; handover.asks_host_list,
+    which leaves "연결된 호스트" where it was asked). False without vcenter_mcp: the sentence stays put.
+    """
+    def load():
+        from vcenter_mcp.host_connection import asked
+        return asked(request) in ("apart", "connected")
+    return _guarded("vcenter_mcp.host_connection.asked", load, False,
+                    "vcenter_mcp.host_connection unavailable; the sentences on cut-off hosts stay put")
+
+
+def vcenter_lists_failed_vmotion(request: str, name: str = "") -> bool:
+    """Does vcenter_query answer the sentence with its failed vMotion tasks (vcenter_mcp.vmotion_tasks.asks)? False without
+    vcenter_mcp: the sentence stays put."""
+    def load():
+        from vcenter_mcp.vmotion_tasks import asks
+        return bool(asks(request, name))
+    return _guarded("vcenter_mcp.vmotion_tasks.asks", load, False,
+                    "vcenter_mcp.vmotion_tasks unavailable; the sentences on failed vMotions stay put")
+
+
+def vcenter_reads_certificates(request: str) -> bool:
+    """Does vcenter_query answer the sentence with vCenter's own certificates (vcenter_mcp.vcsa.asks_other_certificates)? False
+    without vcenter_mcp: the sentence stays put."""
+    def load():
+        from vcenter_mcp.vcsa import asks_other_certificates
+        return bool(asks_other_certificates(request))
+    return _guarded("vcenter_mcp.vcsa.asks_other_certificates", load, False,
+                    "vcenter_mcp.vcsa unavailable; the STS certificate sentences stay put")
+
+
+def vcenter_reads_licenses(request: str) -> bool:
+    """Does vcenter_query answer the sentence with the licences vCenter assigns (vcenter_mcp.tools.asks_vc_licenses)? False
+    without vcenter_mcp: the sentence stays put."""
+    def load():
+        from vcenter_mcp.tools import asks_vc_licenses
+        return bool(asks_vc_licenses(request))
+    return _guarded("vcenter_mcp.tools.asks_vc_licenses", load, False,
+                    "vcenter_mcp.tools.asks_vc_licenses unavailable; the evaluation licence sentences stay put")
+
+
 def vcenter_asks_vsphere_eos(request: str) -> bool:
     """Is the sentence a vSphere release's end of support, which vcenter_query answers with its lifecycle table
     (vcenter_mcp.kb.asks_vsphere_eos)?
@@ -719,6 +991,28 @@ def vcenter_asks_vsphere_eos(request: str) -> bool:
         return bool(asks_vsphere_eos(request))
     return _guarded("vcenter_mcp.kb.asks_vsphere_eos", load, False,
                     "vcenter_mcp.kb.asks_vsphere_eos unavailable; end-of-support sentences stay put")
+
+
+def vcenter_lists_all_of(request: str, name: str) -> bool:
+    """Is the sentence a list or a count of VMs with `name` as its whole place (vcenter_mcp.vm_scope.lists_all_of)? Then the default domain's
+    own name in `name` is not an object to look for (fleet.py). False without vcenter_mcp: the name goes along as it came."""
+    def load():
+        from vcenter_mcp.vm_scope import lists_all_of
+        return bool(lists_all_of(request, name))
+    return _guarded("vcenter_mcp.vm_scope.lists_all_of", load, False,
+                    "vcenter_mcp.vm_scope.lists_all_of unavailable; the default domain's name is sent as it came")
+
+
+def vcenter_dates_the_end(request: str) -> bool:
+    """Does vcenter_query answer the sentence with a sourced end-of-support line of VCF, NSX 4.x or Aria 8.18
+    (vcenter_mcp.vcf_eos.asks)? Operations and Logs have no such date: "VCF 9 지원 종료일" asked of ops_query was "no route".
+    Unlike vcenter_asks_vsphere_eos it takes nothing but a sentence that line is the whole answer of, so it is a route before the
+    chosen tool (handover._vcf_eos). False without vcenter_mcp: the chosen tool answers."""
+    def load():
+        from vcenter_mcp.vcf_eos import asks
+        return bool(asks(request))
+    return _guarded("vcenter_mcp.vcf_eos.asks", load, False,
+                    "vcenter_mcp.vcf_eos.asks unavailable; VCF end-of-support sentences stay put")
 
 
 def vcenter_eos_part(request: str) -> str:

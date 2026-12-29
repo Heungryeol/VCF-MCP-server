@@ -89,6 +89,12 @@ KNOWN_VM = contextvars.ContextVar("brcm_fleet_known_vm", default=None)
 # "인프라 상태 괜찮아?" -> "나머지 보여줘" had nothing left to continue (review R783-5).
 SIDE_READ = contextvars.ContextVar("brcm_fleet_side_read", default=False)
 
+# The name of an object the mounted Operations itself has just reported on, while the gateway reads that object's alerts (issuesfirst.py). A legacy
+# vCenter's name is refused at Operations because an answer to it would be another environment's value; here the reader takes only an answer whose first line
+# says that the alerts are this object's (#1224: "가장 먼저 볼 것: ks-vcs7", and then "Operations 조회 실패").
+# Set too for a question that Operations offered itself under its table of VMs, about the VM in it of that name (rowpick.its_own_chip).
+OF_OBJECT = contextvars.ContextVar("brcm_fleet_of_object", default="")
+
 # "나머지 보여줘" after the gateway's own questions replaced what a copy continues: the user's list is asked again and
 # paged up to where the user was (FleetRouter._replay), at most this many pages deep -- deeper, the reply says so.
 REPLAY_PAGES = 3
@@ -1225,8 +1231,9 @@ def build_targets(domains: List[Domain], backends: List[Any], products: Tuple[st
             try:
                 # MCP_HANDOFF_DIR empty: a copy must not write the primary's
                 # last-<product>.json; the fleet router keeps the domain for paging.
+                # VC_TURN_MEMORY_TARGET: whose memory the copy's is, in the gateway's context box (W-779); vCenter's only.
                 with env_overlay({host_env: acc.host, user_env: acc.user, pass_env: acc.password,
-                                  "MCP_HANDOFF_DIR": ""}):
+                                  "MCP_HANDOFF_DIR": "", "VC_TURN_MEMORY_TARGET": dom.key}):
                     config = importlib.import_module(f"{spec.package}.config").Config.from_env()
                 server_mod = importlib.import_module(f"{spec.package}.server")
                 index = primary.index if primary.index is not None else server_mod.load_index(config)
@@ -1371,6 +1378,25 @@ def without_target_name(target: Target, request: str) -> str:
     if whole is None:
         return " ".join(text.split())
     return " ".join((text[:whole.start()] + " " + text[whole.end():]).split())
+
+
+# vCenter's word on a place it does not have (vcenter_mcp/vm_scope.not_applied; test_gateway compares the two).
+_PLACE_NOTE = re.compile(r"\s*'(?P<name>[^']+)' 은\(는\) (?:[^'.]*?)조건으로 적용하지 않았습니다 — 이 vCenter 전체입니다\.")
+
+
+def without_own_name_note(result, target: Target):
+    """The default vCenter's answer without "'ks-m01' 은(는) … 조건으로 적용하지 않았습니다" when ks-m01 is its own domain or vCenter: the
+    sentence goes to it whole (test_the_default_domain_is_asked_as_before), and only the gateway knows that the whole vCenter is
+    what was asked for. Any other name's note stays, a cluster's beside it too ("ks-m01-cl01")."""
+    from .handover import as_result, result_payload      # handover imports this module
+    payload = result_payload(result)
+    if not isinstance(payload, dict):
+        return result
+    own, changed = target.domain.labels(), dict(payload)
+    for key in ("headline", "suggested_reply", "reply"):
+        if isinstance(payload.get(key), str):
+            changed[key] = _PLACE_NOTE.sub(lambda m: "" if m.group("name").lower() in own else m.group(0), payload[key]).strip()
+    return result if changed == payload else as_result(changed)
 
 
 def asks_one_vm(request: str) -> bool:
@@ -1580,7 +1606,7 @@ def make_fleet_middleware(targets: List[Target]):
             if self._marked(request):
                 return None
             found = legacy_named(targets, request, args.get("name", "") or "")
-            if not found:
+            if not found or tool == "ops_query" and OF_OBJECT.get() and not args.get("name") and request.startswith((f"{OF_OBJECT.get()} ", f"{OF_OBJECT.get()}의 ")):
                 return None
             if is_how_to(request):
                 result = await call_next(context)
@@ -1691,7 +1717,11 @@ def make_fleet_middleware(targets: List[Target]):
                 others.append(host if _is_ip(host) else _short(host))
             if target is not None and default_host() and _host_key(default_host()) != _host_key(checked):
                 others.insert(0, default_host() if _is_ip(default_host()) else _short(default_host()))
-            return as_result(dict(payload, unchecked=list(dict.fromkeys(others))))
+            extra: Dict[str, Any] = {"unchecked": list(dict.fromkeys(others))}
+            if not payload.get("vcenter") and checked:
+                # A failure carries no host; the answer must name the vCenter that was asked, not the default (R907-P1).
+                extra["vcenter"] = checked
+            return as_result(dict(payload, **extra))
 
         async def _from_default(self, context, call_next, tool: str, args: Dict[str, Any], product: str, label: str):
             """The sentence as it was, to the default vCenter, which holds the VM of the target's name, its answer headed
@@ -1836,7 +1866,19 @@ def make_fleet_middleware(targets: List[Target]):
                 if not probe:
                     self.last[product] = None
                     self.latest = None
-                return await self._on_default(context, call_next, tool, product, request, args, probe or marked)
+                from .backends import vcenter_lists_all_of   # backends imports this module
+                own = (args.get("name") or "").strip()
+                if hits and product == "vcenter" and not (marked or probe) and own.lower() in hits[0].domain.labels() and vcenter_lists_all_of(request, own):
+                    # "ks-m01 의 꺼진 VM" + name="ks-m01": vCenter looked for an object of that name and said there is none. Not asked first and
+                    # again without it: the answer dropped stayed in vCenter's memory and came out as "나머지" (BRCM_LEDGER_FOLLOW=off).
+                    args = {k: v for k, v in args.items() if k != "name"}
+                    context = context.copy(message=CallToolRequestParams(name=tool, arguments=args))
+                out = await self._on_default(context, call_next, tool, product, request, args, probe or marked)
+                # The next page of "ks-m01 의 VM 목록" names nothing, and says again what was not applied.
+                own_target = hits[0] if hits else next((t for t in targets if t.primary), None) if asks_for_rest(request) else None
+                if own_target is None or product != "vcenter":
+                    return out
+                return without_own_name_note(out, own_target)
             target = hits[0]
             # Whether the name is a VM's is asked of the inventories, not read from the words (R705r2-1), in two checks
             # (review R705r4-1). One of the single-VM shapes ("ks-vcs7 VM 상세 정보", vm_candidate): the copy and the

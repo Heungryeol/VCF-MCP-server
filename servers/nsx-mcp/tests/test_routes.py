@@ -117,6 +117,12 @@ class TestShaping(unittest.TestCase):
         self.assertEqual(korean_headline(6, 2, 2, "대"), "전체 6대 중 2대가 해당합니다.")
         self.assertEqual(korean_headline(19, None, 4, start=15), "전체 19개 중 16~19번째를 표시합니다.")
         self.assertEqual(korean_headline(3, 0, 0), "전체 3개 중 0개가 해당합니다.")
+        # What goes on is named on a later page only (#953 C-08).
+        self.assertEqual(korean_headline(19, None, 4, start=15, subject="세그먼트"),
+                         "세그먼트 이어서: 전체 19개 중 16~19번째를 표시합니다.")
+        self.assertEqual(korean_headline(30, 20, 5, start=15, subject="알람"),
+                         "알람 이어서: 전체 30개 중 해당 20개의 16~20번째를 표시합니다.")
+        self.assertEqual(korean_headline(19, None, 15, subject="세그먼트"), "전체 19개 중 15개를 표시합니다.")
 
     def test_names_in_sentences(self):
         self.assertEqual(name_in_sentence("seg-web 세그먼트는 어느 게이트웨이에 붙어 있어?"), "seg-web")
@@ -156,11 +162,42 @@ class TestTheWholePath(unittest.TestCase):
         self.assertEqual(first["headline"], "전체 19개 중 15개를 표시합니다.")
         self.assertEqual(first["next"][0], "나머지 보여줘")
         rest = ask(self.svc, "나머지 보여줘")
-        self.assertEqual(rest["headline"], "전체 19개 중 16~19번째를 표시합니다.")
+        self.assertEqual(rest["headline"], "세그먼트 이어서: 전체 19개 중 16~19번째를 표시합니다.")
         self.assertIn("seg-vlan100", rest["data"]["table"])
         self.assertNotIn("more", rest)      # no `more` key when nothing follows
         end = ask(self.svc, "나머지 보여줘")
         self.assertIn("목록의 끝", end["headline"])
+
+    def test_the_rest_after_a_name_that_is_not_there_says_which_list_goes_on(self):
+        # #953 C-08: "esx99 … 없습니다" and then "나머지 보여줘" was a count of nothing named -- the segments from two answers
+        # back. The list goes on, as after any question that did not change it, and the first line says which.
+        ask(self.svc, "세그먼트 목록 보여줘")
+        self.assertIn("없습니다", ask(self.svc, "esx99 트랜스포트 노드 상태")["headline"])
+        self.assertEqual(ask(self.svc, "나머지 보여줘")["headline"], "세그먼트 이어서: 전체 19개 중 16~19번째를 표시합니다.")
+
+    def test_a_later_page_names_what_its_rows_are(self):
+        # Each list cut after its first row. The load balancer's route has two tables: the members are not virtual servers.
+        for question, said in (("Tier-1 게이트웨이 목록 보여줘", "Tier-1 게이트웨이 이어서: 전체 3개 중 2~3번째"),
+                               ("트랜스포트 노드 상태 보여줘", "트랜스포트 노드 이어서: 전체 6대 중 2~6번째"),
+                               ("전체 알람 보여줘", "알람 이어서: 전체 3개 중 2~3번째"),
+                               ("로드밸런서 가상 서버 보여줘", "LB 가상 서버 이어서: 전체 2개 중 2~2번째"),
+                               ("로드밸런서 풀 멤버 상태 보여줘", "LB 풀 멤버 이어서: 전체 4개 중 2~4번째")):
+            with self.subTest(question):
+                svc = demo_dryrun.build()
+                ask(svc, question)
+                svc.nsx.pages.move_to(1)
+                self.assertTrue(ask(svc, "나머지 보여줘")["headline"].startswith(said))
+
+    def test_a_page_cut_to_the_cap_names_its_list_and_counts_the_rows_it_shows(self):
+        svc = demo_dryrun.build()
+        first = ask(svc, "세그먼트 목록 보여줘")
+        self.assertNotIn("이어서", first["headline"])
+        svc.nsx.pages.move_to(2)
+        svc.nsx.config.max_response_chars = 900
+        rest = ask(svc, "나머지 보여줘")
+        rows = len(rest["data"]["table"].split("\n")) - 2
+        self.assertLess(rows, 15)
+        self.assertEqual(rest["headline"], f"세그먼트 이어서: 전체 19개 중 3~{2 + rows}번째를 표시합니다.")
 
     def test_a_named_segment_is_one_row(self):
         out = ask(self.svc, "seg-web 세그먼트는 어느 게이트웨이에 붙어 있어?")

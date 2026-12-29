@@ -67,6 +67,33 @@ def _int(name: str, default: int) -> int:
     except ValueError:
         return default
 
+# 글자 상한은 "기준 모델 길이"(기본 16384 토큰, 지금 16K 판)의 값으로 적고, vLLM --max-model-len 이 바뀌면(BRCM_MAX_MODEL_LEN)
+# 읽는 곳에서 그 비율만큼 곱한다 -- 28개 상한을 손으로 고치지 않게(#990, 관리자 결정 12-09 A 안). 값이 없거나 기준과 같으면
+# 배율 1 이라 지금 설정 그대로다. 배율은 1~8 로 자른다 -- 키우기만 한다(작은 모델은 profile 4k 가 맡는다; 0.25 까지 줄이게 두었더니
+# Ops 상한 375 에서 답 16개 중 10개가 상한을 넘었고, 4k profile 값에 4096 을 넣으면 두 번 줄어 모든 상한이 300 이 됐다 -- R999 P2-1).
+# 0·음수(꺼짐·"기본 사용" 표시)는 곱하지 않는다. 같은 규칙의 사본이 제품마다·게이트웨이에 있다(제품은 서로 import 하지 않는다).
+# Character caps are written for the base model length (16384 tokens by default, today's 16K build) and multiplied where
+# read when vLLM's --max-model-len changes (BRCM_MAX_MODEL_LEN), so 28 caps are not edited by hand (#990, decision A).
+# Unset or equal to the base: factor 1, today's values byte for byte. The factor is clipped to 1-8 -- it only grows
+# (small models are the 4k profile's job: shrinking to 0.25 left Ops at 375 with 10 of 16 answers over it, and 4096 on
+# top of the 4k profile values shrank twice, every cap 300 -- R999 P2-1). Zero or negative is not multiplied.
+def _model_scale() -> float:
+    try:
+        top = int(os.getenv("BRCM_MAX_MODEL_LEN", "") or 0)
+        base = int(os.getenv("BRCM_BASE_MODEL_LEN", "") or 16384)
+    except ValueError:
+        return 1.0
+    if top <= 0 or base <= 0:
+        return 1.0
+    return min(8.0, max(1.0, top / base))
+
+
+def _scaled(value: int) -> int:
+    f = _model_scale()
+    if value <= 0 or f == 1.0:
+        return value
+    return int(round(value * f))
+
 
 def _list(name: str) -> List[str]:
     """Read an environment variable as a comma-separated list.
@@ -216,7 +243,7 @@ class Config:
             require_confirm=_bool("API_REQUIRE_CONFIRM", True),
             denied_path_patterns=_list("API_DENY_PATHS"),
             allowed_path_patterns=_list("API_ALLOW_PATHS"),
-            max_response_chars=_int("API_MAX_RESPONSE_CHARS", 2_800),
+            max_response_chars=_scaled(_int("API_MAX_RESPONSE_CHARS", 2_800)),
             max_search_results=_int("API_MAX_SEARCH_RESULTS", 25),
             min_search_score=_int("API_MIN_SEARCH_SCORE", 100),
             max_schema_depth=_int("API_MAX_SCHEMA_DEPTH", 4),

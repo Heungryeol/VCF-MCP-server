@@ -152,6 +152,40 @@ def names_something_else(request: str) -> bool:
                if re.search(r"[A-Za-z]", tok))
 
 
+# "하드웨어 버전별 VM 수", "tools 버전별로": the VMs grouped by a value, never the one VM just shown. An allow-list: a value one
+# VM has one of, or the VMs themselves counted or listed in the sentence ("디스크 용량별로 VM 보여줘"). Any other "별" is by the
+# parts of the VM ("디스크별 용량", "네트워크 어댑터별 IP") or no grouping at all ("개별", "특별").
+_BY_VALUE = re.compile(
+    r"(?:버전|(?<![a-z])os|운영\s*체제|호스트|데이터\s*스토어|클러스터|(?<![a-z])vms?|가상\s*머신)\s*별(?=로|[은는의]|[^가-힣]|$)"
+    r"|별(?:로)?\s(?:.*\s)?(?:vms?|가상\s*머신)\s*(?:목록|현황|분포|보여|알려|[?.!]*$)"
+    r"|(?:(?<![a-z])vms?|가상\s*머신)\s*(?:대\s*)?(?:수|대수|개수)(?![가-힣])", re.I)
+
+
+def counts_by_value(request: str) -> bool:
+    return bool(_BY_VALUE.search(request or ""))
+
+
+# What is asked right after an answer about one VM with nothing else in the sentence: "IP 주소는?", "툴즈 상태는?", "스냅샷은?",
+# "OS도 알려줘". An allow-list of whole sentences: a verb of its own ("스냅샷 보여줘"), a second word ("VM 별 IP", "CPU 사용률은?",
+# "호스트는 몇 대야?") or a name makes it a question that can be about all of them, or another product's.
+_SHORT_ASK = re.compile(
+    r"\s*(?:(?P<ip>(?:ip|아이피)(?:\s*주소)?)|(?P<network>네트워크)|(?P<nic>nics?|네트워크\s*어댑터)"
+    r"|(?P<tools>(?:vmware\s*)?(?:tools|툴즈|툴)(?:\s*(?:상태|버전))?)|(?P<os>(?:게스트\s*)?(?:os|운영\s*체제))"
+    r"|(?P<cpu>v?cpu(?:\s*(?:개수|수))?)|(?P<memory>메모리(?:\s*(?:용량|크기))?)|(?P<datastore>데이터\s*스토어)|(?P<host>호스트)"
+    r"|(?P<hardware>하드웨어\s*버전)|(?P<snapshot>스냅샷)|(?P<topology>토폴로지))"
+    r"\s*(?:[은는]\s*(?:요|뭐야|뭐지|뭐예요|뭔가요|무엇인가요)?|도\s*(?:좀\s*)?알려\s*(?:줘|줘요|주세요))\s*[?.!]*\s*", re.I)
+# The question asked of that VM for each. Disk and power are not here: those sentences already take the remembered VM
+# (ToolService._query_body).
+SHORT_ASKS = {**{a: "VM 정보" for a in ("ip", "network", "nic", "tools", "os", "cpu", "memory", "datastore", "host", "hardware", "mac")},
+              "snapshot": "스냅샷은?", "topology": "토폴로지는?"}
+
+
+def short_ask(request: str) -> str:
+    """The attribute (a key of SHORT_ASKS) such a sentence asks of the VM just answered, "" for any other sentence."""
+    found = _SHORT_ASK.fullmatch(request or "")
+    return str(found.lastgroup) if found else ""
+
+
 def follows_page(request: str) -> bool:
     """A nameless sentence asking one narrow attribute of the VM just shown:
     "VMX 버전은?", "tools 버전까지 포함해서", "디스크 type 도 포함해서"."""
@@ -159,7 +193,7 @@ def follows_page(request: str) -> bool:
     if _MORE_INFO.match(text):
         return True
     return (bool(_VM_ATTRIBUTE.search(text)) and not _NOT_DETAIL.search(text)
-            and not _FLEET_WORDS.search(text) and not names_something_else(text)
+            and not _FLEET_WORDS.search(text) and not counts_by_value(text) and not names_something_else(text)
             and not _ASKS_WHICH.search(text))
 
 
@@ -422,7 +456,9 @@ def extract(props: Dict[str, Any]) -> Dict[str, Any]:
 
     # Guest-reported addresses, matched to the NIC by MAC. Only while Tools
     # runs; an empty list is "not reported", not "no address".
+    link_local = False
     for gnic in props.get("guest.net") or []:
+        link_local = link_local or any(str(ip).lower().startswith("fe80") for ip in _attr(gnic, "ipAddress") or [])
         mac = str(_attr(gnic, "macAddress") or "").lower()
         ips = [str(ip) for ip in (_attr(gnic, "ipAddress") or [])
                if ip and not str(ip).lower().startswith("fe80")]
@@ -461,10 +497,13 @@ def extract(props: Dict[str, Any]) -> Dict[str, Any]:
         "tools_running": str(props.get("guest.toolsRunningStatus") or ""),
         "tools_version_status": str(props.get("guest.toolsVersionStatus2") or ""),
         "tools_version": str(props.get("guest.toolsVersion") or ""),
-        "snapshots": snapshots,
+        "snapshots": snapshots if hw is not None or props.get("snapshot") is not None else None,
         "consolidation_needed": props.get("runtime.consolidationNeeded"),
         "gpus": [g.strip() for g in gpus],
         "cdroms": cdroms,
+        # Unset (no privilege on the VM, or it is inaccessible): no device was read, which is not a VM without devices.
+        "hardware_read": hw is not None,
+        "link_local_only": link_local and not any(n["ips"] for n in nics),
         "template": props.get("config.template") is True,
         "cpu_hot_add": props.get("config.cpuHotAddEnabled"),
         "memory_hot_add": props.get("config.memoryHotAddEnabled"),
@@ -596,7 +635,9 @@ def _scalar_rows(d: Dict[str, Any], short: bool, ip_row: bool) -> List[Tuple[str
                          _TOOLS_STATUS.get(d["tools_version_status"], d["tools_version_status"]),
                          tools_version_text(d["tools_version"])) if x]
     rows.append(("VMware Tools", " · ".join(tools) or "—"))
-    snap = f"{d['snapshots']}개"
+    if not d.get("hardware_read", True):
+        rows.append(("디스크·NIC", "— (vCenter 가 구성 정보를 주지 않음)"))
+    snap = "—" if d["snapshots"] is None else f"{d['snapshots']}개"
     if d.get("consolidation_needed") is True:
         snap += " · 디스크 통합 필요"
     rows.append(("스냅샷", snap))
@@ -625,6 +666,61 @@ def _table(cols: List[Tuple[str, str]], rows: List[Dict[str, Any]], more: int) -
     if more:
         lines.append("| " + " | ".join([f"외 {more}개"] + ["…"] * (len(cols) - 1)) + " |")
     return "\n".join(lines)
+
+
+_LINE_ITEMS = 3                # names in one attribute line; the tables have them all
+_NOT_GIVEN = "vCenter 가 준 값 없음"
+
+
+def _some(items: List[str]) -> str:
+    unique = list(dict.fromkeys(x for x in items if x))
+    more = len(unique) - _LINE_ITEMS
+    return ", ".join(unique[:_LINE_ITEMS]) + (f" 외 {more}개" if more > 0 else "")
+
+
+def _why_no_ip(d: Dict[str, Any]) -> str:
+    """The guest's address comes from VMware Tools, so the likeliest reason is one the page already knows."""
+    if d.get("power") == "poweredOff":
+        return "VM 꺼짐"
+    if d.get("tools_version_status") == "guestToolsNotInstalled":
+        return "VMware Tools 미설치"
+    if d.get("tools_running") == "guestToolsNotRunning":
+        return "VMware Tools 실행 안 함"
+    if d.get("link_local_only"):
+        return "링크 로컬(fe80) 주소만 보고"
+    return "게스트가 보고하지 않음" if d.get("tools_running") else "VMware Tools 상태 미확인"
+
+
+def attribute_line(d: Dict[str, Any], attribute: str) -> str:
+    """"bvx-testvm01 IP: 10.0.0.5": the value a short question asked for, and when vCenter has none, that it has none -- a page
+    with no IP row said nothing about the IP that was asked (QA of qa/vm-short-ask, S2). "" for an attribute not of the page."""
+    rows = dict(_scalar_rows(d, False, ip_row=True))
+    nics, unread = d.get("nics") or [], not d.get("hardware_read", True)
+    if attribute == "ip":
+        found = _some([d.get("ip") or ""] + [ip for n in nics for ip in n.get("ips") or []])
+        label, value = "IP", f"{found} (게스트 보고)" if found else f"vCenter 가 받은 IP 없음({_why_no_ip(d)})"
+    elif attribute == "network":
+        label, value = "네트워크", ((_some([n.get("network") or "" for n in nics]) or _NOT_GIVEN) if nics or unread else "없음(NIC 0개)")
+    elif attribute == "nic":
+        each = [f"{_cell(n.get('label'))} {_cell(n.get('type'))} · {_cell(n.get('network'))} · "
+                + {True: "연결됨", False: "연결 안 됨"}.get(n.get("connected"), "연결 상태 미확인") for n in nics]
+        label, value = "NIC", (f"{len(nics)}개 ({_some(each)})" if nics else _NOT_GIVEN if unread else "없음(0개)")
+    elif attribute == "mac":
+        found = _some([n.get("mac") or "" for n in nics])
+        label, value = "MAC", (found or _NOT_GIVEN) if nics or unread else "없음(NIC 0개)"
+    elif attribute == "datastore":
+        disks = d.get("disks") or []
+        label, value = "데이터스토어", ((_some([x.get("datastore") or "" for x in disks]) or _NOT_GIVEN)
+                                       if disks or unread else "없음(디스크 0개)")
+    else:
+        found = {"tools": ("VMware Tools", "VMware Tools"), "os": ("게스트 OS", "게스트 OS"), "cpu": ("vCPU", "vCPU"),
+                 "memory": ("메모리", "메모리"), "host": ("호스트", "호스트"), "hardware": ("하드웨어 버전", "하드웨어 버전")}.get(attribute)
+        if found is None:
+            return ""
+        label, value = found[0], rows.get(found[1]) or ""
+        if not value or value.startswith("—"):              # "— · 펌웨어 EFI"
+            value = _NOT_GIVEN + value[1:]
+    return f"{d.get('name')} {label}: {value}"
 
 
 def render(d: Dict[str, Any], cap: int, measure: Callable[[Any], int],

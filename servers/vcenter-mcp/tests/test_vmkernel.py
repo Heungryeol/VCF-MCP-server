@@ -534,7 +534,7 @@ class TestClusterList(unittest.TestCase):
             with self.subTest(q=q):
                 out = ask(svc, q)
                 self.assertEqual(out["used"]["source"], "vsphere-sdk", q)
-                self.assertEqual(out["headline"], "클러스터 2개 — 호스트 4대, VM 188대. 상태 주의: mgmt-cluster.")
+                self.assertEqual(out["headline"], "클러스터 2개 — 호스트 4대, VM 188대(템플릿 포함). 상태 주의: mgmt-cluster.")
                 self.assertIn("| rainbow-cluster | 3 | 141 | 172.8 | 1536 | on | on | green |", out["data"]["table"])
         # The routing baseline's English sentence and a DRS-settings question keep the REST list.
         for q in ("list clusters", "클러스터 DRS 설정 보여줘"):
@@ -544,7 +544,7 @@ class TestClusterList(unittest.TestCase):
         # A's review of #142 (M1, L2): name=mgmt-cluster answered the REST flags; an unknown name the datastore list.
         svc = demo_dryrun.build(cap=2800)
         out = ask(svc, "mgmt-cluster 클러스터 정보", name="mgmt-cluster")
-        self.assertEqual(out["headline"], "mgmt-cluster: 호스트 1대, VM 47대, CPU 57.6 GHz, 메모리 512 GB, DRS off, HA on, 상태 yellow.")
+        self.assertEqual(out["headline"], "mgmt-cluster: 호스트 1대, VM 47대(템플릿 포함), CPU 57.6 GHz, 메모리 512 GB, DRS off, HA on, 상태 yellow.")
         self.assertEqual(len([ln for ln in out["data"]["table"].split("\n") if ln.startswith("| ") and "name" not in ln]), 1)
         self.assertEqual(ask(svc, "mgmt-cluster 클러스터 호스트 수", name="mgmt-cluster")["headline"].startswith("mgmt-cluster: 호스트 1대"), True)
         self.assertEqual(ask(svc, "nope-cluster 클러스터 정보", name="nope-cluster").get("error"), "not_found")

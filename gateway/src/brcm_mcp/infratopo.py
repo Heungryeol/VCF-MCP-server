@@ -41,6 +41,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
+from . import envswitch
 from .incident import FAILED, SLOW, Asker, _alarm_cell, _rows
 from .vmtopo import safe
 
@@ -83,7 +84,7 @@ ROOT_FOLDER = ("Folder", "Datacenters")
 
 def switched_on() -> bool:
     """BRCM_INFRA_TOPOLOGY alone: the gateway's switch, without the vCenter product's chart mode that enabled() also reads."""
-    return os.getenv("BRCM_INFRA_TOPOLOGY", "on").strip().lower() not in ("off", "0", "false", "no")
+    return envswitch.on("BRCM_INFRA_TOPOLOGY")
 
 
 def enabled() -> bool:

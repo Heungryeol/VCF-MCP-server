@@ -21,6 +21,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from . import eventwords, leftout, saidwords
 from .certification import CERT_REPLY, asks_security_certification
 from .aggregate import (TIME_ROWS, TOP_VALUES, CountAsk, aggregation_of, asks_counts, busiest, counted_lines,
                         interval_of, read_buckets, received_part, time_rows, value_rows)
@@ -30,7 +31,8 @@ from .config import Config
 from .patterns import (AUDIT_LINE, SEVERITY_ORDER, _TS, is_noise, is_quiet, DocSearch, Pattern, PatternIndex,
                        clean, kb_followup, template, template_for_grouping)
 from .patterns import who as user_label
-from .timewin import _host_like, kst, now_ms, object_name, parse_window, tech_terms
+from .timewin import (_host_like, aside_in_a_cause, business_hours_set_aside, in_digits, kst, late_night, months_ago, now_ms, object_name, parse_window, tech_terms, the_one_day, to_come,
+                      several_times, unread_stretch, without_business_hours, zone_unread)
 
 log = logging.getLogger("logs_mcp")
 
@@ -172,6 +174,10 @@ def asks_next_page(request: str) -> bool:
 # the gateway sends a bare continuation to the product that answered last.
 _BROWSE: Dict[str, Any] = {}
 
+# The rows of the last error analysis, for "첫 번째 거 원인이 뭐야?" right after it: the whole window was read again, and by then another
+# pattern was the first (159 sweep, 12-29). Any other question clears it, as it does _BROWSE.
+_ROWS: Dict[str, Any] = {}
+
 _RFC_HEAD = re.compile(r"^(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(?:-|\[[^\]]*\])\s*(.*)$", re.S)
 
 
@@ -282,6 +288,31 @@ EXPORT = re.compile(r"export|내보내|다운로드|download|추출", re.I)
 # A role, not an object name, in the name argument.
 ROLE_ONLY = re.compile(r"(?:nsx\s*)?(?:edge|edges|엣지)(?:\s*(?:node|노드)s?)?|sddc(?:\s*manager|\s*매니저)?|"
                        r"supervisor|슈퍼바이저|수퍼바이저|vks|kubernetes|쿠버네티스")
+# A kind of object in the name argument, and no object: logs_query(name="host", request="어제 에러 로그 많이 낸 호스트") was
+# answered "'host' 호스트 이름으로 이 기간 받은 로그 0줄" (159, 12-23). NSX drops such a name too (shape.is_kind_not_name).
+# Not a bare "esx": that is the head of a host's name cut short, and is answered with the names like it.
+KIND_ONLY = re.compile(r"(?:(?:all|every|the|each|모든|전체|각)\s*)?(?:(?:esxi?|vsphere|가상|물리)\s*)?"
+                       r"(?:hosts?|servers?|vms?|virtual\s*machines?|machines?|호스트|서버|머신|가상\s*머신|장비|esxi|hostsystem|virtualmachine)(?:들|별)?", re.I)
+
+
+# Where such a word is the name of a machine after all (_name_or_kind), the sentence must not ask for more than one: "모든 호스트",
+# "호스트별", or a product, whose own appliance it is about.
+MORE_THAN_ONE = re.compile(r"모든|모두|전체|(?:호스트|서버|장비|머신|vms?)\s*(?:별|마다)|(?<![a-z])(?:all|every|each|per|by)(?![a-z])"
+                           r"|vcenter|v센터|브이센터|vcsa|(?<![a-z])(?:nsx|sddc|esxi?|vsan|vsphere|vcf|avi|hcx|operations)(?![a-z])|엣지|(?<![a-z])edges?(?![a-z])", re.I)
+
+
+def without_kind(request: str, name: str) -> str:
+    """The name argument, or "" when it is only a kind word -- unless the sentence says something is called that ("host 라는
+    VM 의 로그"): then it is the name."""
+    word = (name or "").strip()
+    if not KIND_ONLY.fullmatch(word):
+        return name
+    w = re.escape(word)
+    called = re.search(rf"(?<![A-Za-z0-9가-힣_.-]){w}['\"”’]?\s*(?:이?라는|이?라고|이?란\s*이름)|이름이?\s*['\"“‘]?{w}(?![A-Za-z0-9가-힣_.-])"
+                       rf"|['\"“‘]{w}['\"”’]|(?:named|called)\s+['\"]?{w}(?![A-Za-z0-9_.-])", request or "", re.I)
+    return name if called else ""
+
+
 # "SDDC Manager 로그" read every host (100-question run #90); the word picks its appliance.
 SDDC_WORD = re.compile(r"sddc", re.I)
 # An alert named in a Kubernetes cause question keeps the alert path (gateway: _ALERT_WORD).
@@ -291,6 +322,8 @@ ALERT_WORD = re.compile(r"알림|알람|경보|경고|심각(?!하게|한|히)|a
 EDGE_WORD = re.compile(r"엣지|(?<![a-z])edges?(?![a-z])", re.I)
 TRANSPORT_HOST_WORD = re.compile(r"호스트\s*(?:전송|트랜스포트)|host\s*transport", re.I)
 MAX_COLLECTION_HOSTS = 40
+# For the one lookup that only asks whether a word is a name (_known_name): the client's own limit held the answer back for a minute.
+NAME_LOOKUP_S = 5.0
 # The Supervisor's ESXi nodes are whole ESXi hosts: read for "VKS 파드 로그", their hostd and
 # vmkernel lines filled the answer with vSAN/PSOD rows (100-question run, 2026-10-17). From
 # them only the lines of the Kubernetes parts (spherelet, CRX pods, container streams) count.
@@ -311,7 +344,7 @@ _SESSION_ID = re.compile(r"\b[0-9a-f]{6,}\.[0-9a-f]{1,8}\b", re.I)
 # Topic words also asked as a prefix -- the ones logs-probe compares (match_phrase vs prefix).
 # Not "resync": its prefix read 9.6M lines a day against 863k for the word, the rest vsantrace
 # stats records (159 logs-probe, 2026-10-19) -- noise the answer then had to drop.
-PREFIX_WORDS = frozenset({"vmnic", "certificate", "vmotion", *NET_CHANGE_PREFIXES})
+PREFIX_WORDS = frozenset({"vmnic", "certificate", "vmotion", "fqx", *NET_CHANGE_PREFIXES})
 # Whole phrases of patterns.NOISE lines, for the store query (a phrase cannot carry a regex). Only
 # ones that are never part of a fault line: the HA config dump and hostd's success translation.
 # "Logs 서버/장비" names the log appliance itself; "VCF Operations for Logs 에서" says where to search.
@@ -325,6 +358,14 @@ def on_topic(text: str, phrases: Tuple[str, ...]) -> bool:
     """The line prints one of the topic's phrases as a word start, not inside an id."""
     t = _SESSION_ID.sub(" ", text or "")
     return any(re.search(r"(?<![A-Za-z0-9])" + re.escape(p), t, re.I) for p in phrases)
+
+
+def _gone_said(via: "ViaHosts") -> str:
+    return f" ({', '.join(short_host(h) for h in via.gone)} 은(는) 뺌, left out)" if via.gone else ""
+
+
+def _left_out(host: str) -> bool:
+    return any(same_host(host, h) for h in leftout.EXCLUDED.get())
 
 
 def one_of_each_kind_first(rows: List[Dict[str, Any]], key: str) -> List[Dict[str, Any]]:
@@ -442,9 +483,68 @@ def service_word(name: str) -> str:
     return word if word and any(label == SERVICE_TOPIC and rx.fullmatch(word) for label, rx, _p in TOPICS) else ""
 
 
+# A Deployment's pod: <name>-<ReplicaSet hash>-<5 characters>, the hash and the suffix from Kubernetes' safe alphabet.
+_K8S_DEPLOYMENT_POD = re.compile(r"[a-z][a-z0-9-]*-(?=[" + _K8S_SAFE + r"]*\d)[" + _K8S_SAFE + r"]{6,10}-[" + _K8S_SAFE
+                                 + r"0-9]{5}")
+
+
+def _k8s_named(name: str) -> bool:
+    """A name that may be a pod's or a namespace's rather than a host's: a Supervisor service word inside it
+    (velero-minio-0, harbor-core), a Deployment pod's hash and suffix, or no digit at all (kube-system) -- a
+    host-like name the sentence carried has a digit (timewin._host_like), so a digit-free one came in the
+    name field. Never an address or a dotted name: those are hosts or nothing."""
+    word = (name or "").strip().lower()
+    if not word or "." in word or _IP.match(word):
+        return False
+    return (_service_in(word) or bool(_POD_NAME.fullmatch(word)) or bool(_K8S_DEPLOYMENT_POD.fullmatch(word))
+            or not re.search(r"\d", word))
+
+
+def _service_outside(request: str, name: str) -> bool:
+    """A Supervisor service word in the sentence outside `name` ("harbor-core-1 의 harbor 오류")."""
+    low = (request or "").lower()
+    # The name field may hold the FQDN while the sentence says the short name (review R908-5).
+    for form in sorted({(name or "").strip().lower(), short_host((name or "").strip().lower())}, key=len, reverse=True):
+        if form:
+            low = low.replace(form, " ")
+    return any(label == SERVICE_TOPIC and rx.search(low) for label, rx, _p in TOPICS)
+
+
+_VM_ID = re.compile(r"[0-9a-f]{32}")
+
+
+def _k8s_sender(host: str, text: str) -> bool:
+    """A line from Kubernetes: a Supervisor or VKS node sends under its VM ID (423c8ee7...) or a Cluster API name
+    (tkg-wld01-np1-<hash>-<5>), and an ESXi node's lines name spherelet, kubelet, a pod (_K8S_LINE)."""
+    short = short_host(host or "")
+    return bool(_VM_ID.fullmatch(short) or _POD_NAME.fullmatch(short) or _K8S_DEPLOYMENT_POD.fullmatch(short)
+                or _K8S_LINE.search(text or ""))
+
+
+def _term_groups(terms: Tuple) -> Tuple[Tuple[str, ...], ...]:
+    """`terms` as groups every one of which a line must hold (see _body): a flat tuple is one group."""
+    if not terms:
+        return ()
+    return tuple(terms) if isinstance(terms[0], tuple) else (tuple(terms),)
+
+
 def _service_in(name: str) -> bool:
     """A Supervisor service word inside the name (harbor-core): a pod's name, not a host's."""
     return any(label == SERVICE_TOPIC and rx.search(name or "") for label, rx, _p in TOPICS)
+
+
+def _word_known(word: str) -> bool:
+    """A word of the sentence that is read already: a topic's, a driver's, a pod state, a program's, or Kubernetes'."""
+    return bool(_topics(word) or tech_terms(word) or k8s_states(word) or saidwords.programs(word) or SUPERVISOR.search(word))
+
+
+_APD, _PDL = (next(t for t in TOPICS if t[0] == label) for label in ("APD", "PDL"))
+
+
+def _with_pdl(request: str, topic: str, terms: Tuple[str, ...]) -> Tuple[str, Tuple[str, ...]]:
+    """"APD PDL 로그 있어?" searched APD alone, the first topic of the table, and said nothing of PDL (158 sweep, 12-29). Not in topic_terms: the gateway asks that of
+    pattern titles, by its label."""
+    return ("APD·PDL", _APD[2] + _PDL[2]) if topic == "APD" and _PDL[1].search(request or "") else (topic, terms)
 
 
 def topic_terms(request: str) -> Tuple[str, Tuple[str, ...]]:
@@ -457,6 +557,21 @@ def topic_terms(request: str) -> Tuple[str, Tuple[str, ...]]:
     if also_changes(request):
         return next(t for t in found if t[0] != CHANGE_TOPIC)
     return found[0] if found else ("", ())
+
+
+# Topics that are work or a part, which go well or badly: "vMotion 실패" asks for less than their lines. The other topics are
+# faults themselves (APD, a failed login, an Xid), and an error word beside one names nothing more.
+_WORK_TOPICS = frozenset({"vSAN 재동기화", "vSAN", "vMotion", "시간 동기화", "인증서", "vmkernel", "hostd", SERVICE_TOPIC})
+
+
+def uncounted_error_word(request: str, topic: str, terms: Tuple[str, ...]) -> str:
+    """The error word of a sentence whose count is of a topic's or a driver word's lines, good and bad alike, or "".
+    "vMotion 실패 로그 시간대별로 몇 건" is counted by the topic (#746 Q746-1), and nothing said that 실패 was not in the
+    number (158, 12-28 #217)."""
+    word = ERROR_WORD.search(request or "")
+    if not word or not terms or k8s_states(request) or (topic not in _WORK_TOPICS if topic else any("." in t or t in saidwords.PROGRAMS for t in terms)):
+        return ""
+    return word.group(0)
 
 
 def also_changes(request: str) -> bool:
@@ -520,6 +635,30 @@ APPLIANCE_WORD = re.compile(
     r"|(?<![a-z])vcha(?![a-z])|(?:vcenter|v센터|브이센터)\s*(?:ha|고가용성)(?![a-z])"
     r"|(?:vcenter|v센터|브이센터)\s*(?:서버|server)\s*(?:vms?|가상\s*머신)(?![a-z])"
     r"|(?<![a-z])vcsa\s*(?:vms?|가상\s*머신)(?![a-z])")
+# This product's own name as the place looked in ("VCF Operations for Logs 에서 NSX Manager 로그 보여줘"), right before one
+# product's logs. The name alone made the product word go unread, and the answer showed every host's lines with no word of it
+# (158, 12-28 #347). Accepted, not guessed: the product's logs (or alerts) must follow, with only a period between.
+_OWN_NAME = r"(?:(?:vmware|vcf|aria|vrealize)\s+){0,3}(?:(?:operations|ops)\s+for\s+logs|log\s+insight)"
+_A_PRODUCT = r"(?:vcenter|v센터|브이센터|vcsa|nsx|sddc|vcf\s+operations(?!\s+for))"
+_OWN_PLACE = re.compile(
+    _OWN_NAME + r"(?:\s*(?:에서(?:는|도)?|의|에\s*(?:있는|쌓인|저장된|수집된))\s*|\s+)"
+    r"(?=(?:(?:지난|최근|오늘|어제|\d{1,3}\s*(?:분|시간|일|주)|하루|동안|간)\s*)*"
+    + _A_PRODUCT + r"(?:-t)?(?:\s*(?:manager|매니저|server|서버))?(?:\s*(?:의|쪽))?\s*"
+    r"(?:(?:최근|오류|에러|심각|긴급|경고)\s*)?(?:로그|logs?(?![a-z])|syslog|오류|에러|알림|알람))")
+# Not when the sentence sends, collects or sets up logs, or leaves a product out: whose lines are asked is another question.
+_OWN_PLACE_NOT = re.compile(r"보내|전송|전달|수집|설정|방법|연동|forward|말고|빼고|제외|이외|외에|아닌|아니|않|for\s+networks")
+
+
+def past_own_name(low: str) -> str:
+    """A lowered sentence without this product's own name, when that name is only where one product's logs are looked for;
+    else ""."""
+    m = _OWN_PLACE.search(low)
+    if not m or _OWN_PLACE_NOT.search(low):
+        return ""
+    rest = f"{low[:m.start()]} {low[m.end():]}".strip()
+    return rest if len(re.findall(_A_PRODUCT, rest)) == 1 else ""
+
+
 # NSX node objects read for one Edge / transport node question. Not paged on:
 # every id goes into the alert query's resource-query, so more pages would
 # grow that one request without bound; a full page is said instead.
@@ -527,6 +666,8 @@ NODE_PAGE = 1000
 LOG_KINDS = ("HostSystem", "VirtualMachine", "ClusterComputeResource", "Datastore",
              "VsanClusterProxy", "Datacenter", "VmwareDistributedVirtualSwitch",
              "DistributedVirtualPortgroup", "VirtualSANDCCluster") + NSX_NODE_KINDS
+# Operations kinds that send syslog under their own name: a host, a VM, a Supervisor node, an NSX node.
+SENDER_KINDS = ("HostSystem", "VirtualMachine", "KubernetesNode") + NSX_NODE_KINDS
 # Of those, the ones that send no syslog of their own: their hosts' logs are
 # read instead. A distributed switch's configuration alert shows in its member
 # hosts' hostd/vmkernel lines; searched as a hostname "VDS-ESX09" gave 0 lines
@@ -629,6 +770,46 @@ def alert_words(request: str) -> List[str]:
     return list(dict.fromkeys(en for ko, en in ALERT_WORDS_KO if ko in low))
 
 
+# An alert's English name as Operations prints it, right before "알림": "esx08 GPU is not responding 알림 원인" named one the host
+# did not have, and another alert's cause was given with no word of it (158, 12-28 #343). Read as a name only when it is three
+# words or more with one of a state among them ("NSX Manager 알림", "vSAN cluster 알림" are not), and when nothing but the
+# asking follows ("… 알림 말고" and any word not known here leave the sentence as it was).
+_ALERT_NOUN = re.compile(r"알림|알람|경보")
+_ALERT_TAIL = re.compile(r"(?:\s|[?？.!,~]|이|가|은|는|을|를|의|에|대한|대해|원인|이유|왜|관련|로그|분석|조사|확인|설명|알려|보여|찾아|봐|해|줘|주세요"
+                         r"|줄래|떴어|떴는데|떴|뜬|발생|했어|했는데|한|난|났어|났는데|뭐야|뭐|뭔지|무엇|인지|인가|야|요|좀){0,40}")
+_ALERT_STATE = frozenset("is are was were has have will not lost failed down degraded unreachable expired violating high low".split())
+_ALERT_GLUE = frozenset("a an the is are was were be been has have had will on of in to for by with its and at from".split())
+_ALERT_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./%()-]*")
+
+
+def _name_words(text: str) -> set:
+    """The words of an alert's name that tell it from another, without the glue and a plural's s."""
+    words = (w.strip("._-") for w in re.findall(r"[a-z0-9_.-]+", text.lower()))
+    return {w[:-1] if len(w) > 3 and w.endswith("s") else w for w in words if w and w not in _ALERT_GLUE}
+
+
+def english_alert_name(request: str) -> str:
+    """The English alert name the sentence says before "알림", as typed, or ""."""
+    m = _ALERT_NOUN.search(request or "")
+    if not m or not _ALERT_TAIL.fullmatch(request[m.end():]):
+        return ""
+    before = re.sub(r"[\s\"'“”‘’]*(?:이라는|라는)?\s*(?:심각|긴급|critical|immediate|warning)?\s*$", "", request[:m.start()], flags=re.I)
+    said: List[str] = []
+    for token in reversed(before.split()):
+        bare = token.strip("\"'“”‘’")
+        if not _ALERT_TOKEN.fullmatch(bare):
+            break
+        said.insert(0, bare)
+        if bare != token and token[0] in "\"'“‘":
+            break                                          # the quote opened here
+    while said and object_name(said[0]) == said[0].lower():
+        said.pop(0)                                        # "esx08 GPU is …": the object, not the alert's name
+    low = [w.lower() for w in said]
+    if len(said) < 3 or not _ALERT_STATE.intersection(low) or len(_name_words(" ".join(said))) < 2:
+        return ""
+    return " ".join(said)
+
+
 # Relatives compared in logs_correlate: objects that log under their own name.
 SYSLOG_KINDS = ("HostSystem", "VirtualMachine")
 # Relatives walked through to reach more of them (host -> cluster -> hosts).
@@ -642,6 +823,10 @@ CONCURRENT_COUNTS = 6
 # TransportNode, a vSAN disk group ...). These first when we must pick one.
 KIND_PRIORITY = ("HostSystem", "VirtualMachine", "ClusterComputeResource", "Datastore",
                  "VMwareAdapter Instance", "TransportNode", "EdgeNode")
+
+
+# The English put beside the Korean of an alert answer's first line -- what a small cap can do without.
+HEAD_ENGLISH = re.compile(r"\((?:started outside the period asked|Alert|Object|Start|Status)\)")
 
 
 def wire_len(value: Any) -> int:
@@ -737,7 +922,8 @@ def baseline_sentence(now: int, before: int, length_ms: int, relative: bool) -> 
 
 
 # A window that ends now ("지난 1시간", the default) is "최근"; a calendar one is not.
-_RELATIVE_HOW = re.compile(r"^(?:지난|기본|최근)")
+# "지난주(월~일)" is a calendar week that ended, not "지난 7일".
+_RELATIVE_HOW = re.compile(r"^(?:지난(?!주)|기본|최근)")
 
 
 _IP = re.compile(r"^(\d{1,3}\.){3}\d{1,3}$")
@@ -815,6 +1001,69 @@ def failed(kind: str, detail: str, where: str) -> Dict[str, Any]:
     return {"error": kind, "detail": detail,
             "suggested_reply": f"{where} 조회 실패({kind}): {detail[:160]}. "
                                "확인할 곳(Where to check): brcm-setup check 의 VCF Operations for Logs 줄."}
+
+
+# How an alert picked for a cause stands to the period asked. The gateway's merged answer finds the sentence by its first words (incident.read_logs).
+# Asked of an alert, whether it is on still: a state ("진행 중인 알림", "아직") or a thing not done about it ("안 풀린 알림", "해제되지 않은 알림"), by its form and not by the
+# verbs there may be. Asked only of a period that is over; of one that reaches now, the ones still on go first whatever the words.
+STILL_OPEN = re.compile(r"아직|여전히|지금도|미해[결소]|(?:미조치|미처리|조치\s*전인|(?:계속|지속)되는|(?:떠|열려|남아|살아|[가-힣]{2}(?:되|하)고)\s?있는|(?<![가-힣])활성)\s+(?:(?:심각한|치명적인|중요한|critical|[a-z][\w.-]*\d)\s+){0,2}(?:알[림람]|장애|이슈|문제)|중인\s*(?:\S+\s+){0,2}(?:알[림람]|장애|이슈|문제)|(?:있는|(?<![가-힣])활성(?!\s*메모리)|열린)\s*(?:\S+\s+){0,2}알[림람]|(?:(?<![가-힣])(?:안|못)(?:\s+[가-힣]{1,4}|[가-힣]{0,2}[된한린힌])|지\s*(?:않|못)[가-힣]{1,2})\s+(?:\S+\s+){0,2}(?:알[림람]|장애|이슈|문제)"
+                        r"|(?<![a-z])(?:still|unresolved|ongoing|uncleared|(?:active|open)(?=\s+(?:critical|severe|alerts?|alarms?|issues?)))(?![a-z])", re.I)
+OUTSIDE = "물은 기간 {} ~ {} KST 에 시작한 알림이 아님(started outside the period asked) -- 지금 진행 중이라 고른 것이고, 로그도 {}. "
+AROUND_IT, IN_THE_PERIOD = "이 알림 앞뒤의 것임", "그 시작 시점에서는 찾지 못해 물은 기간의 것을 읽음"
+
+
+def began_in(alert: Dict[str, Any], start: int, end: int, *, to_now: bool = False) -> bool:
+    """Whether the alert began in the period. One of 00:00 sharp is the next day's; only of a period up to now is its last moment part of it."""
+    at = int(alert.get("startTimeUTC") or 0)
+    return start <= at < end or to_now and at == end
+
+
+def of_the_period(alerts: List[Dict[str, Any]], start: int, end: int, still_open: bool) -> List[Dict[str, Any]]:
+    """The alerts of a period that is over, the one to explain first; `alerts` come open before over, then the worst and the latest first.
+
+    Those that began in the period go first: "어제 esx08 장애 원인" was answered with one open since the 1st of December. Unless the first of them is
+    over, and a worse one that began within the day before the period is on still: "간밤 esx11 장애 원인" passed over the outage of 17:30 for a blip of
+    02:00. Asked for the ones still on, those go first, the period's own before the rest. A period that reaches now ("오늘", "최근 24시간", "어제부터") is not put in this order: what is
+    on now is of it too, and by words alone "오늘 해제 안 된 알림 원인" was answered with one that was over."""
+    def is_open(a: Dict[str, Any]) -> bool:
+        return str(a.get("status", "")).upper() == "ACTIVE"
+
+    def level(a: Dict[str, Any]) -> int:
+        return CRIT_ORDER.get(str(a.get("alertLevel", "")).upper(), 9)
+    ordered = sorted(alerts, key=lambda a: (still_open and not is_open(a), not began_in(a, start, end)))
+    if still_open or not ordered or is_open(ordered[0]) or not began_in(ordered[0], start, end):
+        return ordered
+    first = level(ordered[0])
+    return sorted(ordered, key=lambda a: not (is_open(a) and level(a) < first and start - DAY_MS <= int(a.get("startTimeUTC") or 0) < start))
+
+
+def period_words(request: str) -> Tuple[bool, str]:
+    """(whether a cause question says a period that is read, the words of it that are not applied as a sentence or "")."""
+    how = parse_window(request)[2]
+    # "최근 심각한 알림 원인", "지금 …": the last hour is how the word is read, not a period to hold an alert against.
+    said = not how.startswith("기본 ") and (how != "지난 1시간" or re.search(r"(?:\d|한)\s*(?:시간|분)|(?<![a-z])hour", request or "", re.I) is not None)
+    left = re.findall(r"; ('[^']*'(?: 은\(는\)| 의 끝은) [^;]*)", how)
+    business = business_hours_set_aside(request)
+    left += [f"'{business}' 은(는) 거르지 않음"] if business else []
+    months = "" if said else months_ago(request)
+    left += [f"'{months}' 은(는) 읽지 못함"] if months else []
+    return said, "말한 때 중 " + ", ".join(left) + "(not applied). " if left else ""
+
+
+def period_unread(request: str) -> Optional[Dict[str, Any]]:
+    """The ask-back for days with hours that are not read, else None: no lines of another period in their place."""
+    said, each_day = unread_stretch(request)
+    if not said:
+        return None
+    day = the_one_day(request) if each_day else ""
+    hours = "18시부터 다음 날 9시까지" if re.search(r"업무|근무|business|working", said, re.I) else "22시부터 다음 날 6시까지"
+    why = ("시간대를 읽지 못해 로그를 조회하지 않았음(time zone not read). '어제 9시부터 10시까지 UTC-5'처럼 시각의 범위와 UTC 시차로, 또는 한국 시각으로" if zone_unread(said, "") else
+           f"날마다의 시각으로 거르는 조회는 지원하지 않음(hours of each day). 시각을 넣어 '{day} {hours}'처럼" if day else         # "어제 야간" was told to say one day
+           "날마다의 시각으로 거르는 조회는 지원하지 않음(hours of each day). 하루씩 '이번 주 월요일 9시부터 18시까지'처럼" if each_day else
+           "몇 시부터 몇 시까지인지 정해져 있지 않아 로그를 조회하지 않았음(hours not defined). '어제 23시부터 오늘 4시까지'처럼 시각으로" if late_night(said) else
+           "아직 오지 않았음(not yet), 로그를 조회하지 않았음. 지난 시간으로 '어제 9시부터 18시까지'처럼" if to_come(said) else
+           "기간을 읽지 못해 로그를 조회하지 않았음(period not read). '이번 주 월요일 9시부터 수요일 18시까지'나 '12월 21일 9시부터 12월 23일 18시까지'처럼")
+    return ok_reply(f"로그(Logs) '{said[:80]}': {why} 다시 물어보세요.", query="period not read")
 
 
 def ok_reply(reply: str, **used: Any) -> Dict[str, Any]:
@@ -968,6 +1217,11 @@ class LogRead:
     # The total is a floor: the store's count of the name was below the lines read for it (#657 L-01c). Said "이상" --
     # "전체 5줄 중 오류 후보 5줄" read as every line an error where the plain view counted 45 (review R715-2).
     total_floor: bool = False
+    # Searched by the phrases this server knows of an event, which are not all there are: 0 lines is of the phrases, not of the event.
+    by_known_phrases: bool = False
+    # The lines are the part of a read kept here (a Kubernetes name's lines out of every host's), which the store cannot
+    # count for the window before: no "평소 대비" sentence.
+    kept_part: bool = False
 
 
 @dataclass
@@ -997,9 +1251,22 @@ class ViaHosts:
     """What one Operations read of a name that found 0 lines tells logs_query."""
     kind: str = ""                                 # the object's kind when its hosts are read instead
     hosts: List[str] = field(default_factory=list)
+    gone: List[str] = field(default_factory=list)  # its hosts that the question leaves out
     # Names that only contain it, when Operations has no object of that name. None, not [],
     # when it has one or could not be read: neither is "no such object".
     similar: Optional[List[str]] = None
+    # The kind when Operations knows the name only as a Kubernetes object (a namespace, a deployment, a pod).
+    k8s_kind: str = ""
+    # The kind of an exact object that sends syslog of its own (a VM, a host, a Supervisor node), when Operations has one.
+    sender_kind: str = ""
+
+
+# Operations' Kubernetes object kinds (VKS and Kubernetes management packs). None of them sends syslog under its own
+# name. KubernetesNode is left out: it is a Supervisor node VM, a real sender.
+# "Container" alone is Operations' own Container adapter group (topology.SKIP_ADAPTERS), not a Kubernetes container
+# (KubernetesContainer, K8S-...), so it is not here (R908 round 4).
+_K8S_OPS_KIND = re.compile(r"K8S-(?!Minion|Master)\w+|Kubernetes(?!Node$|Adapter)\w+|Pod|NamespaceV2|Deployment|StatefulSet"
+                           r"|DaemonSet|ReplicaSet|Job|CronJob|PersistentVolumeClaim")
 
 
 @dataclass
@@ -1011,6 +1278,9 @@ class NamedRead:
     name: str                                      # what the first line calls it (the hosts read through)
     hosts: List[str]                               # what "used" reports
     reply: Optional[Dict[str, Any]] = None         # a failed fallback read: the answer itself
+    not_in_ops: bool = False                       # Operations was asked and has no object of that name
+    k8s_kind: str = ""                             # Operations knows the name only as a Kubernetes object
+    sender_kind: str = ""                          # Operations knows the name as an object that sends its own lines
 
 
 class LogsService:
@@ -1051,6 +1321,9 @@ class LogsService:
                 if not _IP.match(h):
                     should.append({"prefix": {cfg.host_field: s}})
             must.append({"bool": {"should": should}})
+        # The hosts the question leaves out: the whole name, or its FQDN -- a bare prefix of "esx1" is esx10's too.
+        hosts_not = [c for h in leftout.EXCLUDED.get() for c in
+                     ({"match_phrase": {cfg.host_field: h}}, *(() if _IP.match(h) else ({"prefix": {cfg.host_field: h + "."}},)))]
         if text_filter:
             should = [{"match_phrase": {cfg.text_field: h}} for h in self.index.hints()
                       if not any(w in h.lower() for w in skip_words)]
@@ -1073,7 +1346,7 @@ class LogsService:
                                # cap on a Supervisor VM (see AUDIT_LINE).
                                # The fallback without it (drop_audit=False) sends no must_not at all:
                                # a build that reads must_not too wide loses every line (first lab).
-                               **({"must_not": audit_not + topic_not} if audit_not or topic_not else {})}},
+                               **({"must_not": audit_not + topic_not + hosts_not} if audit_not or topic_not or hosts_not else {})}},
             "size": size, "trackTotalHits": True,
             "sort": [{cfg.time_field: {"order": order}}],
         }
@@ -1151,6 +1424,11 @@ class LogsService:
                 got.window_total = None
         return got
 
+    async def _silent(self, start: int, end: int, hosts: List[str]) -> List[str]:
+        """The hosts with no line in the window; one whose count could not be read is not called silent."""
+        counts = await asyncio.gather(*(self._window_total(start, end, [h], not _IP.match(h)) for h in hosts))
+        return [h for h, n in zip(hosts, counts) if n == 0]
+
     async def _window_total(self, start: int, end: int, hosts: List[str], prefixed: bool,
                             terms: Tuple = ()) -> Optional[int]:
         """The hosts' lines in the window regardless of the topic's phrases, or None if unread.
@@ -1197,6 +1475,9 @@ class LogsService:
         """
         length = end - start
         if not self.config.baseline or length <= 0 or not got.total or self.config.max_response_chars < SMALL_CAP:
+            return ""
+        if got.kept_part or (got.capped and not got.searched and not got.candidates):
+            # A part of the lines (or the sample alone, its count having failed) against the store's count of all of them.
             return ""
         terms = got.searched
         try:
@@ -1401,7 +1682,7 @@ class LogsService:
                 audit[part] = hit_fields(h)
         # The store's time filter is trusted, but a field-name mismatch would
         # silently widen it; drop anything outside the window we said.
-        lines = [x for x in lines if not x[0] or start <= x[0] <= end]
+        lines = [x for x in lines if (not x[0] or start <= x[0] <= end) and not _left_out(x[1])]
         return LogRead(total=total, lines=lines, capped=capped, audit_dropped=dropped, candidates=in_store,
                        any_level=not errorish, audit=audit)
 
@@ -1862,6 +2143,7 @@ class LogsService:
                 tail = "다른 로그는 들어옴" if window else "다른 로그의 수집과는 별개"
                 # With no word asked there is no "그 주제" either (L-07): 0 of the lines that were read.
                 none = ("이 기간 읽은 범위의 로그 없음, 0 lines in what was read" if got.read_as else
+                        "찾은 문구가 든 줄만 0줄, 0 lines hold these phrases -- 다른 문구로 적힌 줄은 있을 수 있음" if got.by_known_phrases else
                         "이 기간 그 주제의 로그 없음, 0 lines contain it")
                 read += f" (= {none}; {tail})"
             else:
@@ -1897,7 +2179,9 @@ class LogsService:
             # "Logs 서버 오류 로그" read every host (159, 2026-10-19): the Logs appliance itself.
             return self._logs_name()
         if any(w in low for w in ("for logs", "for networks", "log insight")):
-            return ""          # the log service itself, not the Operations appliance
+            low = past_own_name(low)
+            if not low:
+                return ""      # the log service itself, not the Operations appliance
         words = (("vcenter", ("vcenter", "v센터", "브이센터")),
                  ("operations", ("vcf operations", "ops ", "operations ")),
                  ("sddc", ("sddc",)))
@@ -1921,6 +2205,22 @@ class LogsService:
             # and the role's own scope never ran (QA M8). The sentence decides instead.
             name = ""
         return (name or object_name(request) or self._product_host(request)).strip()
+
+    async def _known_name(self, request: str) -> Tuple[str, str]:
+        """(the name, ""), ("", the word that could not be looked up) or ("", ""). The name with no digit the sentence says ("kube-system 로그 오류"), where Operations has an object of exactly that name; else "".
+
+        object_name reads no such word, for "real-time" and "cross-site" are written alike, and it was dropped: the errors of every host, 100
+        million lines, were answered for one namespace (158, 12-28). A lookup that fails or is slow leaves the answer as it was, with that said."""
+        word = saidwords.bare_name(request, lambda w: bool(any(label != SERVICE_TOPIC for label, _p in _topics(w)) or tech_terms(w) or saidwords.programs(w)
+                                                           or SDDC_WORD.search(w) or EDGE_WORD.search(w)))
+        if not word:
+            return "", ""
+        try:
+            exact, _others = await asyncio.wait_for(self._resolve(word), NAME_LOOKUP_S)
+        except (LogsError, asyncio.TimeoutError) as exc:
+            log.info("name %s in the sentence not looked up: %r", word, exc)
+            return "", word
+        return (word if exact else ""), ""
 
     async def _unnamed_scope(self, request: str) -> QueryScope:
         """The hosts a question with no name reads: SDDC Manager's VM or the NSX Edges when the
@@ -1986,18 +2286,66 @@ class LogsService:
                   if len(every) > len(sup) else ""))
 
     async def query(self, request: str, name: str = "", lead: str = "", *,
-                    supervisor_first: bool = False) -> Dict[str, Any]:
+                    supervisor_first: bool = False, window: Optional[Tuple[int, int, str]] = None,
+                    text_terms: Tuple[str, ...] = ()) -> Dict[str, Any]:
         """`lead`: a sentence put before the answer (logs_incident hands a
         named object with no alerts over to its logs). `supervisor_first`: logs_incident already scoped the
         sentence to the Supervisor over its product word, so the product's appliance is not the host here."""
         request, name = fold_blank_runs(request), fold_blank_runs(name)   # #640
+        request = in_digits(request)                         # "지난 한 시간 오류 로그 가장 많은 호스트": the readers beside the period know digits only
+        handed = bool(lead or window or supervisor_first or text_terms)     # by another question's answer: its scope is decided
+        if not window and not supervisor_first and not leftout.EXCLUDED.get():
+            hosts_out, rest = leftout.left_out(request)
+            if hosts_out and (not name.strip() or any(same_host(name.strip(), h) for h in hosts_out)):
+                # The host turned down was the one searched ("esx08 빼고 오류 로그").
+                # Also where the rest names another ("esx08 말고 esx09 로그"): it may be a cluster read through its hosts.
+                token = leftout.EXCLUDED.set(hosts_out)
+                try:
+                    return await self.query(rest, "", lead, text_terms=text_terms)
+                finally:
+                    leftout.EXCLUDED.reset(token)
+        topic_said = ""
+        if not window and not supervisor_first:
+            topic_out, rest = leftout.topic_left_out(request, lambda what: bool(_topics(what) or saidwords.programs(what)))
+            if topic_out and not topic_terms(rest)[0]:
+                # Its lines alone were read ("hostd 로그 제외하고 에러 로그"). They are among the others now, and that is said.
+                # Put before the answer only below: a lead set here was read as a question handed over, and no count was made of it.
+                topic_said = f"'{topic_out}' 만 빼고 찾는 조회는 지원하지 않아 그 줄도 들어 있음(not left out)."
+            if topic_out:
+                request = rest
+        kind_word, name = name.strip(), await self._name_or_kind(request, name)
         if asks_next_page(request) and not name or self._continues_browse(request, name):
             return self._browse_next()
         _BROWSE.clear()                                    # another question: "다음" no longer pages the old list
+        shown = dict(_ROWS)
+        _ROWS.clear()
+        nth = eventwords.row_asked(request) if not handed and not name else 0
+        if nth and shown and time.time() - shown["at"] <= BROWSE_TTL_S and nth <= len(shown["rows"]):
+            _ROWS.update(shown)                            # "두 번째 거 원인은?" may be next
+            return self._row_cause(shown, nth)
         if asks_security_certification(request):          # 로그가 답하는 질문이 아니다 / not a log question (#230)
             return ok_reply(CERT_REPLY, query="security certification")
+        store = "" if handed or name and not LOGS_APPLIANCE.search(name.lower()) else eventwords.store_reply(request)
+        if store:
+            return ok_reply(store, query="log store settings")
         if not lead and asks_bare_fix(request):
             return ok_reply(BARE_FIX_REPLY, query="no subject")
+        request, aside = (request, "") if window or several_times(request) else aside_in_a_cause(request)
+        if aside:
+            lead = f"{lead} 말한 때 중 '{aside}' 은(는) 적용하지 않음(not applied).".strip()
+        unread = None if window else period_unread(request)
+        if unread is not None:
+            return unread
+        dropped = saidwords.severity(request)
+        dropped = f"; '{dropped}' 심각도로는 거르지 않음(severity not applied)" if dropped else ""
+        # Words that no topic holds and that the lines are asked by: "sshd 로그", "timeout 포함된 로그" read every line of every host.
+        held, unheld = ("", "") if text_terms else saidwords.held_word(request, _word_known)
+        said_words = tuple(dict.fromkeys(saidwords.programs(request) + ((held,) if held else ())))
+        if held and (len(said_words) > 1 or searched_phrases(request) or k8s_states(request) or tech_terms(request) or topic_terms(request)[1]):
+            said_words, unheld = tuple(w for w in said_words if w != held), held                   # the lines are searched by the other word
+        dropped += "" if handed else eventwords.leans_on_the_last(request, name)
+        if unheld:
+            dropped += f"; '{unheld}' 이(가) 든 줄만 거르지 않음(not applied) -- 따옴표로 묶으면 그 문구를 찾음"
         # A known topic answers better than its phrase: "'Update virtual NIC' 가 들어간 줄 찾아줘"
         # names who changed the vmk and counts the records (showcase F5), the phrase view only lists.
         # Only when the quotes are the topic's own phrase, though: "'virtual NIC'" also names the
@@ -2007,13 +2355,40 @@ class LogsService:
         if phrases and topic_phrases and all(p.lower() in topic_phrases for p in phrases):
             phrases = ()
         # A count by hour, host or field value is the store's to make (aggregate.py); a value condition still is not.
+        surge = None if handed or phrases or name or dropped or said_words else eventwords.surge_asked(request)
+        if surge:
+            return await self._surged(surge)
         count_ask = None if lead else asks_counts(request, bool(phrases))
+        rest = "" if handed or phrases or count_ask else eventwords.against_yesterday(request)
+        yesterday = bool(rest) and self._recent_hours(rest) is not None
+        if yesterday:
+            request = rest
+        compared, rest = ([], "") if handed or phrases or count_ask or yesterday else leftout.which_has_more(request)
+        if compared:
+            request = rest
         if not lead and not phrases and not count_ask and asks_field_analysis(request):
             # Not a count this server can make: it reads the first and last 1,000 lines and groups by error pattern.
             return ok_reply(FIELD_REPLY, query="field analysis")
+        if topic_said:
+            lead = _then(lead, topic_said)
         if phrases:
             request = unquoted(request)                    # name, window, scope from the rest only
+        if name and not without_kind(request, kind_word):
+            lead = _then(lead, f"'{name}' 는 종류 낱말이지만 이 이름으로 이 기간 받은 줄이 있어 그 호스트의 줄을 읽음(read as a host). "
+                               "전체를 물으셨다면 이름 칸 없이 물어보세요.")
         service = service_word(name)
+        service_host = False
+        if (service and not self._name(request, "") and not SUPERVISOR.search(request or "")
+                and await self._sent_by_exactly(*parse_window(request)[:2], name)):
+            # A host called by the service's word sent lines under that name: an air-gapped site's standalone Harbor
+            # registry VM ("harbor"). Read as the service, every host was searched for the word and that VM's own
+            # nginx lines -- which do not say "harbor" -- were never read (#533 F2, #850 L-11). Only when the sentence
+            # does not name Kubernetes itself ("Supervisor harbor 오류" is the service's) and only on lines under that
+            # exact name: a Supervisor's Harbor sends under its nodes' names, never as "harbor".
+            service, service_host = "", True
+            lead = _then(lead, f"'{name}' 는 Supervisor 서비스 낱말이지만 이 이름으로 이 기간 받은 줄이 있어 호스트로 보고 "
+                               "그 호스트의 줄을 읽음(read as a host). Supervisor 의 그 서비스를 물으셨다면 "
+                               f"'Supervisor {name} 로그 오류' 처럼 물어보세요.")
         if service and not self._name(request, ""):
             # The name field holds a Supervisor service, not a host: the sentence is asked without a name, and
             # the service is its topic even when the sentence leaves the word out ("오류 있어?", #496).
@@ -2029,7 +2404,14 @@ class LogsService:
         # The incident's Supervisor scope won over "vCenter" in "vCenter Supervisor 심각 알림 원인": read here, the word
         # picked the vCenter appliance's lines for a Supervisor question (#657 L-03).
         name = name.strip() if supervisor_first else self._name(request, name)
-        start, end, how = parse_window(request)
+        if not (name or handed or phrases or COLLECTION.search(request or "")):
+            name, unchecked = await self._known_name(request)
+            if unchecked:
+                dropped += f"; '{unchecked}' 이름을 Operations 에서 확인하지 못해 이름으로 좁히지 않고 읽음(name not checked)"
+        # `window`, `text_terms`: logs_incident's own window and the words the lines must hold, for a read it hands over
+        # whose sentence is not the one asked (the Supervisor's wcpsvc read, #850 L-04d).
+        start, end, how = window or parse_window(request)
+        how += dropped                                     # inside the first line: the gateway reads an answer that opens with "로그(Logs)"
         if start >= now_ms():
             # "오늘 오전 9시부터 10시까지" asked at 01:15 read a window that had not come
             # yet, and 0 lines were blamed on syslog forwarding (100-question run).
@@ -2039,23 +2421,56 @@ class LogsService:
         if (not name and not lead and COLLECTION.search(request or "")
                 and not (BUSIEST.search(request or "") and ERROR_WORD.search(request or ""))):
             return await self._collection(request, start, end, how)
-        if name:
+        side_by_side = leftout.together(request) if not supervisor_first else []
+        if side_by_side and name and not any(same_host(name, h) for h in side_by_side):
+            side_by_side = []
+        if compared and side_by_side:
+            # Counted before a silent host is set aside: 0 lines is an answer to which has more.
+            c_topic, c_terms, unread = await self._count_condition(request, said_words, side_by_side)
+            through = []                                   # a cluster sends no line of its own: 0 for it is not fewer
+            for h in [] if unread else await self._silent(start, end, side_by_side):
+                if (await self._via_hosts(h)).hosts:
+                    through.append(h)
+            counted = None if unread or through else await self._counts(
+                CountAsk("host", most_errors=True), start, end, how, side_by_side, "", f"{', '.join(side_by_side)} ", lead, (), request, c_topic, c_terms, compared=side_by_side)
+            if counted is not None:
+                return counted
+            lead = _then(lead, f"'{unread}' 조건으로는 세지 못해 어느 쪽이 더 많은지 답하지 못함(not counted by it)." if unread else
+                         f"'{', '.join(through)}' 은(는) 자기 이름으로 로그를 보내지 않고 여러 호스트로 이루어져 호스트와 줄 수를 견주지 못함(not a host, not compared)." if through else
+                         "호스트별 건수를 세지 못해 어느 쪽이 더 많은지는 답하지 못함(not counted).")
+        silent = await self._silent(start, end, side_by_side) if side_by_side else []
+        talking = [h for h in side_by_side if h not in silent]
+        if silent and len(talking) >= 2 and talking[0] == side_by_side[0]:
+            lead = _then(lead, f"'{', '.join(silent)}' 이름으로 이 기간 받은 로그 0줄(0 lines under this hostname) -- 이름과 syslog 전달 대상을 확인하세요.")
+            side_by_side, silent = talking, []
+        if silent:
+            # A VM that sends no syslog of its own is read through its host, one name at a time: the first is read as it was,
+            # and the rest are said not to be in the answer.
+            name = name or side_by_side[0]
+            others = [h for h in side_by_side if not same_host(h, name)]
+            quiet = [h for h in others if h in silent]
+            lead = _then(lead, f"'{', '.join(others)}' 은(는) 이 답에 없음(not read)"
+                               + (f"; '{', '.join(quiet)}' 이름으로 이 기간 받은 로그 0줄" if quiet else "") + ". 따로 물어보세요.")
+            side_by_side = []
+        if side_by_side:
+            # "esx08 이랑 esx09 오류 로그" was esx08's alone.
+            name = ""
+            scope = QueryScope(hosts=side_by_side, label=f"{', '.join(side_by_side)} ")
+        elif name:
             scope = QueryScope(hosts=[name])
         else:
             scope = await self._unnamed_scope(request)
             if scope.reply is not None:
                 return scope.reply
+        if leftout.EXCLUDED.get():
+            scope = replace(scope, label=f"{', '.join(leftout.EXCLUDED.get())} 을(를) 뺀 {scope.label or '전체 호스트(all other hosts) '}")
         hosts, sup = scope.hosts, scope.supervisor
         lead = self._with_lead(lead, request, scope)
         if count_ask:
             # What the sentence is about limits what is counted, as it limits what the lines view reads: a quoted
             # phrase, else a pod state or a driver word, else the topic's phrases (#746 Q746-1). A count of "esx08 NTP
             # 로그" is the NTP lines, not all of esx08's.
-            c_topic, c_terms = "", ()
-            if not phrases:
-                c_terms = tuple(dict.fromkeys(k8s_states(request) + tech_terms(request)))
-                if not c_terms:
-                    c_topic, c_terms = topic_terms(request)
+            c_topic, c_terms = ("", ()) if phrases else self._counted_terms(request, said_words)
             counted = await self._counts(count_ask, start, end, how, hosts + sup, name, scope.label, lead,
                                          tuple(phrases), request, c_topic, c_terms, bool(sup))
             if counted is not None:
@@ -2064,15 +2479,42 @@ class LogsService:
             # no line) is the lines view's to say, below (#746 Q746-2).
         if phrases:
             return await self._phrase_search(start, end, hosts + sup, name, how, lead, scope.label, phrases)
+        if yesterday:
+            compared_days = await self._against_yesterday(request, hosts + sup, name, scope.label, lead, said_words, bool(sup))
+            if compared_days is not None:
+                return compared_days
+            start, end, how = now_ms() - self._recent_hours(request), now_ms(), "지금까지"
+            lead = _then(lead, "어제 같은 시간과의 비교는 하지 못함(not compared) -- 아래는 지금 쪽만.")
         # A pod state named in the sentence is searched as text, like a driver name: the answer then says
         # how many lines hold it, 0 included (#495).
-        terms = tuple(dict.fromkeys(k8s_states(request) + tech_terms(request)))
+        terms = text_terms or tuple(dict.fromkeys(k8s_states(request) + tech_terms(request)))
         topic = ""
         if not terms:
-            topic, terms = topic_terms(request)
-        if not terms and not sup and wants_browse(request):
+            topic, terms = _with_pdl(request, *topic_terms(request))
+        said_words = () if terms else said_words
+        terms = terms or said_words
+        if service_host and topic == SERVICE_TOPIC:
+            # The word is the host's name here, not what its lines must hold (see service_host above).
+            topic, terms = "", ()
+        event = None
+        if not (handed or said_words or sup or SUPERVISOR.search(request or "")) and (topic or not terms):
+            event = await self._event_of(request, topic, name)
+        if event:
+            how += event.said
+        if event and event.phrases and not event.first:
+            # Lines asked by an event no topic holds ("esx08 재부팅 로그"): the newest lines of everything answered it.
+            topic, terms = event.label, event.phrases
+            if event.lines:
+                try:
+                    viewed, lead = await self._event_lines(event, start, end, hosts, name, how, lead, scope.label)
+                except LogsError as exc:
+                    return failed(exc.kind, exc.detail, "로그(Logs)")
+                if viewed is not None:
+                    return viewed
+        if (said_words or not terms) and not sup and not (event and event.first) and wants_browse(request):
             try:
-                viewed = await self._browse(start, end, hosts, name, how, lead, scope.label)
+                viewed = await self._browse(start, end, hosts, name, how, lead, scope.label, terms=said_words,
+                                            said=" 또는 ".join(f'"{p}"' for p in said_words))
             except LogsError as exc:
                 return failed(exc.kind, exc.detail, "로그(Logs)")
             # 0 lines: the analysis path below says what 0 means and reads a switch or a cluster
@@ -2085,12 +2527,59 @@ class LogsService:
         except LogsError as exc:
             return failed(exc.kind, exc.detail, "로그(Logs)")
         got.lines = self._keep(got.lines, name, topic, terms, bool(sup))
+        if side_by_side:
+            got.lines = [x for x in got.lines if not x[1] or any(same_host(x[1], h) for h in side_by_side)]
+        if leftout.EXCLUDED.get() and not got.total and not got.window_total:
+            # 0 lines without that host: the others are silent, or the store read the exclusion too wide. The count of all tells there is a log.
+            token = leftout.EXCLUDED.set(())
+            try:
+                every = await self._window_total(start, end, hosts, False)
+            finally:
+                leftout.EXCLUDED.reset(token)
+            if every != 0:                                 # 0 without the exclusion too: another host or a cluster, said below
+                lead = _then(lead, "그 호스트를 뺀 줄 0줄 -- " + (f"빼지 않으면 이 기간 {every}줄." if every is not None else "빼지 않은 줄 수는 읽지 못함(not read)."))
+        before_fallback, not_in_ops, k8s_kind, sender_kind = lead, False, "", ""
         if name:
             named = await self._named_fallback(start, end, terms, NamedRead(got, lead, name, hosts))
             if named.reply is not None:
                 return named.reply
             got, lead, name, hosts = named.got, named.lead, named.name, named.hosts
+            not_in_ops, k8s_kind, sender_kind = named.not_in_ops, named.k8s_kind, named.sender_kind
+        # Not for a name Operations calls a Kubernetes object: the lines it matched are another sender's (a VIP node).
+        # Nor only for a name that sent lines: one Operations knows as a VM or a host is a host by its inventory, not by
+        # its name's shape -- harbor-prd-srv42, tkg-mgmt-ctrl2 and harbor-db-1 have a pod's shape and, with no line in
+        # the window, were answered "그 말이 든 줄 0줄" under a Supervisor service topic (#678 R678r3-2, #850 L-04c).
+        if (name and hosts and not k8s_kind and topic == SERVICE_TOPIC and not got.total
+                and not _service_outside(request, name)
+                and (sender_kind or (got.window_total and await self._sent_as(start, end, name)))):
+            # The service word came from inside the name: a VM called harbor-core-1 has a Harbor component's shape, so
+            # the word stayed the topic and its own nginx lines were said as "그 말이 든 줄 0줄" (#850 L-02b). It sent
+            # lines under that hostname, so it is a host: its lines are read without the word.
+            try:
+                plain = await self._lines(start, end, hosts, ())
+            except LogsError as exc:
+                return failed(exc.kind, exc.detail, "로그(Logs)")
+            plain.lines = self._keep(plain.lines, name, "", (), False)
+            got, topic, terms = plain, "", ()
+            # From the lead before the fallback: its "Operations 에도 없음 -- 이름을 확인하세요" then said the name was
+            # wrong right before this sentence read it as a host (R908 P3-2). Operations' miss is said here instead,
+            # and only when Operations was asked and has no such object: a VM it knows, or a failed lookup, was
+            # said "Operations 에는 없지만" (R908 round 3).
+            why = (f"VCF Operations 에서 {sender_kind} 라" if sender_kind else
+                   ("VCF Operations 에는 없지만 " if not_in_ops else "") + "이 이름으로 이 기간 받은 줄이 있어")
+            lead = _then(before_fallback, f"'{name}' 는 {why} 호스트로 보고, 이름 속 서비스 낱말을 "
+                                          "주제로 보지 않고 그 호스트의 줄을 읽음(read as a host).")
+        by_pattern = ""
+        if event and event.first:
+            by_pattern = await self._put_first(got, event, start, end, hosts, name)
+        elif event and event.phrases:
+            got.by_known_phrases = True
+            if event.patterns and not (got.total == 0 and got.window_total == 0):
+                by_pattern = await self._by_pattern_too(got, event, start, end, hosts, name)
         ranked, unmatched = self._group(got.lines, got.audit if got.any_level else None)
+        if event and event.first:
+            ranked.sort(key=lambda g: not self._is_of(event, g["sample"]))              # stable: by severity within each part
+            unmatched.sort(key=lambda u: not self._is_of(event, u[1]["sample"]))
         if got.any_level:
             # An audit topic's lines are records at any level: the ones no pattern names are not error
             # candidates (ConfigStore's INFO lines topped an "미분류 오류 후보" table, 159 on 72c35b3).
@@ -2103,6 +2592,9 @@ class LogsService:
             who += f"본문에 {'/'.join(terms)} 포함(text has) "
         head = (f"로그(Logs) {who}{kst(start, True)} ~ {kst(end, True)} KST ({how}): "
                 f"{self._coverage(got)}, 알려진 패턴 {len(ranked)}종.")
+        if not (got.total or got.searched) and how.endswith("한 달"):
+            # A whole month gone by: "0줄" sent the operator to the syslog forwarding, and the store may only have aged it out.
+            head += " 지난 달의 로그는 보관 기간이 지나 지워졌을 수도 있음(may be past retention; 보관 기간은 이 서버가 읽지 않음)."
         # Not for the Supervisor's split read (two searches, two totals) nor the Logs appliance's
         # own lines (a sampled share, not a count the store can repeat for the window before).
         if not sup and not (name and self._is_logs_appliance(name)):
@@ -2114,6 +2606,11 @@ class LogsService:
             # (QA 2026-10-17). What it leaves is a reboot and a core dump.
             head += (" PSOD 는 화면에만 나오고 원격 syslog 로는 안 나갈 수 있음(not sent remotely) -- 지난 PSOD 는 "
                      "호스트 재부팅 시각·가동 시간(Operations), 코어 덤프(/var/core, vmkernel-zdump)로 확인.")
+        head += by_pattern
+        if event and event.phrases and not event.first and not got.total and got.window_total and self.config.max_response_chars >= 1500:
+            head += f" 찾은 문구(searched): {', '.join(event.phrases[:10])}{f' 등 {len(event.phrases)}가지' if len(event.phrases) > 10 else ''}."
+        if event and event.none and not got.total and got.window_total:
+            head += event.none
         recent = []
         if got.lines and not ranked and not unmatched and not got.any_level:
             # Candidates came back and every one was INFO or known noise: an empty answer read as
@@ -2146,6 +2643,9 @@ class LogsService:
         # The by-source table gives up its rows first (highest slot) -- at 1,000 characters it pushed a
         # CRITICAL pattern row out (QA 7c5bad6 M4).
         cap = self.config.max_response_chars
+        if not handed and not got.any_level and (ranked or unmatched):
+            _ROWS.update(rows=[("pattern", g) for g in ranked] or [("line", e) for _, e in unmatched], at=time.time(),
+                         window=f"{who}{kst(start, True)} ~ {kst(end, True)} KST")
         return self._compose([lead, head] if lead else [head], [
             Section(sources, 5, SOURCES_TITLE, table=True, limit=6, showing=True),
             # showing: the first line counts every pattern, so a cut table says how many it shows (QA #66 E2).
@@ -2161,6 +2661,226 @@ class LogsService:
                                   if also_changes(request) and not sup else [], 6),
         ], follow=self._pattern_next(ranked), window=[start, end], hosts=hosts,
             kb_followup=self._kb_followup(ranked))
+
+    @staticmethod
+    def _counted_terms(request: str, said_words: Tuple[str, ...]) -> Tuple[str, Tuple[str, ...]]:
+        """(topic, phrases) that limit what is counted, as they limit what the lines view reads (#746 Q746-1)."""
+        topic, terms = "", tuple(dict.fromkeys(k8s_states(request) + tech_terms(request)))
+        if not terms:
+            topic, terms = _with_pdl(request, *topic_terms(request))
+        return topic, terms or said_words
+
+    @staticmethod
+    def _recent_hours(request: str) -> Optional[int]:
+        """The length of the stretch up to now the sentence says, one hour where it says none; None for another period or over a day."""
+        start, end, how = parse_window(request)
+        if how.startswith("기본"):
+            return 3_600_000
+        return end - start if re.match(r"지난\s*\d|최근\s*\d", how) and abs(end - now_ms()) < 60_000 and end - start <= 86_400_000 else None
+
+    async def _against_yesterday(self, request: str, hosts: List[str], name: str, label: str, lead: str, said_words: Tuple[str, ...],
+                                 supervisor: bool) -> Optional[Dict[str, Any]]:
+        """The lines up to now against those of the same hours the day before, both counted by the store; None where a count could not be made whole."""
+        length, now = self._recent_hours(request), now_ms()
+        severity = saidwords.severity(request)
+        topic, terms, unread = await self._count_condition(request, said_words, [name] if name else [])
+        if unread and unread != severity:
+            return None                                    # every line would be counted for the reboots asked
+        errors = bool(ERROR_WORD.search(request or "")) and not terms
+        counts = []
+        for back in (0, 86_400_000):
+            start, end = now - back - length, now - back
+            ask = CountAsk("time")
+            try:
+                read = read_buckets(await self._count_read(ask, start, end, hosts, terms, errors, (interval_of(length) or ("1h", ""))[0], supervisor))
+            except LogsError as exc:
+                log.info("count against yesterday: %s", exc)
+                return None
+            if read is None or received_part("time", len(read[0]), read[1], read[2]):
+                return None
+            counts.append((start, end, sum(n for _, n in time_rows(read[0]))))
+        (_, _, n), (_, _, was) = counts
+        if not n and not was:
+            return None                                    # what 0 lines means is the lines view's to say
+        what = "오류 후보 줄(error candidates)" if errors else f"주제 {topic} 줄" if topic else f"본문에 {'/'.join(terms)} 포함한 줄" if terms else "전체 줄"
+        what += f"('{severity}' 심각도로는 거르지 않음, severity not applied)" if severity else ""
+        unapplied = uncounted_error_word(request, topic, terms)
+        if unapplied:
+            lead = _then(lead, f"문장의 '{unapplied}' 은(는) 건수에 적용하지 않음(not applied).")
+        more = "같음" if n == was else f"지금이 {abs(n - was):,}건 {'많음' if n > was else '적음'}" + (f"({n / was:.1f}배)" if was and n else "")
+        who = f"{name} " if name else (label or "전체 호스트(all hosts) ")
+        table = md_table([{"구간(KST)": f"{when} {kst(a, True)} ~ {kst(b, True)}", "건수": f"{c:,}"} for when, (a, b, c) in zip(("지금", "어제 같은 시간"), counts)])
+        return ok_reply(_then(lead, f"로그(Logs) {who}{what}, 지금까지 {length // 60_000}분과 어제 같은 시간 비교: {more} (저장소가 센 수, counted by the store)."
+                                    f"\n\n{table}"), query="counts", kind="time")
+
+    async def _surged(self, surge: "eventwords.Surge") -> Dict[str, Any]:
+        """The hosts whose lines grew, by two counts of the store: the busiest now, and the same hosts in the stretch compared with."""
+        ask, now, day = CountAsk("host"), now_ms(), 86_400_000
+        start, end, how = parse_window(surge.rest)
+        unread = ""
+        if how.startswith("기본 "):
+            unread = how.partition("(default)")[2]
+            end = now
+            midnight = parse_window("오늘", now)[0]
+            start = min(midnight, now - 3_600_000) if surge.yesterday else now - 3_600_000
+        length = end - start
+        back = day if surge.yesterday or how.startswith(("오늘", "어제")) else length
+        if length > (day if back == day else 7 * day) + 60_000:
+            return ok_reply(f"로그(Logs) 급증한 호스트 비교는 {'하루' if back == day else '7일'}까지의 기간만 합니다(period too long to compare) -- "
+                            "'지난 1시간 로그 급증한 호스트' 처럼 기간을 줄여 물어보세요.", query="counts", kind="host")
+        errors = bool(ERROR_WORD.search(surge.rest))
+        try:
+            read = read_buckets(await self._count_read(ask, start, end, [], (), errors, "1h"))
+            rows = value_rows(read[0]) if read else []
+            before = read_buckets(await self._count_read(ask, start - back, end - back, [h for h, _ in rows], (), errors, "1h")) if rows else ([], False, 0)
+        except LogsError as exc:
+            return self._counts_refused(ask, exc)
+        if read is None or before is None:
+            return ok_reply("이 로그 저장소는 집계(aggregations)에 답하지 않아 호스트별로 늘었는지 세지 못함(answered without aggregations).", query="counts", kind="host")
+        what = "오류 후보 줄(error candidates)" if errors else "전체 줄"
+        label = f"{', '.join(leftout.EXCLUDED.get())} 을(를) 뺀 호스트" if leftout.EXCLUDED.get() else "전체 호스트(all hosts)"
+        spans = f"{kst(start, True)} ~ {kst(end, True)} 와 {kst(start - back, True)} ~ {kst(end - back, True)} KST 비교{unread}"
+        head = f"로그(Logs) {label} {what}, {spans}:"
+        if not rows:
+            return ok_reply(f"{head} 앞 구간에 해당하는 줄이 0줄이라 비교하지 못함(0 lines) -- 로그가 들어오는지는 '로그 수집 상태' 로 확인하세요.", query="counts", kind="host")
+        was = dict(value_rows(before[0]))
+        # A host missing from an answer that was cut is not counted, which is not 0.
+        whole = received_part("host", len(before[0]), before[1], before[2]) is None and len(before[0]) < TOP_VALUES
+        grown = [(h, n, was.get(h, 0 if whole else None)) for h, n in rows]
+        grown.sort(key=lambda r: (r[2] is None, (r[2] or 0) - r[1]))
+        up = [r for r in grown if r[2] is not None and r[1] > r[2]]
+        unknown = sum(b is None for _, _, b in grown)
+        if up:
+            h, n, b = up[0]
+            head += f" 가장 많이 늘어난 호스트(grew most) {short_host(h)} +{n - b:,}건({b:,} → {n:,}{f', {n / b:.1f}배' if b else ''}), 늘어난 호스트 {len(up)}대."
+        else:
+            head += " 늘어난 호스트를 찾지 못함(none grew)."
+        if unknown:
+            head += f" {unknown}대는 견준 구간의 수를 못 읽음(not read)."
+        head += f" 지금 구간에 줄이 많은 {len(rows)}대만 비교함(the busiest {len(rows)} only)." if len(rows) >= TOP_VALUES or read[1] else ""
+
+        grown = grown[:surge.top] if surge.top else grown
+
+        def build(k: int) -> Dict[str, Any]:
+            table = md_table([{"호스트": clip(h, 60), "이 구간": f"{n:,}", "견준 구간": "못 읽음(not read)" if b is None else f"{b:,}",
+                               "증감": "-" if b is None else f"{n - b:+,}"} for h, n, b in grown[:k]])
+            return with_data_note(ok_reply(f"{head}\n{LOG_MARK if self.config.max_response_chars >= SMALL_CAP else ''}\n{table}", query="counts", kind="host"), self.config.max_response_chars)
+        return self._fit_rows(build, len(grown))
+
+    async def _event_of(self, request: str, topic: str, name: str) -> Optional["eventwords.Event"]:
+        """eventwords.event_of, with what the name is: the phrases of a reboot are an ESXi host's, and an appliance's or a VM's was "0 lines" by them."""
+        event = eventwords.event_of(request, topic, product_host=bool(name) and name == self._product_host(request))
+        if event and event.label == eventwords.ESXI_REBOOT and name and not await self._reboots_as_a_host(name):
+            return eventwords.reboot_of_another(request)
+        return event
+
+    async def _reboots_as_a_host(self, name: str) -> bool:
+        """An ESXi host, or an object read through its hosts. By the name alone where Operations does not say."""
+        by_name = bool(re.match(r"esx", name, re.I) or _IP.match(name))
+        try:
+            roots, _others = await asyncio.wait_for(self._resolve(name), NAME_LOOKUP_S)
+        except (LogsError, asyncio.TimeoutError):
+            return by_name
+        kinds = {str((r.get("resourceKey") or {}).get("resourceKindKey", "")) for r in roots}
+        return bool(kinds & ({"HostSystem"} | set(VIA_HOSTS_KINDS))) if kinds else by_name
+
+    async def _count_condition(self, request: str, said_words: Tuple[str, ...], names: Sequence[str] = ()) -> Tuple[str, Tuple, str]:
+        """(topic, phrases, "") that a count comparing two sides is to be made of, or ("", (), the words it cannot be made of): said for the winner of "재부팅 로그 더 많은
+        쪽" was the one with more lines of any kind (QA of 0b19a781)."""
+        topic, terms = self._counted_terms(request, said_words)
+        event = None
+        for name in names or ("",):
+            event = await self._event_of(eventwords.without_hosts(request), topic, name)
+            if not (event and event.phrases):
+                break                                      # one of them is no ESXi host: its reboots are not counted
+        if event:
+            return (event.label, (event.phrases, (event.both,)) if event.both else event.phrases, "") if event.phrases and not event.first else ("", (), event.label)
+        return (topic, terms, saidwords.severity(request)) if terms else ("", (), eventwords.uncounted(request))
+
+    def _is_of(self, event: "eventwords.Event", text: str) -> bool:
+        p = self.index.classify(text)
+        return bool(p and p.id.startswith(event.patterns)) or on_topic(text, event.phrases)
+
+    async def _put_first(self, got: LogRead, event: "eventwords.Event", start: int, end: int, hosts: List[str], name: str) -> str:
+        """Adds the event's lines that the read of every error did not reach (it reads both ends of the window), and returns what is said of them.
+
+        Read in place of that analysis, the event's words lost a vSAN disk that failed: a CRITICAL pattern that the same question showed before (QA of 6b2455cd)."""
+        hints = tuple(dict.fromkeys(h for p in self.index.patterns if p.id.startswith(event.patterns) for h in p.hint if h not in event.phrases))
+        failed_read, capped = False, False
+        if got.capped:                                     # else every error candidate is here already
+            reads = await asyncio.gather(*(self._candidates(start, end, hosts, got.total, terms=t) for t in (event.phrases, hints) if t), return_exceptions=True)
+            have = set(got.lines)
+            for more in reads:
+                if isinstance(more, LogsError):
+                    failed_read = True
+                    continue
+                if isinstance(more, BaseException):
+                    raise more
+                capped = capped or more.capped
+                for x in self._keep(more.lines, name, "", (), False):
+                    if x not in have and (not hosts or name or not x[1] or any(same_host(x[1], h) for h in hosts)) and self._is_of(event, x[2]):
+                        have.add(x)
+                        got.lines.append(x)
+            got.lines.sort()
+        n = sum(self._is_of(event, x[2]) for x in got.lines)
+        said = f" '{event.label}' 만으로 거르지 않음(not filtered) -- " + (
+            f"그 말이나 패턴의 줄 {n}줄을 각 표의 앞에 놓고 다른 오류를 뒤에 둠." if n else
+            "그 말이나 패턴의 줄도 0줄." if not got.lines else "그 말이나 패턴의 줄은 읽은 줄에서 0줄이고, 있는 것은 다른 오류임(다른 문구로 적혔을 수 있음).")
+        return said + (" 그 말로 더 찾는 조회는 실패함(search failed)." if failed_read else " 그 줄도 앞뒤만 읽음(sampled)." if capped else "")
+
+    async def _by_pattern_too(self, got: LogRead, event: "eventwords.Event", start: int, end: int, hosts: List[str], name: str) -> str:
+        """Adds the lines that the packs' patterns name as this event and no phrase of it is in ("Fan 3 … failed"); returns what is to be said of that read."""
+        theirs = [p for p in self.index.patterns if p.id.startswith(event.patterns)]
+        words = tuple(dict.fromkeys(h for p in theirs for h in p.hint if h not in event.phrases))
+        if not words:
+            return ""
+        try:
+            more = await self._candidates(start, end, hosts, got.total, terms=words)
+        except LogsError as exc:
+            log.info("lines of %s by pattern: %s", event.label, exc)
+            return " 패턴으로 더 찾는 조회는 실패함(pattern search failed) -- 문구가 든 줄만 읽음."
+        ids, have = {p.id for p in theirs}, set(got.lines)
+        found = [x for x in self._keep(more.lines, name, "", (), False)
+                 if x not in have and (not hosts or name or not x[1] or any(same_host(x[1], h) for h in hosts)) and getattr(self.index.classify(x[2]), "id", "") in ids
+                 and not on_topic(x[2], event.phrases)]
+        if found:
+            got.lines = sorted(got.lines + found)
+            got.total, got.candidates, got.kept_part = got.total + len(found), got.candidates + len(found), True
+        return f" 문구 밖의 패턴은 앞 {self.config.fetch_limit}줄과 뒤 {self.config.fetch_limit}줄 안에서만 찾음(sampled)." if more.capped else ""
+
+    async def _event_lines(self, event: "eventwords.Event", start: int, end: int, hosts: List[str], name: str, how: str, lead: str,
+                           label: str) -> Tuple[Optional[Dict[str, Any]], str]:
+        """(the event's lines, newest first, or None, the lead). A cluster is read through its hosts, as everywhere."""
+        few = " 또는 ".join(f'"{p}"' for p in event.phrases[:3]) + (f" 등 {len(event.phrases)}가지" if len(event.phrases) > 3 else "")
+        viewed = None
+        if event.both:
+            viewed = await self._browse(start, end, hosts, name, how, lead, label, terms=(event.phrases, (event.both,)), said=f'{few} + "{event.both}"')
+            if viewed is not None:
+                return viewed, lead
+        whole = f"'{event.both}' 이(가) 든 줄은 0줄(0 lines) -- 아래는 그 낱말 없이 찾은 줄." if event.both else ""
+        viewed = await self._browse(start, end, hosts, name, how, _then(lead, whole) if whole else lead, label, terms=event.phrases, said=few)
+        if viewed is None and name:
+            via = await self._via_hosts(name)
+            if via.hosts:
+                read, cut = self._cap_hosts(via.hosts)
+                names = ", ".join(short_host(h) for h in read)
+                through = _then(lead, f"{name} 는 {via.kind} 라 자체 로그 없음(no logs of its own) -- 연결된 호스트(hosts) {names} 의 로그"
+                                      f"{f', {cut}' if cut else ''}{_gone_said(via)}.")
+                viewed = await self._browse(start, end, read, "", how, _then(through, whole) if whole else through, f"{names} ", terms=event.phrases, said=few)
+        return viewed, lead
+
+    def _row_cause(self, shown: Dict[str, Any], nth: int) -> Dict[str, Any]:
+        """What is known of one row of the answer before: the pattern's meaning and check, or that the line has no known pattern. Reads nothing."""
+        kind, row = shown["rows"][nth - 1]
+        line = clip(re.sub(r"\s+", " ", str(row["sample"])).strip(), SAMPLE_CHARS)
+        if kind == "pattern":
+            p: Pattern = row["pattern"]
+            text = [f"로그(Logs) 앞서 본 로그 분석({shown['window']})의 {nth}번째 패턴 '{p.title}': {p.meaning}", "", f"- 대표 줄: `{line}`"]
+            text += self._advice([row], [], 1) + [f"- 문서: {d}" for d in self._related_docs([row], 1)]
+        else:
+            text = [f"로그(Logs) 앞서 본 로그 분석({shown['window']})의 {nth}번째 줄: 알려진 패턴에 없는 줄이라 원인을 단정하지 못함(no known pattern).", "", f"- 대표 줄: `{line}`"]
+            text += self._advice([], [("앞 답의 줄", row)], 0)
+        return with_data_note(ok_reply("\n".join(text), query="row cause", row=nth), self.config.max_response_chars)
 
     def _hosts_exactly(self, names: List[str]) -> Dict[str, Any]:
         """Lines whose host field is one of `names` by whole name, short name or FQDN (esx08 -> esx08.rainbow.lab),
@@ -2214,7 +2934,7 @@ class LogsService:
 
     async def _counts(self, ask: CountAsk, start: int, end: int, how: str, hosts: List[str], name: str, label: str,
                       lead: str, phrases: Tuple[str, ...], request: str, topic: str = "",
-                      terms: Tuple[str, ...] = (), supervisor: bool = False) -> Optional[Dict[str, Any]]:
+                      terms: Tuple[str, ...] = (), supervisor: bool = False, compared: Sequence[str] = ()) -> Optional[Dict[str, Any]]:
         """Lines counted by the store: by time, by host, by the value of a field, or the lines that have a field.
         One aggregation, size 0: no line is read, so the numbers are the window's own and not the 10,000 of a
         search's total (aggregate.py says what the 159 lab showed and what was not run).
@@ -2236,8 +2956,10 @@ class LogsService:
         try:
             got = await self._count_read(ask, start, end, hosts, groups, errors, step, supervisor)
         except LogsError as exc:
-            return self._counts_refused(ask, exc)
+            return None if ask.most_errors else self._counts_refused(ask, exc)
         read = read_buckets(got)
+        if read is None and ask.most_errors:
+            return None                     # no count was asked for by name: the lines view answers it as it did before
         if read is None:
             return ok_reply("이 로그 저장소는 집계(aggregations)에 답하지 않아 세지 못함(answered without aggregations) -- "
                             "'지난 24시간 오류 로그' 로 오류 요약을 보세요.", query="counts", kind=ask.kind)
@@ -2256,11 +2978,12 @@ class LogsService:
                     buckets, truncated, total = again
                     lead = _then(lead, (
                         f"{name} 는 {via.kind} 라 자체 로그 없음(no logs of its own) -- 연결된 호스트(hosts) "
-                        f"{', '.join(short_host(h) for h in via_hosts)} 의 로그{f', {cut}' if cut else ''}."))
+                        f"{', '.join(short_host(h) for h in via_hosts)} 의 로그{f', {cut}' if cut else ''}{_gone_said(via)}."))
                     name = ", ".join(short_host(h) for h in via_hosts)
         if ask.kind in ("time", "host") and self._counted_nothing(ask, buckets):
             return None
         who = f"{name} " if name else (label or "전체 호스트(all hosts) ")
+        terms = tuple(t for group in _term_groups(terms) for t in group)          # as they are said below
         if phrases:
             who += f"본문에 {' + '.join(phrases)} 포함(text has) "
         elif topic:
@@ -2271,6 +2994,10 @@ class LogsService:
             who += "오류 후보 줄(알려진 오류 문구가 든 줄, error candidates) "
         window = f"{kst(start, True)} ~ {kst(end, True)} KST ({how})"
         head = f"로그(Logs) {who}{window}:"
+        unapplied = "" if phrases else uncounted_error_word(request, topic, terms)
+        if unapplied:
+            lead = _then(lead, f"문장의 '{unapplied}' 은(는) 건수에 적용하지 않음(not applied) -- 아래는 {topic or '/'.join(terms)} "
+                               "줄 전체의 수.")
         # A part of the store's answer is said as a part: "at least", and how many groups came of how many (Q746-3).
         part = received_part(ask.kind, len(buckets), truncated, total)
         cut = " 저장소가 결과를 잘라 보냄(truncated)." if truncated else ""
@@ -2309,11 +3036,20 @@ class LogsService:
         vrows = value_rows(buckets)
         if not vrows:
             return ok_reply(_then(lead, f"{head} 해당하는 줄이 없음(0 lines)."), query="counts", kind=ask.kind)
+        more_rows = len(vrows) >= TOP_VALUES
+        if compared:
+            # Each host once, 0 included: the store sends no bucket for a host without a line.
+            vrows = sorted(((short_host(h), sum(n for v, n in vrows if same_host(v, h))) for h in compared), key=lambda r: -r[1])
+            zero = [h for h, n in vrows if not n]
+            head += (f" 가장 많은 쪽(most) {vrows[0][0]} {vrows[0][1]:,}건." if vrows[0][1] > vrows[1][1] else " 건수가 같음(equal).")
+            head += f" {', '.join(zero)} 은(는) 0줄 -- 이 이름으로 로그가 들어오는지도 확인하세요." if zero else ""
+        elif ask.top:
+            vrows = vrows[:ask.top]
         title = "호스트별" if ask.kind == "host" else f"필드 '{ask.field}' 값별"
 
         def build_values(k: int) -> Dict[str, Any]:
             shown = vrows[:k]
-            more = f" 상위 {TOP_VALUES}개까지만 요청함(more values may exist)." if len(vrows) >= TOP_VALUES else ""
+            more = f" 상위 {TOP_VALUES}개까지만 요청함(more values may exist)." if more_rows and not compared else ""
             if part is not None and "/" in part:
                 more += f" 저장소가 받은 값 {part}개만 보냄(a part of the values)."
             table = md_table([{("호스트" if ask.kind == "host" else f"{ask.field} 값"): clip(v, 60), "건수": f"{n:,}"}
@@ -2451,13 +3187,16 @@ class LogsService:
         hosts, read the Logs appliance by its lines with no host field, and say when Operations
         has no object of that name either. Each adds its sentence to the lead."""
         got, lead, name, hosts = read.got, read.lead, read.name, read.hosts
-        missing = None
+        missing, k8s_kind, sender_kind = None, "", ""
         if not got.total:
             # Nothing under that hostname: an Operations object that sends no
             # syslog itself (a distributed switch, a cluster) is read through
             # its hosts, and the reply says so instead of "0 lines".
             via = await self._via_hosts(name)
-            missing = via.similar
+            missing, k8s_kind, sender_kind = via.similar, via.k8s_kind, via.sender_kind
+            if via.gone and not via.hosts:
+                return NamedRead(got, lead, name, hosts, reply=ok_reply(
+                    f"{name} 는 {via.kind} 이고 연결된 호스트가 빼라고 한 {', '.join(short_host(h) for h in via.gone)} 뿐이라 읽을 호스트가 없음(no host left to read)."))
             if via.hosts:
                 hosts, cut = self._cap_hosts(via.hosts)
                 try:
@@ -2466,13 +3205,13 @@ class LogsService:
                     return NamedRead(got, lead, name, hosts, reply=failed(exc.kind, exc.detail, "로그(Logs)"))
                 lead = _then(lead, (
                     f"{name} 는 {via.kind} 라 자체 로그 없음(no logs of its own) -- 연결된 호스트(hosts) "
-                    f"{', '.join(short_host(h) for h in hosts)} 의 로그{f', {cut}' if cut else ''}."))
+                    f"{', '.join(short_host(h) for h in hosts)} 의 로그{f', {cut}' if cut else ''}{_gone_said(via)}."))
                 name = ", ".join(short_host(h) for h in hosts)
         if name and not got.total and self._is_logs_appliance(name):
             # The log service's own lines carry no host field (159 logs-probe: ~1,100 of the newest
             # 2,000 lines): a host search finds 0. Read the lines that have no host field and keep
             # the ones the appliance sent (BACKLOG #74).
-            missing = None
+            missing, k8s_kind = None, ""
             own, how_own = None, ""
             try:
                 own, how_own = await self._own_lines(start, end, name, terms)
@@ -2484,6 +3223,49 @@ class LogsService:
                                    f"{how_own}(by sender address).")
             else:
                 lead = _then(lead, f"{name} 는 Logs 장비 자신이라 줄에 호스트 이름 필드가 없어 이름으로는 0줄(not by hostname).")
+        # The window's count is of the hosts the name matched, and for a name Operations calls a Kubernetes object
+        # those are other senders (a prefix or a VIP node: harbor-core-1 for the deployment harbor-core), so it
+        # does not stop the text read there.
+        if ((missing is not None and _k8s_named(name) and (not terms or got.window_total == 0)) or k8s_kind) \
+                and not got.total:
+            # A pod's or a namespace's name is no syslog sender: under that hostname it finds 0 lines, and the answer
+            # used to end "이름 칸 없이 문장으로 물어보세요" -- a second call for what this one can read (#850 L-06, L-10,
+            # L-02b: velero-minio-0, harbor-redis-master-0). Read once more, the lines that hold the name.
+            # Only Kubernetes lines are kept (_k8s_sender): a stopped switch or VMSP named in vCenter's "failed to
+            # connect to ks-vsp" was answered with that line as its own, and "default" took hostd's "default gateway"
+            # (review R908-1, R908-2). The sentences about a host found nowhere stay: the name may still be a device.
+            kept = None
+            try:
+                again = await self._lines(start, end, [], ((name,),) + _term_groups(terms))
+                kept = [x for x in again.lines if _k8s_sender(x[1], x[2])]
+            except LogsError as exc:
+                log.info("name %s read in the text: %s", name, exc)
+            if kept:
+                # What was read is the error candidates of the Kubernetes lines that name it, and that is all the head
+                # says: "이 기간 로그 23줄 중" was the whole store's, read as the pod's (R908-3), and "쿠버네티스 줄 1줄"
+                # next to its 5 INFO lines was a count of candidates said as lines (R908 round 2). The store's
+                # candidate count holds the other hosts' lines that were dropped here, so it goes too.
+                again.lines, again.total, again.window_total, again.candidates = kept, len(kept), None, len(kept)
+                again.searched = again.searched or (name,)
+                # 1,734 of these stood against the 2,237,850 candidates of every host before, as "1/1291" (158, 12-28 #229).
+                again.kept_part = True
+                again.read_as = (f"본문에 '{name}' 가 든 쿠버네티스 줄의 오류 후보만 읽음(Kubernetes lines naming it, "
+                                 "error candidates only; 전체 줄 수는 세지 않음)")
+                if k8s_kind:
+                    said = (f"'{name}' 는 VCF Operations 에서 쿠버네티스 객체({k8s_kind})라 자기 이름으로 보내는 로그가 없어"
+                            f"(no syslog under its own name) 쿠버네티스 줄의 본문에서 '{name}' 를 찾음(read in the text).")
+                else:
+                    said = (f"'{name}' 호스트 이름으로 이 기간 받은 로그 0줄, VCF Operations 에도 같은 이름 객체 없음(not in "
+                            f"Operations) -- 파드·네임스페이스 이름일 수 있어 쿠버네티스 줄의 본문에서 '{name}' 를 찾음(read in "
+                            "the text). 장비 이름이면 그 장비의 syslog 전달 대상을 확인하세요.")
+                return NamedRead(again, _then(lead, said), name, [])
+            if k8s_kind and kept == []:
+                # Operations knows it as a Kubernetes object and no error candidate names it: said as that, not as a host
+                # whose syslog stopped. Only error candidates were read, so it is not "no line names it" -- a pod with
+                # INFO lines only was told its name was in no line (R908 round 4, P2; 159: harbor-core).
+                lead = _then(lead, f"'{name}' 는 VCF Operations 에서 쿠버네티스 객체({k8s_kind})라 자기 이름으로 보내는 "
+                                   f"로그가 없고, 이 기간 본문에 '{name}' 가 든 쿠버네티스 줄 중 오류 후보 0줄(error "
+                                   "candidates only; 오류가 아닌 줄은 읽지 않음).")
         if missing is not None and not _IP.match(name):
             # "esx99 로그" was sent to check syslog forwarding; the name exists nowhere (QA L1).
             # Said apart from "no logs were collected": the lines under this hostname are 0 because no host has
@@ -2501,7 +3283,8 @@ class LogsService:
             lead = _then(lead, (
                 f"VCF Operations 에도 '{name}' 이름의 객체 없음(not in Operations)"
                 + (f" -- 비슷한 이름: {', '.join(missing[:4])}" if missing else " -- 이름을 확인하세요") + "."))
-        return NamedRead(got, lead, name, hosts)
+        return NamedRead(got, lead, name, hosts, not_in_ops=missing is not None, k8s_kind=k8s_kind,
+                         sender_kind=sender_kind)
 
     async def _phrase_search(self, start: int, end: int, hosts: List[str], name: str, how: str, lead: str,
                              label: str, phrases: Tuple[str, ...]) -> Dict[str, Any]:
@@ -2536,8 +3319,10 @@ class LogsService:
             if not isinstance(h, dict):
                 continue
             when, host, text = hit_parts(h, HOST_FIELD_NAMES)
-            if name and host and not same_host(host, name):
+            if name and host and not same_host(host, name) or _left_out(host):
                 continue                                   # a short-name prefix brought esx10 for esx1
+            if not name and hosts and host and not any(same_host(host, h) for h in hosts):
+                continue
             if when and not start <= when <= end:
                 continue
             lines.append((when, host, text))
@@ -2740,6 +3525,25 @@ class LogsService:
                 out.append(str(key.get("name", "")))
         return [h for h in dict.fromkeys(out) if h]       # uncapped: _supervisor_scope cuts and says so
 
+    async def _supervisor_objects(self) -> Optional[bool]:
+        """Whether Operations has a Supervisor at all -- a SupervisorCluster object, from vCenter's adapter or the
+        Supervisor adapter -- None when it cannot be read. The node list alone is not that: it is [] while the adapter
+        has not collected its nodes, with the Supervisor there (#850 L-04c). Not any object of the Supervisor adapter:
+        its SupervisorWorld is there with no Supervisor (R910 P2-1), and the gateway's own checks (vkspresence,
+        crosscheck) also go by SupervisorCluster only."""
+        try:
+            data = await self.client.ops("GET", "/resources", params={"resourceKind": "SupervisorCluster", "pageSize": 5})
+        except LogsError as exc:
+            log.info("Supervisor objects: %s", exc)
+            return None
+        # The record's own kind is checked too: what came back is what is counted, not what was asked for.
+        for r in ops_records(data, "resourceList"):
+            states = {x.get("resourceState") for x in r.get("resourceStatusStates") or []}
+            if (r.get("resourceKey") or {}).get("resourceKindKey") == "SupervisorCluster" \
+                    and not (states and states <= {"NOT_EXISTING"}):
+                return True
+        return False
+
     async def _collection(self, request: str, start: int, end: int, how: str) -> Dict[str, Any]:
         """Which hosts sent lines in the window: Operations' ESXi hosts and the
         product appliances in the env file, each counted on its own (one
@@ -2787,6 +3591,48 @@ class LogsService:
         head += (f" 호스트 이름 필드 {cfg.host_field} 의 정확한 이름으로 셈. Logs 장비 자신은 이 필드 없이 보내 0줄로 "
                  "보일 수 있음.")
         return self._compose([head], [Section(rows, 0, table=True)], window=[start, end], hosts=names)
+
+    async def _sent_as(self, start: int, end: int, name: str) -> bool:
+        """Lines in the window under exactly this name or its short form. Not the read's window total: that takes a
+        prefix and same_host's VIP nodes, so harbor-core counted harbor-core-1's lines and its pod's line was
+        replaced by the VM's (review R908-4). The FQDN as a prefix with its dot, as _exact_host_clause's callers do:
+        the lab's keyword field holds harbor-core-1.rainbow.lab and a short-name match_phrase finds 0 (QA H1).
+        A failed count is no host."""
+        short = short_host(name)
+        try:
+            return bool(await self._count_where(start, end, _exact_host_clause(
+                self.config.host_field, list(dict.fromkeys((name, short))),
+                fqdn_of=[short] if "." not in name.strip() else [])))
+        except LogsError as exc:
+            log.info("exact host count of %s: %s", name, exc)
+            return False
+
+    async def _name_or_kind(self, request: str, name: str) -> str:
+        """without_kind, except that a machine really called "host" or "server" keeps its name: one that sent lines under
+        exactly it, as with a Supervisor service's word (query, #850 L-11). Not asked where the sentence settles it: it has a
+        name of its own, goes on with a list, asks which hosts have the most errors, or of all of them or a product."""
+        kept = without_kind(request, name)
+        word = (name or "").strip()
+        ask = asks_counts(request)
+        if (kept or not re.fullmatch(r"[A-Za-z0-9-]+", word) or object_name(request) or asks_next_page(request)
+                or (ask is not None and ask.most_errors) or MORE_THAN_ONE.search(request or "") or SUPERVISOR.search(request or "")):
+            return kept
+        return word if await self._sent_by_exactly(*parse_window(request)[:2], word) else ""
+
+    async def _sent_by_exactly(self, start: int, end: int, name: str) -> bool:
+        """_sent_as, and one of the lines read under that name has it as its host or its short form. A store that
+        tokenises the host field matches "harbor" inside harbor-core-1.rainbow.lab, and a Supervisor's Harbor VM
+        would then have turned "harbor 로그 오류" into a read of a host called harbor (#850 L-11). A failed read is no
+        host: the service reading stays."""
+        if not await self._sent_as(start, end, name):
+            return False
+        want = short_host(name.strip().lower())
+        try:
+            got = await self._lines(start, end, [name], ())
+        except LogsError as exc:
+            log.info("lines of %s: %s", name, exc)
+            return False
+        return any(short_host(str(x[1]).lower()) == want for x in got.lines)
 
     async def _count_host(self, host: str, from_env: bool, start: int, end: int) -> Tuple[Any, str]:
         """(lines `host` sent in the window, or "조회 실패(<kind>)" when a count failed; a note when
@@ -2889,9 +3735,19 @@ class LogsService:
             if kind in VIA_HOSTS_KINDS and r.get("identifier"):
                 hosts = await self._log_hosts(str(r["identifier"]), name, kind)
                 hosts = [h for h in hosts if not same_host(h, name)]
+                # "esx08 빼고 ks-mgmt-cl01 클러스터 로그": the cluster's hosts without that one.
+                kept = [h for h in hosts if not _left_out(h)]
                 if hosts:
-                    return ViaHosts(kind=kind, hosts=hosts)
-        return ViaHosts(similar=None if roots else others)
+                    return ViaHosts(kind=kind, hosts=kept, gone=[h for h in hosts if _left_out(h)])
+        kinds = [str((r.get("resourceKey") or {}).get("resourceKindKey", "")) for r in roots]
+        # 159 (R908 run on a487c00): "kube-system" and "harbor-core" are Operations objects -- a Kubernetes namespace
+        # and a deployment -- so "not in Operations" never held and the text was never read. Only when every exact
+        # object is a Kubernetes one: a VM or a host of that name is a sender whose 0 lines mean what they say.
+        k8s = kinds[0] if kinds and all(_K8S_OPS_KIND.fullmatch(k) for k in kinds) else ""
+        # An allow-list: a VKS cluster, a resource pool, a folder or Operations' Container group sends no syslog, and
+        # "GuestCluster 라 호스트로 보고" sent the operator to check forwarding on a host that is not one (R910 P1-1).
+        sender = next((k for k in kinds if k in SENDER_KINDS), "")
+        return ViaHosts(similar=None if roots else others, k8s_kind=k8s, sender_kind=sender)
 
     async def _resolve(self, name: str) -> Tuple[List[Dict[str, Any]], List[str]]:
         """(objects whose short name equals `name`, other names that only contain it).
@@ -2984,7 +3840,7 @@ class LogsService:
                     body["resource-query"] = rq
                 data = await self.client.ops("POST", "/alerts/query", params={"pageSize": 1000}, json=body)
                 for a in ops_records(data, "alerts"):
-                    if a.get("alertId") not in seen:
+                    if a.get("alertId") not in seen and str(a.get("resourceId")) not in leftout.EXCLUDED_IDS.get():
                         seen.add(a.get("alertId"))
                         alerts.append(a)
         return alerts
@@ -3129,7 +3985,9 @@ class LogsService:
         """(label, product_hosts key) of the vCenter / NSX word in a lowered
         sentence, whether or not it scopes the answer."""
         if any(w in low for w in ("for logs", "for networks", "log insight")):
-            return None
+            low = past_own_name(low)
+            if not low:
+                return None
         if any(w in low for w in ("vcenter", "v센터", "브이센터", "vcsa", "vcha")):
             return "vCenter", "vcenter"
         if "nsx" in low:
@@ -3190,6 +4048,23 @@ class LogsService:
                if len(rows) >= NODE_PAGE or total > len(rows) else "")
         return out, cut + host_cut
 
+    async def _incident_without(self, hosts_out: Tuple[str, ...], rest: str, name: str, alert: str) -> Dict[str, Any]:
+        """"esx08 빼고 장애 원인": the host turned down was the one whose alert was explained. Its own alerts are not picked, nor its lines read."""
+        ids: List[str] = []
+        try:
+            for host in hosts_out:
+                exact, _others = await self._resolve(host)
+                ids += [str(r.get("identifier")) for r in exact if r.get("identifier")]
+        except LogsError as exc:
+            return failed(exc.kind, exc.detail, "VCF Operations 객체(빼라고 한 호스트 찾기)")
+        kept = "" if any(same_host(name.strip(), h) for h in hosts_out) else name
+        hosts, objects = leftout.EXCLUDED.set(hosts_out), leftout.EXCLUDED_IDS.set(tuple(ids))
+        try:
+            return await self.incident(rest, kept, alert)
+        finally:
+            leftout.EXCLUDED_IDS.reset(objects)
+            leftout.EXCLUDED.reset(hosts)
+
     async def incident(self, request: str, name: str = "", alert: str = "", *,
                        supervisor_scope: bool = True) -> Dict[str, Any]:
         # `supervisor_scope=False`: the Supervisor scope found nothing to answer with and hands the sentence back to its
@@ -3198,10 +4073,29 @@ class LogsService:
         # "답" 으로 나갔다(QA 2026-11-03, F7). 가드는 이 서버의 모든 입구에 있어야 한다.
         # The guard lived only in query(): picked here, a certification question got a full incident.
         request, name, alert = fold_blank_runs(request), fold_blank_runs(name), fold_blank_runs(alert)   # #640
+        _ROWS.clear()                                      # "첫 번째 거" is of this answer now, which keeps no rows
+        # A sentence of more than one time holds no alert against a period, and is answered as before there were periods: which of its times the cause is asked of is
+        # not known ("어제 재부팅한 esx11 오늘 장애 원인" was answered with one that was over).
+        if supervisor_scope and not leftout.EXCLUDED.get():
+            hosts_out, rest = leftout.left_out(request, leftout.WORST)
+            if hosts_out:
+                return await self._incident_without(hosts_out, rest, name, alert)
+        in_a_period, not_applied = False, ""
+        if not several_times(request):
+            request, aside = aside_in_a_cause(request)
+            in_a_period, not_applied = period_words(request)      # before "야간" is taken off below: it is said not to be applied
+            not_applied = (f"말한 때 중 '{aside}' 은(는) 적용하지 않음(not applied). " if aside else "") + not_applied
+        if leftout.EXCLUDED.get():
+            not_applied = f"{', '.join(leftout.EXCLUDED.get())} 은(는) 빼고 고름(left out). " + not_applied
+        request = without_business_hours(request)
+        name = await self._name_or_kind(request, name)
         if asks_security_certification(request):
             return ok_reply(CERT_REPLY, query="security certification")
         if not alert and asks_bare_fix(request):
             return ok_reply(BARE_FIX_REPLY, query="no subject")
+        unread = period_unread(request)
+        if unread is not None:
+            return unread
         if service_word(name) and not alert:
             # Not an Operations object and no alert's name either: the cause is read in the log text (#496).
             # An alert word in the sentence is said to be unanswered here: "harbor 심각 알림 원인" answered the logs
@@ -3210,7 +4104,8 @@ class LogsService:
                     "물어보세요(ops_query)." if ALERT_WORD.search(request or "") else "")
             return await self.query(request, name, lead=said)
         name = self._name(request, name) if (name or object_name(request)) else ""
-        start, end, how = parse_window(request)
+        asked_at = now_ms()
+        start, end, how = parse_window(request, asked_at)
         terms = () if (name or alert) else tuple(t for t in tech_terms(request) if "." in t)
         if terms:
             # An event ID or vendor site names no object and no alert
@@ -3299,6 +4194,26 @@ class LogsService:
                 # No Critical: the operator still wants the worst one there is.
                 crit, widened = ["CRITICAL", "IMMEDIATE"], WIDENED
                 alerts = await self._alerts(start, end, list(ids), crit, scopes)
+            # Not in the Supervisor's scope: its objects' alerts are told apart only below. Read beside the severity's own
+            # alerts, so that a name found nowhere leaves the answer it had, with that said first.
+            said_name = "" if (alert or words or sup_scope) else english_alert_name(request)
+            if said_name:
+                try:
+                    every: Optional[List[Dict[str, Any]]] = await self._alerts(start, end, list(ids), None)
+                except LogsError:
+                    every = None                           # the severity's alerts were read: that answer stands
+                asked = _name_words(said_name)
+                named = [a for a in every or [] if asked <= _name_words(str(a.get("alertDefinitionName", "")))]
+                if named:
+                    alerts, crit, widened, unscoped = named, None, "", ""     # picked by its name, not as the worst of all
+                elif every is None:
+                    fell = "말한 이름의 알림은 조회 실패라 있는지 모름, 심각도로 고름. "
+                else:
+                    cut = " 읽은 앞 1000건 안에서" if len(every) >= 1000 else ""
+                    fell = (f"{name + ' 에 ' if name else ''}'{clip(said_name, 80)}' 이름의 알림{cut} 0건(no alert by that name)"
+                            "이라 심각도로 고름. ")
+                    if self.config.max_response_chars < 1500:
+                        fell = "말한 이름의 알림 0건이라 심각도로 고름. "      # the long one pushed a full answer past 1,000
         except LogsError as exc:
             return failed(exc.kind, exc.detail, "VCF Operations 알림(Alerts)")
         if alert:
@@ -3331,6 +4246,8 @@ class LogsService:
         alerts.sort(key=lambda a: (str(a.get("status", "")).upper() != "ACTIVE",
                                    CRIT_ORDER.get(str(a.get("alertLevel", "")).upper(), 9),
                                    -int(a.get("startTimeUTC") or 0)))
+        if in_a_period and end < asked_at:
+            alerts = of_the_period(alerts, start, end, bool(STILL_OPEN.search(request)))
         sup_obj = sup_kind = ""
         unchecked = 0
         if sup_scope:
@@ -3338,7 +4255,7 @@ class LogsService:
             if not alerts:
                 # No alert on the Supervisor's objects is the answer to the alert half; another object's
                 # worst alert is not. The cause half is read where "파드가 계속 재시작되는 원인" reads it.
-                none = (f"{fell}VCF Operations 알림(Alerts) {kst(start, True)} ~ {kst(end, True)} KST ({how}) 시작 또는 "
+                none = (f"{not_applied}{fell}VCF Operations 알림(Alerts) {kst(start, True)} ~ {kst(end, True)} KST ({how}) 시작 또는 "
                         f"지금 진행 중, 대상 VKS·Supervisor 객체, 심각도 {scope}"
                         f"{', 이름에 ' + repr(alert) if alert else ''}: 0건. 다른 객체의 가장 심각한 알림으로 대신 "
                         "답하지 않음")
@@ -3347,14 +4264,42 @@ class LogsService:
                 # only its adapter's API failing, the vCenter scope answered with the appliance's disk alert -- L-03's
                 # wrong answer again (R678r2-4, #503 QA-1: what was not read is not "none").
                 said_product = self._incident_product(request) if nodes_now == [] else None
+                there = await self._supervisor_objects() if nodes_now == [] else None
+                vc_host = (self.config.product_hosts.get("vcenter") or "").strip()
+                if nodes_now == [] and there is not False and vc_host:
+                    # A Supervisor Operations knows (or could not be asked about) with no node and no alert: it may be
+                    # enabling, stuck or failed to enable -- and that is in vCenter's wcpsvc log, not in the appliance's
+                    # alerts (#678 R678r3-4, #850 L-04c). Which the sentence asks is not judged from its words: two
+                    # reviews of word lists ("활성화된 … 오류" is no enabling failure, "활성화가 계속 실패" is) leaked
+                    # either way (R910c, R912 x2 -- 30 of 94 new sentences), so wcpsvc's lines are read for any sentence
+                    # here and said as what they are (#850 L-04d·L-04e, admin 12-04 "문장 판정 없이 둘 다 읽기").
+                    # Read as the phrase alone over the incident's window: the sentence's other words (a topic, a name)
+                    # would turn the read into another one ("… harbor 오류" read the Supervisor service topic).
+                    # Read as an analysis (error candidates and patterns), not a plain view: wcpsvc's reconcile loop
+                    # writes INFO lines all day, and the newest 10 of them hid the "Failed to enable" line (R912 round 3
+                    # P1-1). Over the incident's window, with a sentence of its own: the asked one's words (a topic, a
+                    # name) would turn the read into another one.
+                    seen = ("Supervisor 객체를 Operations 에서 읽지 못했고" if there is None else
+                            "Supervisor 노드(KubernetesNode)도 Operations 에서 찾지 못해")
+                    lead = (f"{none}. {seen} -- 켜는 중이거나 켜기 실패면 그 기록은 vCenter wcpsvc 로그라 그 줄을 "
+                            "읽음(vCenter wcpsvc, not its alerts).")
+                    out = await self.query("wcpsvc 로그 오류", vc_host, lead=lead, window=(start, end, how),
+                                           text_terms=("wcpsvc",))
+                    if out.get("error"):
+                        # The alert half was read: a failed log search does not take it away (R912 round 3 P2-2).
+                        out["suggested_reply"] = f"{none}. {seen}. {out.get('suggested_reply', '')}"
+                    return out
+                if said_product and there is not False:
+                    # No vCenter host to read: the appliance's alerts are no Supervisor answer (L-04c) -- below.
+                    said_product = None
                 if said_product:
                     # No Supervisor alert and no Supervisor node: "vCenter Supervisor 활성화 실패 알림 원인" is asked before a
                     # Supervisor exists, and its cause is in vCenter's wcpsvc log. Ending in "로그는 읽지 않음" lost what main
                     # read (R678-3), so the product word scopes it as it did before L-03, and the first line says why.
                     out = await self.incident(request, name, alert, supervisor_scope=False)
                     if out.get("reply"):
-                        out["reply"] = (f"Supervisor 알림·노드가 없어(no Supervisor alert or node) 문장의 {said_product[0]} "
-                                        f"범위로 답함.\n\n{out['reply']}")
+                        out["reply"] = ("VCF Operations 에서 Supervisor 객체·알림·노드를 찾지 못해(no Supervisor found in "
+                                        f"Operations) 문장의 {said_product[0]} 범위로 답함.\n\n{out['reply']}")
                     return out
                 if not nodes_now:
                     # logs_query would read every host in the Supervisor's place (_supervisor_scope keeps the
@@ -3373,13 +4318,13 @@ class LogsService:
             # ask for its logs" while its logs held 42 error lines (lab
             # 2026-10-15). One question, one call: read them here.
             return await self.query(request, name, lead=(
-                f"{fell}VCF Operations 알림(Alerts) {kst(start, True)} ~ {kst(end, True)} KST ({how}), 대상 {name}, "
+                f"{not_applied}{fell}VCF Operations 알림(Alerts) {kst(start, True)} ~ {kst(end, True)} KST ({how}), 대상 {name}, "
                 # The alert filter is the scope that came up empty: "esx08 NTP 알림 로그" with only a GPU alert
                 # on esx08 read "심각도 모든 심각도(all): 0건", which hid that NTP was what was looked for (QA #55).
                 + (f"이름에 {alert!r}: 0건" if alert else f"심각도 {'/'.join(crit or []) or '모든 심각도(all)'}: 0건")
                 + f". 그래서 {name} 로그를 분석함."))
         if not alerts:
-            return ok_reply(f"{pre}VCF Operations 알림(Alerts) {kst(start, True)} ~ {kst(end, True)} KST ({how}) 시작 "
+            return ok_reply(f"{not_applied}{pre}VCF Operations 알림(Alerts) {kst(start, True)} ~ {kst(end, True)} KST ({how}) 시작 "
                             f"또는 지금 진행 중, 심각도 {scope}{', 대상 ' + name if name else ''}"
                             f"{', 대상 ' + self._node_label(nodes) if nodes else ''}"
                             f"{', 이름에 ' + repr(alert) if alert else ''}: 0건. "
@@ -3392,12 +4337,32 @@ class LogsService:
         a_start, w_start, w_end = self._alert_window(top, start)
         window_how = "알림 1시간 전부터"
         stale = str(top.get("status", "")).upper() == "ACTIVE" and now_ms() - a_start > STALE_ALERT_MS
+        # The cause of an alert is in the lines around it, so those are read whatever period was asked: reading the period instead lost the cause of
+        # an alert just before it (sentence QA of 9587c046). An alert of another time is said to be one: "esx08 어제 18시부터 9시까지 장애 원인" was
+        # answered with an alert of 1 December and the last hour's lines, the period gone without a word (159, 2026-12-25).
+        to_now = end >= asked_at
+        outside = in_a_period and not (start <= a_start < end or to_now and a_start == end)
+        beside = ""
+        if outside:
+            # Passed over for want of logs, or of a kind not picked.
+            within = [a for a in alerts if began_in(a, start, end, to_now=to_now)]
+            widened = OUTSIDE.format(kst(start, True), kst(end, True), AROUND_IT) + (
+                f"물은 기간에 시작한 알림도 {len(within)}건 있음: "
+                + "; ".join(f"{a.get('alertDefinitionName', '?')} · {ids.get(str(a.get('resourceId')), ('?',))[0] or '?'} · {kst(int(a['startTimeUTC']), True)}" for a in within[:2])
+                + ". " if within else "") + widened
+        elif in_a_period:
+            others = [a for a in alerts if not began_in(a, start, end, to_now=to_now) and str(a.get("status", "")).upper() == "ACTIVE"]
+            if others:
+                # After the alert picked, not before it: the answer opened with the one that was not explained (159, 2026-12-25).
+                last = max(others, key=lambda a: int(a.get("startTimeUTC") or 0))
+                beside = f" 그 밖에 지금 진행 중인 알림 {len(others)}건(심각도 {scope}, 최근 {last.get('alertDefinitionName', '?')}, 시작 {kst(int(last.get('startTimeUTC') or 0), True)})."
+        widened = not_applied + widened
         ops_self = bool(kind) and bool(OPS_SELF_KIND.search(kind))
         adapter = bool(kind) and bool(ADAPTER_KIND.search(kind) or ops_self) and bool(self._adapter_hosts())
         nsx_mgr = ("" if adapter or not kind or not NSX_MANAGER_KIND.search(kind) else
                    self._nsx_manager_host(obj))
         no_logs = bool(kind) and kind not in LOG_KINDS and not adapter and not nsx_mgr
-        unhosted = False
+        unhosted = all_left_out = False
         cut = ""
         read_why = ""
         sup_nodes: Optional[List[str]] = None
@@ -3424,6 +4389,8 @@ class LogsService:
         else:
             hosts = [] if no_logs else (await self._log_hosts(rid, obj, kind) if rid else
                                         ([name] if name else []))
+            all_left_out = bool(hosts) and all(map(_left_out, hosts))
+            hosts = [h for h in hosts if not _left_out(h)]
             hosts, cut = self._cap_hosts(hosts)
             if not hosts and not no_logs and (rid or name):
                 # An object with no host found (a switch whose relationships did not
@@ -3436,7 +4403,7 @@ class LogsService:
                 # A build that does not filter by adapter: the alerts past the scan were not checked, so the count
                 # is a floor and says so (L-09).
                 + (f" 이상 -- 대상을 확인한 앞 {ALERT_SCAN}건 기준, 나머지 {unchecked}건은 확인 안 함" if unchecked else "")
-                + f", 심각도 {scope})."
+                + f", 심각도 {scope})." + beside
                 + (f" 로그는 {cut}." if cut else "") + read_why)
         if skipped:
             head += (f" 더 심각·최근인 알림 {len(skipped)}건은 대상이 로그를 남기지 않는 객체라 건너뜀: "
@@ -3444,14 +4411,17 @@ class LogsService:
                                  for a in skipped[:2]) + ".")
         if sup_scope and not hosts:
             # The alert stands; the logs are not read from every host in its place.
+            head = head.replace(f"고른 것이고, 로그도 {AROUND_IT}", "고른 것임", 1)
             return ok_reply(head + "\n\n로그(Logs): Supervisor 노드 목록을 Operations 에서 "
                             + ("읽지 못해(node list unreadable)" if sup_nodes is None else
                                "찾지 못해(KubernetesNode 객체 0개)")
                             + " 로그를 읽을 호스트를 정하지 못함. 로그만 보려면 '<노드 이름> 로그에 오류 있어?' 로 "
                             "물어보세요(ask logs_query).", alert=top.get("alertId"), kind=kind)
         if no_logs:
+            head = head.replace(f"고른 것이고, 로그도 {AROUND_IT}", "고른 것임", 1)             # no logs are read
             # Worded without a negation: gemma flips "~가 아닙니다" when it copies.
-            found = (" 연결된 호스트를 Operations 관계에서 찾지 못함(no related host found)." if unhosted else "")
+            found = (" 연결된 호스트가 빼라고 한 호스트뿐임(no host left to read)." if all_left_out else
+                     " 연결된 호스트를 Operations 관계에서 찾지 못함(no related host found)." if unhosted else "")
             if kind:
                 why = (f"이 대상의 종류({kind})는 자체 로그를 남기지 않는 Operations 객체라 "
                        f"로그 분석 대상 밖(no logs of its own).{found}")
@@ -3478,10 +4448,18 @@ class LogsService:
                 # lines (10-09 on the first lab: 86,449 lines, all INFO): then
                 # what the logs say now.
                 said = "0줄" if not got.total else "원인으로 볼 줄 없음"
-                w_start, w_end, window_how = now_ms() - ALERT_LEAD_MS, now_ms(), \
-                    f"시작 시점({kst(a_start, True)}) 로그에 {said}, 알림이 계속 진행 중이라 최근 1시간"
-                got = await read(w_start, w_end)
-                stale = False                         # the answer is already "now"
+                if outside and end - start <= DAY_MS:
+                    # The period asked, not the last hour. More than a day is not read in its place: its lines are of many other things.
+                    w_start, w_end, window_how = start, min(end, now_ms()), f"시작 시점({kst(a_start, True)}) 로그에 {said}, 물은 기간"
+                    head = head.replace(AROUND_IT, IN_THE_PERIOD, 1)
+                    got = await read(w_start, w_end)
+                    stale = False                     # nor is the last hour read as well: one search more than before, inside the gateway's ten seconds
+                else:
+                    w_start, w_end, window_how = now_ms() - ALERT_LEAD_MS, now_ms(), \
+                        f"시작 시점({kst(a_start, True)}) 로그에 {said}, 알림이 계속 진행 중이라 최근 1시간"
+                    head = head.replace(AROUND_IT, "최근 1시간의 것임", 1)
+                    got = await read(w_start, w_end)
+                    stale = False                     # the answer is already "now"
             now_line = ""
             if stale:
                 # Days-old and still active: the operator also asks "is it still
@@ -3557,22 +4535,27 @@ class LogsService:
         changes = self._changes_section(change_rows, 5)
         if asked:
             changes = replace(changes, prio=1, keep=1)
-        return self._compose([head, logs_line] + ([now_line] if now_line else []), [
-            # showing: the first line counts every pattern, so a cut table says how many it shows (QA #66 E2).
-            Section(self._pattern_rows(ranked, with_host=len(hosts) > 1), 0, table=True, showing=True,
-                    shown_as=PATTERNS_SHOWN, keep=0 if asked else 1, prio=2 if asked else None),
-            Section(self._samples(ranked), 4, marked(SAMPLES_TITLE, LOG_MARK, cap), prio=6 if asked else None),
-            Section(self._loose_rows(unmatched, UNCLASSIFIED_COL, with_host=len(hosts) > 1), 1,
-                    marked(UNCLASSIFIED_TITLE, LOG_MARK, cap), table=True, limit=3, prio=3 if asked else None),
-            Section(docs, 2, marked(DOCS_TITLE, KB_MARK, cap), bullet="- ", prio=4 if asked else None),
-            Section(advice := self._advice(ranked, unmatched, 3), 3, advice_title(advice, cap), prio=5 if asked else None),
-            # Shown failure first; given up in the other order -- the topic's lines are often the alert
-            # window's own lines again, the change before them is what the alert answer lacks.
-            Section(topic_rows, 6, topic_title, bullet="- ", floor=0, rest="(외 {n}종)",
-                    prio=0 if asked else None, keep=1 if asked else 0),
-            changes,
-        ], follow=self._follow_ups(ranked, unmatched, obj, kind), kb_followup=self._kb_followup(ranked, 3),
-            alert=top.get("alertId"), window=[w_start, w_end], hosts=hosts)
+        def answer(head: str) -> Dict[str, Any]:
+            return self._compose([head, logs_line] + ([now_line] if now_line else []), [
+                # showing: the first line counts every pattern, so a cut table says how many it shows (QA #66 E2).
+                Section(self._pattern_rows(ranked, with_host=len(hosts) > 1), 0, table=True, showing=True,
+                        shown_as=PATTERNS_SHOWN, keep=0 if asked else 1, prio=2 if asked else None),
+                Section(self._samples(ranked), 4, marked(SAMPLES_TITLE, LOG_MARK, cap), prio=6 if asked else None),
+                Section(self._loose_rows(unmatched, UNCLASSIFIED_COL, with_host=len(hosts) > 1), 1,
+                        marked(UNCLASSIFIED_TITLE, LOG_MARK, cap), table=True, limit=3, prio=3 if asked else None),
+                Section(docs, 2, marked(DOCS_TITLE, KB_MARK, cap), bullet="- ", prio=4 if asked else None),
+                Section(advice := self._advice(ranked, unmatched, 3), 3, advice_title(advice, cap), prio=5 if asked else None),
+                # Shown failure first; given up in the other order -- the topic's lines are often the alert
+                # window's own lines again, the change before them is what the alert answer lacks.
+                Section(topic_rows, 6, topic_title, bullet="- ", floor=0, rest="(외 {n}종)",
+                        prio=0 if asked else None, keep=1 if asked else 0),
+                changes,
+            ], follow=self._follow_ups(ranked, unmatched, obj, kind), kb_followup=self._kb_followup(ranked, 3),
+                alert=top.get("alertId"), window=[w_start, w_end], hosts=hosts)
+        out = answer(head)
+        # Every section is at its floor and a small cap is still passed: the English beside the Korean
+        # words of the first line goes, not a fact (1059 of 1000, "어제 …" asked after midnight, 2026-12-29).
+        return answer(HEAD_ENGLISH.sub("", head)) if cap < SMALL_CAP and wire_len(out) > cap else out
 
     @staticmethod
     def _follow_ups(ranked, unmatched, obj: str, kind: str) -> List[str]:
@@ -3662,6 +4645,18 @@ class LogsService:
         # 관련 객체 비교 표가 인증 질문의 "답" 이 됐다.
         # The third entrance: with a name this answered a certification question with a table.
         request, name = fold_blank_runs(request), fold_blank_runs(name)   # #640
+        _ROWS.clear()
+        if not leftout.EXCLUDED.get():
+            hosts_out, rest = leftout.left_out(request, leftout.AROUND)
+            if hosts_out:
+                # "esx08 빼고 ks-mgmt-cl01 주변 로그 비교" compared the objects around esx08.
+                kept = "" if any(same_host(name.strip(), h) for h in hosts_out) else name
+                token = leftout.EXCLUDED.set(hosts_out)
+                try:
+                    return await self.correlate(rest, kept, depth)
+                finally:
+                    leftout.EXCLUDED.reset(token)
+        name = await self._name_or_kind(request, name)
         if asks_security_certification(request):
             return ok_reply(CERT_REPLY, query="security certification")
         name = self._name(request, name)
@@ -3674,6 +4669,9 @@ class LogsService:
         said = re.search(r"([1-3])\s*(단계|depth|레벨|level)", request or "", re.I)
         depth = int(said.group(1)) if said else max(2, int(depth or 0))
         depth = max(1, min(depth, 3))
+        unread = period_unread(request)
+        if unread is not None:
+            return unread
         start, end, how = parse_window(request, default_hours=1)
         try:
             roots, others = await self._resolve(name)
@@ -3682,7 +4680,7 @@ class LogsService:
             walk = await self._related(roots[0], depth, cap=CORRELATE_CAP)
         except LogsError as exc:
             return failed(exc.kind, exc.detail, "VCF Operations 관계(Relationships)")
-        names = [(n, k, r) for n, k, r in walk.objects if n]
+        names = [(n, k, r) for n, k, r in walk.objects if n and not _left_out(n)]
         hosts = sorted({n for n, _, _ in names})
         try:
             got = await self._lines(start, end, hosts)
@@ -3737,7 +4735,7 @@ class LogsService:
         rows = one_of_each_kind_first([t[0] for t in suspects], "종류(Kind)")
         ranked_all, unmatched_all = self._group([x for xs in per.values() for x in xs])
 
-        notes = []
+        notes = [f"{', '.join(leftout.EXCLUDED.get())} 은(는) 뺌(left out)"] if leftout.EXCLUDED.get() else []
         if walk.failures:
             notes.append(f"관계 조회 실패 {walk.failures}건, 일부 부모·자식이 빠졌을 수 있음")
         if walk.left_out:

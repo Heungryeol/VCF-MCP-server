@@ -107,6 +107,30 @@ class TestPaging(unittest.TestCase):
         self.assertEqual(page2[0], f"vm-{len(page1):02d}")   # continues
         self.assertFalse(set(page1) & set(page2))            # no repeats
 
+    def test_the_next_page_is_the_same_when_the_ledger_row_is_read(self):
+        # W-779 step 4, group fleet: what the gateway keeps of the first answer (the box's out, as a ledger row) is read by a
+        # product that started again, and "나머지 보여줘" gives the page the product alone gives.
+        import time
+        from vcenter_mcp.turn_memory import CONTEXT_BOX, ContextBox
+        alone = service()
+        asyncio.run(alone.query(request="켜져 있는데 Tools 가 안 도는 VM 있어?"))
+        expected = names_in(asyncio.run(alone.query(request="나머지 보여줘")))
+        box = ContextBox({}, read=("doc", "rest", "fleet"))
+        token = CONTEXT_BOX.set(box)
+        try:
+            first = asyncio.run(service().query(request="켜져 있는데 Tools 가 안 도는 VM 있어?"))
+        finally:
+            CONTEXT_BOX.reset(token)
+        self.assertTrue(box.out, "the first answer wrote nothing to the box")
+        seed = {target: {"ts": time.time(), "slot": slot} for target, slot in box.out.items()}
+        token = CONTEXT_BOX.set(ContextBox(seed, read=("doc", "rest", "fleet")))
+        try:
+            second = asyncio.run(service().query(request="나머지 보여줘"))      # a new service: nothing of its own
+        finally:
+            CONTEXT_BOX.reset(token)
+        self.assertEqual(names_in(second), expected)
+        self.assertEqual(names_in(second)[0], f"vm-{len(names_in(first)):02d}")
+
     def test_the_rest_word_alone_does_nothing_without_a_list(self):
         svc = service()
         out = asyncio.run(svc.query(request="나머지 보여줘"))

@@ -25,6 +25,9 @@ from brcm_mcp.handover import asks_for_issues, issues_pick, issues_with_action, 
 
 SDDC, VCS7, VCS8 = TS.SDDC, TS.VCS7, TS.VCS8
 MOUNTED = TS.MOUNTED
+# How long a read is waited for here: a product that hangs sleeps 30 s, so this ends it, and one that answers has to make it. At 0.5 s a busy
+# runner cut off reads that would have answered, and the first line named another product as not read.
+HELD = 3.0
 FINE = "인프라 상태 괜찮아?"
 TOOLS = ("ops_query", "vcenter_query", "logs_query")
 
@@ -86,7 +89,7 @@ class TestIsItFineOnOneInfrastructure(Case):
             off = self.one()
             off.ask("ops_query", "상태 괜찮아?")
         self.assertEqual(sorted(on.calls), sorted(off.calls))
-        self.assertEqual(len(on.calls), 6)
+        self.assertEqual(len(on.calls), 7)          # the password question (12-16) is the summary's too
 
     def test_nothing_open_says_all_fine_with_what_was_looked_at(self):
         lab = quiet(self.one)
@@ -110,7 +113,7 @@ class TestIsItFineOnOneInfrastructure(Case):
                               "읽지 못함); 읽은 것: Operations 진행 중 알림 0건. 아래는 읽은 것의 정리입니다."),
         )
         for how, line in cases:
-            with self.subTest(how=how), mock.patch.object(issues, "CALL_TIMEOUT", 0.5):
+            with self.subTest(how=how), mock.patch.object(issues, "CALL_TIMEOUT", HELD):
                 out = quiet(self.one, **how).ask("ops_query", "상태 괜찮아?")
                 self.assertEqual(self.first(out), line)
                 self.assertNotIn("모두 정상", out["reply"])
@@ -219,7 +222,7 @@ class TestIsItFineOnTheEstate(Case):
         self.assertEqual(out["next"], [f"{VCS7} 주요 이슈 정리해줘"])
 
     def test_operations_down_leaves_the_vcf_not_confirmed(self):
-        with mock.patch.object(issues, "CALL_TIMEOUT", 0.5):
+        with mock.patch.object(issues, "CALL_TIMEOUT", HELD):
             out = quiet(TS.Estate, ops="hang").ask("ops_query", FINE)
         self.assertIn(f"- {SDDC}: 확인 못 함 — Operations 진행 중 알림(제때 답하지 않아 읽지 못함)", out["reply"])
         self.assertTrue(out["reply"].startswith("확인하지 못한 인프라가 있어 "))
@@ -370,7 +373,7 @@ class TestTheStateOfWhat(Case):
                         off = pre_route(tool, q, {}, None, MOUNTED)
                     self.assertEqual(on, off)
         lab = TS.Estate()
-        for q, tool, head in (("스냅샷상태 어때?", "vcenter_query", "전체 18대 중 15대를 표시합니다."),
+        for q, tool, head in (("스냅샷상태 어때?", "vcenter_query", "전체 스냅샷 18개 중 15개를 표시합니다."),
                               ("vmk0 상태 어때?", "vcenter_query", "호스트 4대 VMkernel 어댑터"),
                               ("tools 설치 상태 어때?", "vcenter_query", "전체 188대 중 15대를 표시합니다."),
                               ("HA 구성 상태 어때?", "ops_query", "ks-mgmt-cl01 HA Admission Control")):
@@ -818,7 +821,7 @@ class TestTheMountedNsxIsRead(NsxCase):
         self.alarms([])
         cases = (("down", "조회가 실패해 읽지 못함"), ("hang", "제때 답하지 않아 읽지 못함"), ("other", "알람 표를 돌려주지 않음"))
         for how, why in cases:
-            with self.subTest(how=how), mock.patch.object(issues, "CALL_TIMEOUT", 0.5):
+            with self.subTest(how=how), mock.patch.object(issues, "CALL_TIMEOUT", HELD):
                 out = with_nsx(lambda: quiet(self.one), how).ask("ops_query", FINE)
                 self.assertEqual(self.first(out), f"확인하지 못한 것이 있어 정상이라고 말할 수 없습니다 — 읽지 못한 것: NSX 알람({why}); 읽은 "
                                                   "것: Operations 진행 중 알림 0건 · vCenter 트리거된 알람 0건. 아래는 읽은 것의 정리입니다.")
@@ -869,7 +872,8 @@ class TestTheMountedNsxIsRead(NsxCase):
         with mock.patch.object(issues, "MAX_CALLS", 3):
             lab = with_nsx(lambda: quiet(self.one))
             out = lab.ask("ops_query", FINE)
-        self.assertLessEqual(len(lab.calls) + len(lab.nsx_calls), 3)
+        # One call more for the password read (12-16), as for Avi's: it takes no other read's place under the limit.
+        self.assertLessEqual(len(lab.calls) + len(lab.nsx_calls), 3 + 1)
         self.assertNotIn("모두 정상", out["reply"])
         self.assertEqual(out["used"]["verdict"], statefine.UNKNOWN)
         if not lab.nsx_calls:
@@ -884,7 +888,7 @@ class TestTheVerdictIsInUsed(NsxCase):
                  (lambda: quiet(self.one, ops="down"), statefine.UNKNOWN),
                  (lambda: quiet(self.one, mounted=("vcenter", "logs")), statefine.PARTIAL))
         for make, verdict in cases:
-            with self.subTest(verdict=verdict), mock.patch.object(issues, "CALL_TIMEOUT", 0.5):
+            with self.subTest(verdict=verdict), mock.patch.object(issues, "CALL_TIMEOUT", HELD):
                 out = make().ask("ops_query", FINE)
                 self.assertEqual(out["used"]["source"], "gateway-issues")
                 self.assertEqual(out["used"]["verdict"], verdict)
@@ -962,7 +966,7 @@ class TestNsxsListAfterTheVerdict(NsxCase):
     def test_without_a_router_the_alarm_table_is_never_continued(self):
         # Twenty open alarms: NSX's memory after the verdict is a table of 20 whose first 15 the user never saw.
         self.alarms([alarm(n, "HIGH") for n in range(20)])
-        with mock.patch.object(issues, "CALL_TIMEOUT", 0.5):
+        with mock.patch.object(issues, "CALL_TIMEOUT", HELD):
             lab = with_nsx(lambda: self.one(ops="down"))       # no Operations list: "나머지" is not sent to Operations
             self.assertIn("전체 19개 중 15개를 표시합니다.", self.said(lab.ask("nsx_query", self.SEGMENTS)))
             self.assertTrue(self.first(lab.ask("ops_query", FINE)).startswith("정상이 아닌 것이 있습니다 — "))
@@ -1124,7 +1128,7 @@ class TestTheWorkloadDomainsNsxIsRead(NsxCase):
     def test_the_workload_nsx_not_read_is_never_fine(self):
         cases = (("down", "조회가 실패해 읽지 못함"), ("hang", "제때 답하지 않아 읽지 못함"), ("other", "알람 표를 돌려주지 않음"))
         for how, why in cases:
-            with self.subTest(how=how), mock.patch.object(issues, "CALL_TIMEOUT", 0.5):
+            with self.subTest(how=how), mock.patch.object(issues, "CALL_TIMEOUT", HELD):
                 out = wld_lab([], how).ask("ops_query", FINE)
                 self.assertEqual(self.first(out), f"확인하지 못한 것이 있어 정상이라고 말할 수 없습니다 — 읽지 못한 것: NSX(ks-wld01-nsx01) "
                                                   f"알람({why}); 읽은 것: Operations 진행 중 알림 0건 · vCenter({MGMT}) 트리거된 알람 0건 · "
@@ -1252,7 +1256,7 @@ class TestTheWorkloadNsxsListAfterTheVerdict(NsxCase):
     def test_without_a_router_and_no_nsx_list_seen_the_reply_names_none(self):
         from brcm_mcp import handover
         self.alarms([alarm(n, "HIGH") for n in range(20)])
-        with mock.patch.object(issues, "CALL_TIMEOUT", 0.5):
+        with mock.patch.object(issues, "CALL_TIMEOUT", HELD):
             lab = with_nsx(lambda: self.one(ops="down"))
             lab.ask("ops_query", FINE)
             out = lab.ask("nsx_query", "나머지 보여줘")

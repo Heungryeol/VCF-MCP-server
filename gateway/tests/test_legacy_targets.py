@@ -19,16 +19,21 @@ import asyncio
 import json
 import os
 import sys
+import time
 import types
 import unittest
+from copy import deepcopy
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import _checkout  # noqa: E402,F401 - this checkout's sources first (#659 G-33, R677-2)
+from _clock import still  # noqa: E402 - the clock out of two answers compared
+from _caches import forget_tool_caches  # noqa: E402 - fastmcp's tool caches kept every lab built (#1118)
 import test_incident as TI                                           # noqa: E402  (paths, demo_dryrun)
 import test_gateway as G                                             # noqa: E402  (EnvCase for the compose test)
 
-from brcm_mcp import fleet, infra, targets                           # noqa: E402
+from brcm_mcp import fleet, handover, infra, ledger, notgreen, targets                           # noqa: E402
 from brcm_mcp import targets as T                                    # noqa: E402
 
 VC_DEMO = TI.VC_DEMO
@@ -152,6 +157,7 @@ def vcenter(tag, clusters, version, broken=None, slow=0.0, probe=None, vcsa=None
         return {"vcenter": {"host": f"{tag}.rainbow.lab", "authenticated": True,
                             "appliance": {"version": version, "build": "24957454"}}}
     m.calls = calls
+    m.svc = svc
     return m
 
 
@@ -173,6 +179,10 @@ def stand_in(tool, reply, answer=None):
 def legacy(host, server=None):
     dom = fleet.Domain(instance=fleet.LEGACY_INSTANCE, name=host.split(".")[0], kind=fleet.LEGACY_KIND,
                        vcenter=fleet.Account(host, "u", "p"))
+    if getattr(server, "svc", None) is not None:
+        # As the fleet starts a copy (fleet.py: VC_TURN_MEMORY_TARGET = the domain's key): its memory is its own in the
+        # gateway's context box, not the mounted vCenter's.
+        server.svc.turns.target = dom.key
     return fleet.Target(dom, servers={"vcenter": server} if server is not None else {})
 
 
@@ -181,6 +191,7 @@ class Lab:
 
     def __init__(self, vc7=None, vc8=None, extra=(), sddc=False, vc9=None, ops=None, logs=None, nsx=None):
         from fastmcp import FastMCP
+        forget_tool_caches()  # fastmcp's tool caches kept every lab built (#1118, _caches.py)
         from brcm_mcp.handover import make_middleware
         self.vc9 = vc9 or vcenter("vc9", [("ks-mgmt-cl01", 4, "red")], "9.1.1.0")
         self.vc7 = vc7 or vcenter("vc7", [("legacy7-cl01", 3, "green")], "7.0.3.01800")
@@ -251,7 +262,7 @@ class Base(unittest.TestCase):
 class TestTheNameThatPickedTheTarget(Base):
     """The copy gets the sentence without the target's name (developer A, PR #597 comment)."""
 
-    def test_the_159_sentence_lists_kr_vcs7s_clusters(self):
+    def test_the_159_sentence_lists_ks_vcs7s_clusters(self):
         lab = Lab()
         out = lab.ask("vcenter_query", "ks-vcs7 클러스터 목록 보여줘")
         self.assertNotIn("error", out, str(out)[:300])
@@ -270,7 +281,7 @@ class TestTheNameThatPickedTheTarget(Base):
                 self.assertTrue(head(out).startswith("[대상(target): legacy/ks-vcs7] 클러스터 1개"), head(out))
                 self.assertNotIn("ks-vcs7", lab.vc7.calls[0][0].lower())
 
-    def test_kr_vcs8_hosts_still_answer_and_are_kr_vcs8s(self):
+    def test_ks_vcs8_hosts_still_answer_and_are_ks_vcs8s(self):
         lab = Lab()
         out = lab.ask("vcenter_query", "ks-vcs8 호스트 목록 보여줘")
         self.assertTrue(head(out).startswith("[대상(target): legacy/ks-vcs8] 호스트 4대"), head(out))
@@ -314,6 +325,41 @@ class TestTheNameThatPickedTheTarget(Base):
         lab = Lab(sddc=True)
         lab.ask("vcenter_query", "ks-m01 클러스터 목록 보여줘")
         self.assertEqual(lab.vc9.calls, [("ks-m01 클러스터 목록 보여줘", "")])
+
+    def test_the_default_domains_name_is_no_place_that_is_missing(self):
+        # vCenter does not know the domain's name: it says that it was not applied, and the gateway takes that out -- the whole vCenter is
+        # what was asked for. No other name's, a cluster's with the domain's at its head least of all.
+        from vcenter_mcp import vm_scope
+        self.assertEqual(fleet._PLACE_NOTE.sub("", f"전체. {vm_scope.not_applied('ks-m01', False)}"), "전체.")
+        self.assertEqual(fleet._PLACE_NOTE.sub("", f"전체. {vm_scope.not_applied('ks-m01', False, ('폴더',))}"), "전체.")
+        for q, plain in (("ks-m01 의 VM 목록", "VM 목록"), ("ks-m01 에서 꺼진 VM 목록", "꺼진 VM 목록"), ("ks-m01 도메인의 꺼진 VM", "꺼진 VM 목록"), ("ks-m01 의 꺼진 VM 몇 대야?", "꺼진 VM 몇 대야?"),
+                         ("ks-vcs9-mgmt 의 꺼진 VM", "꺼진 VM 목록"), ("ks-vcs9-mgmt.rainbow.lab 에서 메모리 16GB 이상인 VM", "메모리 16GB 이상인 VM")):
+            lab = Lab(sddc=True)
+            self.assertEqual(lab.ask("vcenter_query", q)["headline"], Lab(sddc=True).ask("vcenter_query", plain)["headline"], q)
+            self.assertEqual(asked(lab.vc9), [(q, "")])
+        # The name lifted into `name`, as models do.
+        for q, name, plain in (("ks-m01 에서 꺼진 VM 목록", "ks-m01", "꺼진 VM 목록"), ("ks-m01 의 꺼진 VM", "KS-M01", "꺼진 VM 목록"), ("ks-m01 VM 목록", "ks-m01", "VM 목록"),
+                               ("VM 목록", "ks-m01", "VM 목록"), ("ks-m01 의 VM 몇 대야?", "ks-m01", "VM 몇 대야?")):
+            lab = Lab(sddc=True)
+            self.assertEqual(lab.ask("vcenter_query", q, name=name)["headline"], Lab(sddc=True).ask("vcenter_query", plain)["headline"], q)
+            self.assertEqual(asked(lab.vc9), [(q, "")])                 # once: an answer asked for and dropped came out as "나머지"
+        self.assertIsNone(Lab(sddc=True).ask("vcenter_query", "ks-m01 VM 몇 대야?", name="ks-m01").get("error"))
+        for q, name in (("ks-m02 의 꺼진 VM 목록", "ks-m02"), ("ks-m01 전원 상태", "ks-m01"), ("ks-m01 VM 상세 정보", "ks-m01")):
+            lab = Lab(sddc=True)
+            self.assertEqual(lab.ask("vcenter_query", q, name=name)["error"], "not_found", q)
+            self.assertEqual(asked(lab.vc9), [(q, name)])               # an answer asked for and dropped would change the conversation
+        # The vCenter's own VM has the vCenter's name: "VM 상태" of it is that one's, and the whole list came (code review of 894f3e42).
+        for q in ("VM 상태 보여줘", "VM 상태", "가상머신 상태 알려줘", "켜진 VM이야?", "VM 메모리 16GB 이상이야?", "VM 메모리가 8GB 미만인가?", "켜진 VM 인지 알려줘", "꺼진 VM 인지 확인해줘"):
+            lab = Lab(sddc=True)
+            lab.ask("vcenter_query", q, name="ks-vcs9-mgmt")
+            self.assertEqual(asked(lab.vc9), [(q, "ks-vcs9-mgmt")])
+        # A cluster's note beside the domain's own name stays: only its own is taken out.
+        from brcm_mcp.handover import as_result, result_payload
+        both = {"ok": True, "headline": f"전체. {vm_scope.not_applied('ks-m01', False)} {vm_scope.not_applied('ks-m01-cl01', False)}"}
+        cleaned = fleet.without_own_name_note(as_result(both), Lab(sddc=True).targets[0])
+        self.assertEqual(result_payload(cleaned)["headline"], f"전체. {vm_scope.not_applied('ks-m01-cl01', False)}")
+        self.assertIn("'ks-m02' 은(는) 이름을 찾지 못해", Lab(sddc=True).ask("vcenter_query", "ks-m02 의 꺼진 VM 목록")["headline"])
+        self.assertIn("'ks-m01-cl01' 은(는) 이름을 찾지 못해", Lab(sddc=True).ask("vcenter_query", "ks-m01-cl01 에서 꺼진 VM 목록")["headline"])
 
 
 class TestABareNameIsTheInfrastructuresSummary(Base):
@@ -630,6 +676,64 @@ class TestLegacyUsesVcenterToolsOnly(Base):
         self.assertEqual(len(ops.calls), 1)
 
 
+class TestAVmOfOperationsTableWithALegacyName(Base):
+    """158 12-28: "VM 메모리 사용률 상위 5개" of Operations held the VM ks-vcs7 (that vCenter's appliance is a VM of VCF's), and the question Operations offered under
+    the table was refused as one about the legacy vCenter ks-vcs7."""
+    TOP5, CHIP = "VM 메모리 사용률 상위 5개", "ks-vcs7의 지난 24시간 메모리 사용률 추이는?"
+
+    def last(self, *turns, kind="VirtualMachine", word="VM", first="ks-vcs7", chip=True):
+        table = f"{word} 메모리 사용률 현재(current) 상위 2개입니다.\n\n| 이름(Name) | 현재(current) |\n|---|---|\n| {first} | 90.0 |\n| web-01 | 80.0 |"
+        box = Lab(ops={"status": "ok", "ok": True, "reply": table, "used": {"op_id": "post_suite_api_api_resources_stats_latest_query", "resourceKind": kind},
+                       "next": [f"{first}의 지난 24시간 메모리 사용률 추이는? (memory usage trend, last 24 hours)"] * chip + ["VM 메모리 사용률 지난 7일 추이는?"]})
+        for tool, request, more in turns:
+            count = len(box.ops.calls)
+            out = box.ask(tool, request, **more)
+        return out, box.ops.calls[count:]
+
+    def test_its_own_question_is_asked_of_operations(self):
+        top = ("ops_query", self.TOP5, {})
+        for turns in ((top, ("ops_query", self.CHIP, {})), (top, ("ops_query", self.CHIP, {"name": "ks-vcs7"})), (top, ("vcenter_query", self.CHIP, {})),
+                      (top, ("ops_query", self.CHIP + " (memory usage trend, last 24 hours)", {})), (top, ("ops_query", self.CHIP, {}), ("ops_query", self.CHIP, {}))):
+            out, calls = self.last(*turns)
+            self.assertEqual(calls, [(turns[-1][1], "")], turns)
+            self.assertTrue(head(out).startswith("앞 표의 VM ks-vcs7 로 읽었습니다(같은 이름의 레거시 vCenter 가 아님). VM 메모리"), head(out))
+
+    def test_anything_else_with_the_name_is_refused_as_before(self):
+        top = ("ops_query", self.TOP5, {})
+        chip = ("ops_query", self.CHIP, {})
+        for turns, how in (((chip,), {}), ((top, chip), {"first": "db-01"}), ((top, chip), {"chip": False}), ((top, chip), {"kind": "HostSystem", "word": "호스트"}),
+                           ((top, ("vcenter_query", "VM 목록", {}), chip), {}), ((top, ("vcenter_query", "호스트 목록", {}), chip), {}), ((top, ("logs_query", self.CHIP, {})), {}),
+                           ((top, ("ops_query", self.CHIP, {"name": "web-01"})), {}),
+                           *(((top, ("ops_query", q, {})), {}) for q in ("ks-vcs7의 지난 24시간 CPU 사용률 추이는?", "ks-vcs7의 지난 7일 메모리 사용률 추이는?", "ks-vcs7 메모리 사용률", "ks-vcs7 vSAN 상태", "ks-vcs7 알림 보여줘",
+                                                                         "ks-vcs7의 지난 24시간 메모리 사용률 추이는? ks-vcs8 도", "ks-vcs7 VM CPU 사용률"))):
+            out, calls = self.last(*turns, **how)
+            self.assertEqual((out.get("error"), calls), ("legacy_vcenter_only", []), (turns, how))
+        with mock.patch.dict(os.environ, {"BRCM_ROW_PICK": "off"}):
+            self.assertEqual(self.last(top, chip)[0].get("error"), "legacy_vcenter_only")
+
+
+class TestNothingLeftOfAnotherDomainsList(Base):
+    """G-70 of #1195: "나머지" after "ks-wld01 호스트 목록" had nothing left, and offered "호스트 목록 보여줘", which is the default vCenter's."""
+
+    def chips(self, *turns):
+        done = {"status": 200, "ok": True, "data": [], "redirect": "other_tool", "suggested_reply": "이어서 보여줄 내용이 없습니다.",
+                "note": "If another tool (vcenter_query) answered the previous question, call that tool ONCE", "used": {"source": "paging"}}
+        box = Lab(sddc=True, nsx=stand_in("nsx_query", "", done))
+        for q in turns:
+            out = box.ask("vcenter_query", q)
+        self.assertTrue(out["reply"].startswith("이어서 보여줄 내용이 없습니다."), out)
+        return out.get("next", [])
+
+    def test_the_chips_name_the_domain(self):
+        named = ["ks-wld01 의 VM 목록 보여줘", "ks-wld01 데이터스토어 목록 보여줘", "ks-wld01 호스트 목록 보여줘"]
+        bare = ["VM 목록 보여줘", "데이터스토어 목록 보여줘", "호스트 목록 보여줘"]
+        for turns, want in ((("ks-wld01 호스트 목록", "나머지"), named), (("ks-wld01 호스트 목록", "나머지", "나머지 보여줘"), named), (("호스트 목록", "나머지"), bare),
+                            (("ks-wld01 호스트 목록", "호스트 목록", "나머지"), bare)):
+            self.assertEqual(self.chips(*turns), want, turns)
+        with mock.patch.dict(os.environ, {"BRCM_STARTER_CHIPS": "off"}):
+            self.assertFalse(any("목록" in c for c in self.chips("ks-wld01 호스트 목록", "나머지")))
+
+
 class TestEveryEnvironment(Base):
     """A's point 3: "전체 환경 …" with no target named -- every vCenter, a section each, nothing summed."""
 
@@ -725,10 +829,12 @@ class TestEveryEnvironment(Base):
                       out["reply"])
 
     def test_a_slow_target_is_cut_off_at_the_timeout(self):
-        os.environ["BRCM_TARGETS_TIMEOUT"] = "0.5"
-        lab = Lab(vc8=vcenter("vc8", [("legacy8-cl01", 2, "green")], "8.0.3.00400", slow=3.0))
+        # 2.0s, not 0.5s: on a loaded CI runner the targets that do answer took longer than 0.5s and were cut too
+        # (run 49850290207, "2곳은 답하지 못함"). The slow target still sleeps well past the cut.
+        os.environ["BRCM_TARGETS_TIMEOUT"] = "2.0"
+        lab = Lab(vc8=vcenter("vc8", [("legacy8-cl01", 2, "green")], "8.0.3.00400", slow=8.0))
         out = lab.ask("vcenter_query", ALL_Q)
-        self.assertIn("legacy/ks-vcs8 · vSphere 8.0] 응답 없음(no answer): 0.5초 안에 답이 없음(timeout)", out["reply"])
+        self.assertIn("legacy/ks-vcs8 · vSphere 8.0] 응답 없음(no answer): 2초 안에 답이 없음(timeout)", out["reply"])
         self.assertIn("| legacy7-cl01 |", out["reply"])
 
     def test_over_the_cap_the_tables_go_and_every_target_keeps_its_line(self):
@@ -1198,7 +1304,7 @@ class TestReview705Round2(Base):
         lab.ask("vcenter_query", "ks-vcs7 VM 목록 보여줘")
         lab.ask("vcenter_query", "ks-vcs7 VM 하드웨어 버전")                 # probes both, then the copy's own list
         out = lab.ask("vcenter_query", "나머지 보여줘")
-        self.assertTrue(head(out).startswith("[대상(target): legacy/ks-vcs7] 전체 188대 중 16~30번째"), head(out))
+        self.assertTrue(head(out).startswith("[대상(target): legacy/ks-vcs7] VM 이어서: 전체 188대 중 16~30번째"), head(out))
 
     # ---- R705r2-2: a how-to is asked, and only a document answer stands
     def test_r2_2_a_how_to_answered_with_a_value_is_refused(self):
@@ -1264,7 +1370,7 @@ class TestReview705Round2(Base):
                 self.assertIn("ks-vcs7.rainbow.lab 인프라 현황", summary["reply"])     # read from the copy (side calls)
                 self.assertIn("**ks-vcs7.rainbow.lab 인프라 토폴로지**", summary["reply"])  # three more side calls, replayed past
                 out = lab.ask("vcenter_query", third)
-                self.assertTrue(head(out).startswith("[대상(target): legacy/ks-vcs7] 전체 188대 중 16~30번째"), head(out))
+                self.assertTrue(head(out).startswith("[대상(target): legacy/ks-vcs7] VM 이어서: 전체 188대 중 16~30번째"), head(out))
                 self.assertEqual(lab.nsx.calls, [])
                 self.assertEqual(lab.vc9.calls[-1:], [("ks-vcs7 VM 토폴로지 [vm-topology-only]", "ks-vcs7")]
                                  if second != "ks-vcs7 인프라 현황 보여줘" else [])
@@ -1318,7 +1424,7 @@ class TestReview705Round2(Base):
         G.call_tool(parent, "vcenter_query", {"request": "ks-vcs7 VM 토폴로지 [vm-topology-only] [default-vcenter-only]",
                                               "name": "ks-vcs7"})
         out = json.loads(G.call_tool(parent, "vcenter_query", {"request": "나머지 보여줘"}))
-        self.assertTrue(head(out).startswith("[대상(target): legacy/ks-vcs7] 전체 188대 중 16~30번째"), head(out))
+        self.assertTrue(head(out).startswith("[대상(target): legacy/ks-vcs7] VM 이어서: 전체 188대 중 16~30번째"), head(out))
         self.assertEqual(lab.vc9.calls, [("ks-vcs7 VM 토폴로지 [vm-topology-only]", "ks-vcs7")])
 
 
@@ -1358,13 +1464,13 @@ class TestReview705Round3(Base):
 
     def test_r3_1_a_question_about_its_vms_is_its_copys(self):
         # Base answered each from ks-vcs7's copy (188 VMs); 481b806 asked the default vCenter (189, its VCSA among them).
-        for q, sent, want in (("ks-vcs7 VM 몇 대야?", "VM 몇 대야?", "전체 188대 중 15대를 표시합니다."),
+        for q, sent, want in (("ks-vcs7 VM 몇 대야?", "VM 몇 대야?", "VM 188대: 켜짐 125, 꺼짐 63."),
                               ("ks-vcs7 VM 중 꺼져 있는 것", "VM 중 꺼져 있는 것", "전체 188대 중 63대가 해당합니다."),
                               ("ks-vcs7 VM 전원 상태별 개수", "VM 전원 상태별 개수", "VM 188대: 켜짐 125, 꺼짐 63."),
                               ("ks-vcs7 가상머신 전원 상태", "가상머신 전원 상태", "전체 188대 중 15대를 표시합니다."),
                               ("ks-vcs7 VM 현황", "VM 현황", "전체 188대 중 15대를 표시합니다."),
                               ("ks-vcs7 VM 상태 요약", "VM 상태 요약", "전체 188대 중 15대를 표시합니다."),
-                              ("ks-vcs7 VM 이 몇 개야", "VM 이 몇 개야", "전체 188대 중 15대를 표시합니다."),
+                              ("ks-vcs7 VM 이 몇 개야", "VM 이 몇 개야", "VM 188대: 켜짐 125, 꺼짐 63."),
                               ("VM ks-vcs7 상태", "VM 상태", "전체 188대 중 15대를 표시합니다."),
                               ("ks-vcs7 VMs powered off", "VMs powered off", "전체 188대 중 63대가 해당합니다."),
                               ("ks-vcs7 의 VM 전원 상태별 개수", "VM 전원 상태별 개수", "VM 188대: 켜짐 125, 꺼짐 63."),
@@ -1382,10 +1488,48 @@ class TestReview705Round3(Base):
                 self.assertEqual(lab.vc9.calls, [])
                 self.assertNotIn("vm_in", out.get("used") or {})
                 self.assertNotIn("확인하지 못해", head(out))
+        # The number confirmed after it is not the default vCenter's (QA r1 of #1186, P2-2).
+        for flow, said in ((("VM 몇 대야?", "ks-vcs7 VM 몇 대야?"), 'ks-vcs7 VM 188대 맞아?'), (("VM 몇 대야?", "전체 환경 VM 몇 대야?"), "맞아?")):
+            lab = self.lab159()
+            for q in flow:
+                lab.ask("vcenter_query", q)
+            for _ in range(2):                                  # asked back, and asked back again
+                out = lab.ask("vcenter_query", "총 188대 맞지?")
+                self.assertIn("이 vCenter 만의 수가 아닙니다", head(out))
+                self.assertIn(said, head(out))
+            out = lab.ask("vcenter_query", "총 몇 대야?")
+            self.assertIn("이 vCenter 만의 수가 아닙니다", head(out))
+            self.assertIn("VM 몇 대야?", head(out))
+        lab = self.lab159()
+        for q, want in (("ks-vcs7 VM 몇 대야?", "188대"), ("ks-vcs7 VM 이 188대 맞아?", "네, VM 188대입니다"), ("VM 몇 대야?", "VM 189대"),
+                        ("총 189대 맞지?", "네, VM 189대입니다")):
+            self.assertIn(want, head(lab.ask("vcenter_query", q)), q)
+        # The example asks what was counted there, and another product's answer between them changes nothing (QA r2, P3).
+        for flow, said in ((("VM 몇 대야?", "ks-vcs7 호스트 몇 대야?"), "ks-vcs7 호스트 4대 맞아?"), (("ks-vcs7 데이터스토어 몇 개야?",), "ks-vcs7 데이터스토어 4개 맞아?"),
+                           (("VM 몇 대야?", "ks-vcs7 VM 몇 대야?", None), "ks-vcs7 VM 4대 맞아?")):
+            lab = self.lab159()
+            for q in flow:
+                lab.ask(*(("vcenter_query", q) if q else ("nsx_query", "세그먼트 목록 보여줘")))
+            out = head(lab.ask("vcenter_query", "총 4대 맞지?"))
+            self.assertIn("이 vCenter 만의 수가 아닙니다", out, flow)
+            self.assertIn(said, out, flow)
+        lab = self.lab159()
+        for tool, q, want in (("vcenter_query", "VM 몇 대야?", "VM 189대"), ("nsx_query", "세그먼트 목록 보여줘", ""), ("vcenter_query", "총 189대 맞지?", "네, VM 189대입니다")):
+            self.assertIn(want, head(lab.ask(tool, q)), q)
+        # Nor is "꺼진 것만" under ks-vcs7's list the default's of that kind.
+        lab = self.lab159()
+        for q in ("리눅스 VM 목록", "ks-vcs7 리눅스 VM 목록"):
+            lab.ask("vcenter_query", q)
+        self.assertTrue(head(lab.ask("vcenter_query", "꺼진 것만 보여줘")).startswith("전체 189대 중 63대가 해당합니다."))
+        # "메모리 32GB 이상인 것만" under ks-vcs7's list is not asked of the default one (QA r1 of #1207).
+        lab = self.lab159()
+        for q in ("VM 목록", "ks-vcs7 VM 목록"):
+            lab.ask("vcenter_query", q)
+        self.assertNotIn("해당합니다", head(lab.ask("vcenter_query", "메모리 32GB 이상인 것만")))
         # A workload domain's VCSA, the same (review R705r3-1).
         lab = self.lab159(sddc=True, vc9=vcenter("vc9", [("ks-mgmt-cl01", 4, "red")], "9.1.1.0", vcsa="ks-wld01-vc01"))
         out = lab.ask("vcenter_query", "ks-wld01-vc01 VM 몇 대야?")
-        self.assertTrue(head(out).startswith("[대상(target): sddc-a/ks-wld01] 전체 188대"), head(out)[:160])
+        self.assertTrue(head(out).startswith("[대상(target): sddc-a/ks-wld01] VM 188대:"), head(out)[:160])
         self.assertEqual(asked(lab.wld), [("VM 몇 대야?", "")])
         self.assertEqual(lab.vc9.calls, [])
 
@@ -1419,7 +1563,7 @@ class TestReview705Round3(Base):
                 vm = lab.ask("vcenter_query", second, **({"name": name} if name else {}))
                 self.assertEqual(vm["used"]["vm_in"], "default")
                 out = lab.ask("vcenter_query", "나머지 보여줘")
-                self.assertTrue(head(out).startswith(self.BASE_HEAD + "전체 188대 중 16~30번째를 표시합니다."), head(out))
+                self.assertTrue(head(out).startswith(self.BASE_HEAD + "VM 이어서: 전체 188대 중 16~30번째를 표시합니다."), head(out))
                 self.assertEqual(asked(lab.vc7)[-1], ("나머지 보여줘", ""))
                 self.assertEqual(lab.nsx.calls, [])
 
@@ -1433,7 +1577,7 @@ class TestReview705Round3(Base):
         lab.ask("vcenter_query", "ks-vcs7 인프라 현황 보여줘")
         out = lab.ask("vcenter_query", "나머지 보여줘")
         # The list asked again and paged past the 16-30 the user saw (M13).
-        self.assertTrue(head(out).startswith(self.BASE_HEAD + "전체 188대 중 31~45번째를 표시합니다."), head(out))
+        self.assertTrue(head(out).startswith(self.BASE_HEAD + "VM 이어서: 전체 188대 중 31~45번째를 표시합니다."), head(out))
 
     # ---- R705r3-3: a refused how-to leaves nothing of VCF's to continue
     def test_r3_3_after_a_refused_how_to_nothing_of_vcfs_is_continued(self):
@@ -1598,11 +1742,11 @@ class TestLongInput(unittest.TestCase):
         for text in ("ks-vcs7" + " " * n + "상세", "상세" + " " * n + "x", "전체 환경" + " " * n + "x",
                      "ks-vcs7 " * (n // 8), "상태 " * (n // 3), "vCenter" + " " * n + "별",
                      "ks-vcs7 VM" + " 상세 정보" * (n // 6), "VM " * (n // 3) + "ks-vcs7 정보"):
-            began = time.perf_counter()
+            began = time.process_time()
             T.summary_only(fleet.without_target_name(t7, text)), T.asks_all(text), T.plain_question(text)
             fleet.names_target(t7, text), fleet.vm_candidate(t7, text), fleet.vm_candidate(t7, text, "ks-vcs7")
             fleet.copy_vm_candidate(t7, text), fleet.copy_vm_candidate(t7, text, "ks-vcs7"), fleet.names_an_object(t7, text)
-            self.assertLess(time.perf_counter() - began, 1.0, text[:20])
+            self.assertLess(time.process_time() - began, 1.0, text[:20])
 
 
 class TestMerge(unittest.TestCase):
@@ -1712,7 +1856,7 @@ class TestLegacyCauseIsUpgradeGuidance(Base):
                 self.assertEqual(sorted(q for q, _ in asked(lab.vc7)[-3:]),
                                  sorted([T.ALARM_QUESTION] + list(T.UPGRADE_QUESTIONS)))
 
-    def test_kr_vcs8_says_its_own_version(self):
+    def test_ks_vcs8_says_its_own_version(self):
         lab = Lab()
         self.warm(lab)
         out = lab.ask("vcenter_query", "ks-vcs8 뭐가 문제야 원인 분석해줘")
@@ -1873,12 +2017,14 @@ class TestLegacyCauseIsUpgradeGuidance(Base):
             from fastmcp import Client
             from brcm_mcp.handover import result_payload
             if name:
-                await asyncio.sleep(3)
+                await asyncio.sleep(5)
             async with Client(inner) as client:
                 return result_payload(await client.call_tool("vcenter_query", {"request": request, "name": name},
                                                              raise_on_error=False))
         lab.targets[0].servers["vcenter"] = slow
-        os.environ["BRCM_LEGACY_UPGRADE_TIMEOUT"] = "1"
+        # Three seconds, not one: on a loaded CI runner the read that is NOT slow took over a second too and the
+        # test failed on the clock, not on the code (run of #1081, 2026-12-15 -- the suite took 887 s that time).
+        os.environ["BRCM_LEGACY_UPGRADE_TIMEOUT"] = "3"
         out = lab.ask("ops_query", "ks-vcs7 의 vc7-esx11 응답없음 원인 분석")
         self.assertTrue(out["reply"].startswith(self.LEAD7.replace("vSphere 7.0", "레거시 vCenter")
                                                 + " 아래는 vCenter 가 띄운 트리거된 알람이고"), out["reply"][:200])
@@ -1996,7 +2142,7 @@ class TestLegacyCauseIsUpgradeGuidance(Base):
                 off = Lab().raw(tool, q)
                 os.environ["BRCM_LEGACY_UPGRADE"] = "on"
                 on = Lab().raw(tool, q)
-                self.assertEqual(on, off)
+                self.assertEqual(still(on), still(off))
                 self.assertNotIn("legacy_cause_upgrade", on)
 
     def test_off_is_the_refusal(self):
@@ -2039,6 +2185,172 @@ class TestLegacyCauseIsUpgradeGuidance(Base):
         self.assertEqual(outs[0], outs[1])
 
 
+class TestTheLedgersVmIsNotPutIntoAnotherSubject(Base):
+    """159, 12-23 (run 51067254959): behind the gateway the ledger tells vCenter which VM the user last saw. With the real
+    spec's VM hardware paths "물리 NIC 링크 상태 보여줘" took that VM and was `no host named 'bvx-mcp'`."""
+
+    def test_the_hosts_nics_after_a_vm(self):
+        paths = VC_DEMO.SPEC["paths"]
+        one = next(p for p in paths if p.endswith("/vm/{vm}"))
+        item = deepcopy(paths[one])
+        item["get"].update(operationId="Vm_hardware_ethernet", summary="List the hardware ethernet of the virtual machine")
+        with mock.patch.dict(paths, {f"{one}/hardware/ethernet": item}):
+            for first in ("bvx-testvm01 VM 상태 알려줘", "bvx-testvm01 VM 정보"):
+                for q, vm in (("물리 NIC 링크 상태 보여줘", None), ("이 VM 스냅샷", "bvx-testvm01"), ("NIC 보여줘", "bvx-testvm01")):
+                    ledger.reset()
+                    lab = Lab()
+                    lab.ask("vcenter_query", first)
+                    out = lab.ask("vcenter_query", q)
+                    self.assertIsNone(out.get("error"), (first, q))
+                    self.assertEqual(out.get("resolved_name"), vm, (first, q))
+        ledger.reset()
+
+
+class TestAShortQuestionGoesOnFromTheVmJustShown(Base):
+    """"IP 주소는?" after one VM's answer is that VM's (vCenter's vm_detail.short_ask), read from the ledger's follow. Any
+    other answer in between ends it: another vCenter's, another product's, an error, one of the gateway's own (S1 of the first
+    QA). With the follow off or only watched there is nothing to go on from, and it is asked as a first question."""
+
+    def talk(self, follow, *chat):
+        with mock.patch.dict(os.environ, {"BRCM_LEDGER_FOLLOW": follow} if follow else {}):
+            if not follow:
+                os.environ.pop("BRCM_LEDGER_FOLLOW", None)
+            ledger.reset()
+            self.addCleanup(ledger.reset)
+            lab = Lab()
+            for tool, q in chat:
+                out = lab.ask(tool, q)
+            return out
+
+    def test_it_goes_on(self):
+        for follow in ("", "read"):
+            for first in ("bvx-testvm01 VM 상태", "bvx-testvm01 스냅샷 있어?", "bvx-testvm01 토폴로지 보여줘"):
+                for q in ("IP 주소는?", "스냅샷은?"):
+                    out = self.talk(follow, ("vcenter_query", first), ("vcenter_query", q))
+                    self.assertEqual(out.get("resolved_name"), "bvx-testvm01", (follow, first, q))
+
+    def test_another_answer_in_between(self):
+        for tool, between in (("vcenter_query", "ks-vcs7 VM 목록 보여줘"), ("ops_query", "CPU 사용률 보여줘"), ("vcenter_query", "esx99 상태"),
+                              ("vcenter_query", "등록된 인프라 목록 보여줘"), ("ops_query", "주요 이슈 정리해줘"), ("vcenter_query", "상태 어때?"),
+                              ("vcenter_query", "호스트 목록 보여줘")):
+            out = self.talk("", ("vcenter_query", "bvx-testvm01 VM 상태"), (tool, between), ("vcenter_query", "스냅샷은?"))
+            self.assertIsNone(out.get("resolved_name"), between)
+
+    def test_with_the_follow_not_read_it_is_a_first_question(self):
+        for follow in ("off", "on", "shadow"):
+            out = self.talk(follow, ("vcenter_query", "bvx-testvm01 VM 상태"), ("vcenter_query", "스냅샷은?"))
+            self.assertIsNone(out.get("resolved_name"), follow)
+
+    def test_this_host_and_what_came_between(self):
+        # "이 호스트" is the one host just shown (vCenter's pointing.py). What another product, another vCenter or a failure said
+        # since is the gateway's to tell (turn_memory.Boundary), with the follow off as well. "이 VM" goes on as it did.
+        host, back, h8 = ("vcenter_query", "esx08 하드웨어 정보"), "no_previous_object", "esx08.rainbow.lab"
+        vm = ("vcenter_query", "bvx-testvm01 VM 정보")
+        for follow in ("", "off"):
+            for chat, q, want in (((vm, host), "이 VM 상태", "bvx-testvm01"), ((vm, host), "이 호스트 상태", h8),
+                                  ((host, ("vcenter_query", "bvx-testvm02 토폴로지 보여줘")), "이 VM 상태", "bvx-testvm02"),
+                                  ((host, ("vcenter_query", "bvx-testvm02 토폴로지 보여줘")), "이 호스트 상태", "esx10.rainbow.lab"),
+                                  ((host, ("ops_query", "esx10 CPU 사용률")), "이 호스트 상태", back),
+                                  ((host, ("ops_query", "esx08 CPU 사용률")), "이 호스트 상태", h8),
+                                  ((host, ("ops_query", "알림 보여줘")), "이 호스트 상태", h8),
+                                  ((host, ("vcenter_query", "ks-vcs7 호스트 목록 보여줘")), "이 호스트 상태", back),
+                                  ((host, ("vcenter_query", "등록된 인프라 목록 보여줘")), "이 호스트 상태", h8),
+                                  ((host, ("vcenter_query", "esx99 상태")), "이 호스트 상태", back),
+                                  ((("vcenter_query", "ks-vcs7 esx08 하드웨어 정보"),), "이 호스트 상태", back),
+                                  ((vm, ("ops_query", "esx10 CPU 사용률")), "이 VM 상태", "bvx-testvm01"),
+                                  ((vm, ("vcenter_query", "이 호스트 상태")), "이 VM 상태", "bvx-testvm01"),
+                                  # another one asked about by name, whatever is asked of it (admin's QA, third round)
+                                  ((("vcenter_query", "pg-vlan-101 쓰는 VM"), ("nsx_query", "pg-vlan-102 세그먼트 상태")), "이 네트워크 쓰는 VM", back),
+                                  ((("vcenter_query", "pg-vlan-101 쓰는 VM"), ("vcenter_query", "pg-vlan-102 상태")), "이 네트워크 쓰는 VM", back),
+                                  ((("vcenter_query", "rainbow-sr01-ds-01 데이터스토어 용량"), ("vcenter_query", "rainbow-sr02-ds-02 알람")),
+                                   "이 데이터스토어 쓰는 VM", back),
+                                  ((vm, ("vcenter_query", "mgmt-cluster VM 목록")), "이 클러스터 HA 상태", back),
+                                  ((("vcenter_query", "rainbow-sr01-ds-01 데이터스토어 용량"), ("vcenter_query", "datastore1 알람")),
+                                   "이 데이터스토어 쓰는 VM", back),
+                                  ((("vcenter_query", "esx09 상태 보여줘"),), "이 호스트에 있는 VM 목록 보여줘", "esx09.rainbow.lab")):
+                out = self.talk(follow, *chat, ("vcenter_query", q))
+                self.assertEqual(out.get("error") or out.get("resolved_name"), want, (follow, chat, q))
+
+    def test_this_host_and_a_count(self):
+        # Both read the answer before them (#1190 and #1186): neither takes the other's.
+        host = ("vcenter_query", "esx08 하드웨어 정보")
+        for chat, want in (((host, "VM 몇 대야?", "총 188대 맞지?"), "네, VM 188대입니다"), ((host, "이 호스트에 있는 VM 목록 보여줘", "총 47대 맞지?"), "무엇의 수인지"),
+                           (("VM 몇 대야?", host, "총 188대 맞지?"), "무엇의 수인지"), (("리눅스 VM 몇 대야?", "메모리 32GB 이상인 것만 이름순으로", "나머지 보여줘"), "메모리 32GB 이상인")):
+            out = self.talk("", *(q if isinstance(q, tuple) else ("vcenter_query", q) for q in chat))
+            self.assertIn(want, head(out), chat)
+        for between in ("VM 몇 대야?", "총 188대 맞지?", "호스트 4대 맞지?", "윈도우 VM 목록"):
+            out = self.talk("", host, ("vcenter_query", between), ("vcenter_query", "이 호스트 상태"))
+            self.assertEqual(out.get("resolved_name"), "esx08.rainbow.lab", between)
+
+    def test_this_host_after_a_short_question(self):
+        # A's review of #1185, P2-1. With the follow off a short question is no VM's ("호스트는?" lists every host): asked back.
+        state, back = ("vcenter_query", "bvx-testvm01 VM 상태"), "no_previous_object"
+        for short, q, want, off in (("호스트는?", "이 호스트에 있는 VM 목록", "esx09.rainbow.lab", back), ("호스트는?", "이 호스트 버전은?", "esx09.rainbow.lab", back),
+                                    ("호스트는?", "그 호스트 상태는?", "esx09.rainbow.lab", back),
+                                    ("데이터스토어는?", "이 데이터스토어 여유 공간은?", "rainbow-sr01-ds-01", back)):
+            for follow, meant in (("", want), ("off", off)):
+                out = self.talk(follow, state, ("vcenter_query", short), ("vcenter_query", q))
+                self.assertEqual(out.get("error") or out.get("resolved_name"), meant, (follow, short, q))
+
+    def test_a_vcenter_that_has_no_boundary(self):
+        # An older vcenter_mcp beside this gateway: the pointer loses what came between, the call does not fail.
+        cls = handover.backends.turn_context()[1]
+        with mock.patch.object(cls, "Boundary", None):
+            out = self.talk("", ("vcenter_query", "esx08 하드웨어 정보"), ("vcenter_query", "이 호스트 상태"))
+        self.assertEqual(out.get("resolved_name"), "esx08.rainbow.lab")
+
+    def test_what_operations_answer_shows_counts(self):
+        ops = {"ok": True, "status": 200, "headline": "CPU 최고 esx10.rainbow.lab 91%"}
+        for question, want in (("CPU 제일 바쁜 곳", "no_previous_object"),):
+            ledger.reset()
+            self.addCleanup(ledger.reset)
+            lab = Lab(ops=ops)
+            lab.ask("vcenter_query", "esx08 하드웨어 정보")
+            lab.ask("ops_query", question)
+            self.assertEqual(lab.ask("vcenter_query", "이 호스트 상태").get("error"), want)
+
+    def test_a_call_that_ends_in_an_exception(self):
+        for first, between, q, key, want in (
+                ("bvx-testvm01 VM 상태", "호스트 목록 보여줘", "스냅샷은?", "resolved_name", None),
+                ("esx08 하드웨어 정보", "esx10 CPU 사용률", "이 호스트 상태", "error", "no_previous_object")):
+            ledger.reset()
+            self.addCleanup(ledger.reset)
+            lab = Lab()
+            lab.ask("vcenter_query", first)
+            with mock.patch.object(handover.infraline, "headed", side_effect=RuntimeError("no answer")):
+                with self.assertRaises(Exception):
+                    lab.ask("vcenter_query", between)
+            self.assertEqual(lab.ask("vcenter_query", q).get(key), want, q)
+
+    def test_a_question_the_gateway_asks_itself(self):
+        # A sentence that came to another tool is handed to vCenter in a box of its own: it reads the VM too, and what
+        # vCenter answered there is the answer's only when the user got vCenter's.
+        var, box_of = handover.backends.turn_context()
+        outer = box_of(read=("object",))
+        outer.last_vm = ("", "bvx-testvm01")
+        token = var.set(outer)
+        self.addCleanup(var.reset, token)
+        with handover.follow_call("vcenter_query"):
+            self.assertEqual(var.get().last_vm, ("", "bvx-testvm01"))
+            var.get().one_vm = ("", "bvx-testvm02")
+            var.get().answered.add("legacy/ks-vcs7")
+        with handover.follow_call("vcenter_query"):
+            pass                                                    # a look-up that is no answer
+        with handover.follow_call("ops_query"):
+            var.get().one_vm = ("", "x")
+        self.assertEqual(handover.vm_shown(outer, "vcenter"), ("", "bvx-testvm02"))
+        self.assertEqual(outer.answered, {"legacy/ks-vcs7"})
+        for answered_by in (None, "ops"):
+            self.assertIsNone(handover.vm_shown(outer, answered_by), answered_by)
+        self.assertIsNone(handover.vm_shown(None, "vcenter"))
+
+    def test_the_vm_of_a_legacy_vcenter_is_not_looked_for_in_the_default_one(self):
+        legacy_vm = ("vcenter_query", "ks-vcs7 bvx-testvm01 VM 정보")
+        for chat in ((legacy_vm,), (("vcenter_query", "bvx-testvm01 VM 상태"), legacy_vm)):        # the same name in both, too
+            out = self.talk("", *chat, ("vcenter_query", "스냅샷은?"))
+            self.assertIsNone(out.get("resolved_name"), chat)
+
+
 class TestComposeWiresIt(G.EnvCase):
     """server.compose installs the gate, the fan-out and the router with the fleet's targets."""
 
@@ -2066,6 +2378,179 @@ class TestComposeWiresIt(G.EnvCase):
         self.assertTrue(text.startswith("ks-vcs7(레거시 vCenter)은 vCenter 정보만 연결돼 있어 원인 분석은 일부만 가능합니다. "
                                         "아래는 vCenter 가 띄운 트리거된 알람이고, 원인을 단정하지 않습니다."), text[:300])
         self.assertIn("- ks-vcs7 트리거된 알람 보여줘", text)
+
+
+class TestWhyItIsRed(Base):
+    """#1144: "red 는 왜그런거야?" right after an answer with one RED object is about that object (notgreen.py)."""
+
+    RUN = ("상태 주의(not GREEN): vSAN 클러스터 vSAN Cluster (ks-mgmt-cl01) -- RED; 호스트 esx11.rainbow.lab -- ORANGE; "
+           "vCenter ks-vcs9-mgmt.rainbow.lab -- ORANGE. 읽은 객체 중 GREEN 25개.")
+    LIST = ("상태 주의(not GREEN)\n- RED: vSAN 클러스터 vSAN Cluster (ks-mgmt-cl01)\n- ORANGE: 호스트 esx11.rainbow.lab\n"
+            "- ORANGE: vCenter ks-vcs9-mgmt.rainbow.lab\n\n읽은 객체 중 GREEN 25개.")
+    STATUS = {"ok": True, "status": 200, "reply": f"플릿 구성도\n\n{RUN}"}
+    WHY = "'vSAN Cluster (ks-mgmt-cl01)' 이 왜 RED 상태야?"
+
+    def setUp(self):
+        super().setUp()
+        ledger.reset()
+        self.addCleanup(ledger.reset)
+
+    def after_the_list(self, tool, q, later=0, between=None, **more):
+        """What Operations was asked for `q`, and the answer."""
+        ledger.reset()
+        lab, real = Lab(ops=self.STATUS), time.monotonic
+        lab.ask("ops_query", "플릿 구성도 보여줘")
+        if between:
+            lab.ask(*between)
+        lab.ops.calls.clear()
+        with mock.patch.object(handover.time, "monotonic", lambda: real() + later):
+            out = lab.ask(tool, q, **more)
+        return [c[0] for c in lab.ops.calls], out
+
+    def test_the_red_of_the_answer_before(self):
+        for tool in ("vcenter_query", "ops_query", "logs_query"):
+            self.assertEqual(self.after_the_list(tool, "red 는 왜그런거야?")[0], [self.WHY], tool)
+        # The arguments of the call stay behind: they are not Operations'.
+        for more in ({"limit": 5, "top": 3, "sort": "name", "select": "name"}, {"name": ""}):
+            asked_, out = self.after_the_list("vcenter_query", "red 는 왜그런거야?", **more)
+            self.assertEqual((asked_, out.get("error")), ([self.WHY], None), more)
+
+    def test_only_right_after_it(self):
+        self.assertEqual(self.after_the_list("vcenter_query", "red 는 왜그런거야?", later=14 * 60)[0], [self.WHY])
+        for how in ({"later": 16 * 60}, {"between": ("vcenter_query", "호스트 목록 보여줘")}, {"name": "ks-mgmt-cl01"}):
+            self.assertNotIn(self.WHY, self.after_the_list("vcenter_query", "red 는 왜그런거야?", **how)[0], how)
+        with mock.patch.dict(os.environ, {"BRCM_NOT_GREEN": "off"}):
+            self.assertEqual(self.after_the_list("vcenter_query", "red 는 왜그런거야?")[0], [])
+        self.assertEqual(Lab(ops=self.STATUS).ask("vcenter_query", "red 는 왜그런거야?").get("error"), "no_match")
+
+    def test_several_are_asked_back(self):
+        asked_, out = self.after_the_list("vcenter_query", "orange 는 왜 그런거야?")
+        self.assertEqual((asked_, out["used"]["source"]), ([], notgreen.ASK_SOURCE))
+        self.assertIn("ORANGE 로 보인 대상은 호스트 esx11.rainbow.lab, vCenter ks-vcs9-mgmt.rainbow.lab입니다. 어느 것의", out["reply"])
+        self.assertEqual(out["next"][0], "'esx11.rainbow.lab' 이 왜 ORANGE 상태야?")
+
+    def test_the_sentences(self):
+        for text in (self.RUN, self.LIST):
+            shown = notgreen.read({"ok": True, "reply": text})
+            self.assertEqual([c for c, _ in shown.colours], ["RED", "ORANGE", "ORANGE"])
+            for q in ("red 는 왜그런거야?", "RED는 왜 그래?", "빨간색은 왜 그런 거야?", "왜 RED야?", "레드인 이유가 뭐야?", "red 원인이 뭐야", "why is it red?", "그럼 RED 상태는 왜 그런거야?",
+                      "red 는 왜?", "red는 왜?", "RED 왜?", "빨간 건 왜?", "빨간 건 왜 그래?", "3) red 는 왜 그래?", "2. RED 왜?"):
+                self.assertEqual(notgreen.follow(q, "", shown).request, self.WHY, q)
+            for q in ("yellow 는 왜 그런거야?", "red 말고 다른 건 왜 그래?", "red 알람 보여줘", "esx11 은 왜 red 야?", "어제 red 는 왜 그랬어?", "red 가 아닌 이유가 뭐야?", "red 는 뭐야?", "왜 그런거야?",
+                      "red 로 바뀌면 어떻게 돼?", "red 는 왜 그런거야? 해결 방법도",
+                      "빨간 불은 왜?", "red hat 은 왜?", "red 는 왜 아니야?", "red 가 왜 없어?", "왜?", "vSAN 은 왜?"):
+                self.assertIsNone(notgreen.follow(q, "", shown), q)
+
+    def test_a_name_that_is_the_colour_or_the_sentence(self):
+        shown = notgreen.read({"reply": self.RUN})
+        for name in ("red", "RED", "빨간색", "red 는 왜그런거야?"):
+            self.assertEqual(notgreen.follow("red 는 왜그런거야?", name, shown).request, self.WHY, name)
+            self.assertEqual(self.after_the_list("vcenter_query", "red 는 왜그런거야?", name=name)[0], [self.WHY], name)
+        self.assertIsNone(notgreen.follow("red 는 왜그런거야?", "esx08", shown))
+
+    def test_operations_reads_the_name_it_is_asked_with(self):
+        # Operations' own reading of whom a colour question is about: a word that is not shaped like a name only in quotes.
+        from product_mcp.tools import ToolService
+        svc = ToolService.__new__(ToolService)
+        for kind, name in (("데이터스토어", "vsanDatastore"), ("클러스터", "mgmt-cluster"), ("호스트", "esx11.rainbow.lab"), ("클러스터", "ks-mgmt-cl01"),
+                           ("vSAN 클러스터", "vSAN Cluster (ks-mgmt-cl01)")):
+            shown = notgreen.read({"reply": f"상태 주의(not GREEN): {kind} {name} -- RED. 읽은 객체 중 GREEN 2개."})
+            asked_ = notgreen.follow("red 는 왜그런거야?", "", shown).request
+            self.assertTrue(svc._asks_health_reason(asked_), asked_)
+            self.assertEqual(svc._health_reason_target(asked_, ""), ("name", name), asked_)
+        self.assertNotEqual(svc._health_reason_target("vsanDatastore 이 왜 RED 상태야?", ""), ("name", "vsanDatastore"))
+
+    def test_every_kind_operations_writes_before_a_name(self):
+        from product_mcp import topology
+        from brcm_mcp import backends
+        self.assertEqual(set(backends.ops_kind_words()), {*topology.KIND_WORD.values(), "단독 호스트"})
+        for kind in backends.ops_kind_words():
+            shown = notgreen.read({"reply": f"상태 주의(not GREEN): {kind} ks-x01 -- RED. 읽은 객체 중 GREEN 2개."})
+            self.assertEqual(notgreen.follow("red 는 왜 그래?", "", shown).request, "'ks-x01' 이 왜 RED 상태야?", kind)
+
+    def test_the_list_under_an_item(self):
+        # infrafleet._status_items: Operations' relation answer has the objects one step in, and its next item is not one of them.
+        shown = notgreen.read({"reply": "- 상태 주의(not GREEN)\n  - RED: 호스트 esx10.rainbow.lab\n  - ORANGE: vCenter ks-vcs9-mgmt\n- 자식 클러스터 외 3개\n- 읽은 객체 중 GREEN 25개."})
+        self.assertEqual((shown.colours, shown.folded), ([("RED", "호스트 esx10.rainbow.lab"), ("ORANGE", "vCenter ks-vcs9-mgmt")], False))
+        # As 159 writes it (#1199).
+        two = notgreen.read({"reply": "상태 주의(not GREEN)\n- RED: 호스트 esx10.rainbow.lab\n- RED: vSAN 클러스터 vSAN Cluster(ks-mgmt-cl01)\n\n읽은 객체 중 GREEN 25개."})
+        self.assertEqual(notgreen.follow("red 는 왜?", "", two).ask["next"], ["'esx10.rainbow.lab' 이 왜 RED 상태야?", "'vSAN Cluster(ks-mgmt-cl01)' 이 왜 RED 상태야?"])
+
+    def test_objects_left_out_of_the_list(self):
+        folded = notgreen.read({"reply": "상태 주의(not GREEN): 호스트 esx11 -- RED 외 3개. 읽은 객체 중 GREEN 2개."})
+        self.assertIn("줄인 대상 중에 더 있을 수 있습니다", notgreen.follow("red 는 왜 그래?", "", folded).ask["reply"])
+        milder = notgreen.read({"reply": "상태 주의(not GREEN): 호스트 esx11 -- RED; 호스트 esx08 -- YELLOW 외 3개."})
+        self.assertEqual(notgreen.follow("red 는 왜 그래?", "", milder).request, "'esx11' 이 왜 RED 상태야?")
+        for none in ({"reply": "상태 주의(not GREEN): 없음(none) -- 그림의 객체가 모두 GREEN."}, {"reply": "VM 188대"}, {"error": "x", "reply": self.RUN}, None):
+            self.assertIsNone(notgreen.read(none))
+
+class TestAVCenterSaidByItsVersion(Base):
+    """"8.0 vCenter 에 VM 몇 대 있어" (159 sweep, 12-29) was the 9.x vCenter's VMs: nothing read the version as the choice of a vCenter."""
+
+    def test_the_one_of_that_version_is_asked(self):
+        for q, want, sent in (("8.0 vCenter 에 VM 몇 대 있어", "vc8", "VM 몇 대 있어"), ("7.0 vCenter 호스트 몇 대", "vc7", "호스트 몇 대"),
+                              ("vcenter 8 클러스터 목록", "vc8", "클러스터 목록"), ("vCenter 8.0 의 데이터스토어 목록 보여줘", "vc8", "데이터스토어 목록 보여줘"),
+                              ("8.0 vCenter에 있는 VM 목록", "vc8", "VM 목록"), ("7.x vCenter VM 목록", "vc7", "VM 목록"), ("8버전 vCenter 호스트 목록", "vc8", "호스트 목록")):
+            lab = Lab()
+            lab.ask("vcenter_query", q)
+            self.assertEqual({k: asked(getattr(lab, k)) for k in ("vc9", "vc8", "vc7")},
+                             {k: [(sent, "")] if k == want else [] for k in ("vc9", "vc8", "vc7")}, q)
+
+    def test_the_rest_goes_on_there(self):
+        lab = Lab()
+        lab.ask("vcenter_query", "8.0 vCenter VM 목록")
+        lab.ask("vcenter_query", "나머지 보여줘")
+        self.assertEqual((len(asked(lab.vc8)), asked(lab.vc9)), (2, []))
+
+    def test_what_may_be_another_thing_is_only_told_whose_it_is(self):
+        for q, name in (("vSphere 8.0 VM 목록", "8.0 vCenter 는 ks-vcs8 이니"), ("8.0 호스트 목록", "8.0 vCenter 는 ks-vcs8 이니"),
+                        ("vSphere 7 데이터스토어 용량", "7.x vCenter 는 ks-vcs7 이니"), ("레거시 vCenter VM 몇 대", "레거시 vCenter 는 ks-vcs7, ks-vcs8 이니")):
+            lab = Lab()
+            out = lab.ask("vcenter_query", q)
+            self.assertEqual((asked(lab.vc9), asked(lab.vc8), asked(lab.vc7)), ([(q, "")], [], []), q)
+            self.assertIn(name, head(out), q)
+            self.assertIn("의 값입니다", head(out), q)
+
+    def test_a_version_not_read_or_of_two_is_not_chosen(self):
+        lab = Lab(vc7=vcenter("vc7", [("c", 1, "green")], "7.0.3", broken=RuntimeError("down")))
+        self.assertIn("ks-vcs8 이니", head(lab.ask("vcenter_query", "8.0 vCenter VM 목록")))
+        self.assertEqual(asked(lab.vc8), [])
+        infra._RELEASES.clear()
+        lab = Lab(vc7=vcenter("vc7", [("c", 1, "green")], "8.0.2"))
+        self.assertIn("ks-vcs7, ks-vcs8 이니", head(lab.ask("vcenter_query", "8.0 vCenter VM 목록")))
+        self.assertEqual((asked(lab.vc8), asked(lab.vc7)), ([], []))
+
+    def test_one_legacy_vcenter_is_the_legacy_one(self):
+        lab = Lab()
+        with mock.patch.object(T, "_TARGETS", lab.targets[1:]), mock.patch.object(infra, "_TARGETS", lab.targets[1:]):
+            lab.ask("vcenter_query", "레거시 vCenter VM 몇 대")
+        self.assertEqual((asked(lab.vc9), asked(lab.vc8)), ([], [("VM 몇 대", "")]))
+
+    def test_any_other_sentence_is_not_this(self):
+        for q in ("vSphere 8 업그레이드", "vSphere 8 업그레이드 방법", "8.0 에서 9.0 으로", "vCenter 8.0 에서 9.0 으로 올리는 방법", "8.0 vCenter 업그레이드 방법",
+                  "8.0 vCenter 지원 종료일", "8.0 vCenter 말고 VM 목록", "8.0 vCenter 빼고 VM 몇 대", "8.0 vCenter VM 목록 어제", "8.0 vCenter 에 VM 추가 방법",
+                  "8.0 vCenter 에도 VM 있어?", "8.0 vCenter 와 7.0 vCenter VM 몇 대", "8.0 vCenter 가 아닌 VM 목록", "8.0 vCenter VM 목록 이력", "vSphere 8.0 새 기능",
+                  "vCenter 8 환경 보여줘", "vCenter 8 VM 최대 개수", "vCenter VM 8개 목록", "ESXi 8.0 호스트 목록", "ks-vcs7 8.0 vCenter VM 몇 대", "VM 몇 대", "vCenter 버전",
+                  "8.0 vCenter 알람 보여줘", "전체 환경 VM 몇 대", "나머지 보여줘", "", " " * 100000, "8.0 " * 20000):
+            self.assertIsNone(infra.vcenter_by_version(q), q[:60])
+
+    def test_a_version_no_vcenter_has_and_the_mounted_ones_are_as_before(self):
+        for q in ("9.1 vCenter VM 몇 대", "6.7 vCenter VM 몇 대"):
+            lab = Lab()
+            out = lab.ask("vcenter_query", q)
+            self.assertEqual((asked(lab.vc9), asked(lab.vc8), asked(lab.vc7)), ([(q, "")], [], []), q)
+            self.assertNotIn("의 값입니다", head(out), q)
+
+    def test_the_accounts_of_an_operations_node_are_operations(self):
+        for tool in ("ops_query", "vcenter_query"):
+            for q in ("ks-ops root 비밀번호 만료일", "ks-ops.rainbow.lab root 비밀번호 만료 언제야", "ks-ops의 root 비밀번호 만료일"):
+                lab = Lab()
+                lab.ask(tool, q)
+                self.assertEqual((lab.ops.calls, lab.nsx.calls), ([(q, "")], []), (tool, q))
+        for q in ("root 비밀번호 만료일", "ks-nsx9-edge-01 root 비밀번호 만료일", "ks-ops NSX root 비밀번호 만료일", "admin 계정 비밀번호 정책", "topspin-01 root 비밀번호 만료일"):
+            lab = Lab()
+            lab.ask("ops_query", q)
+            self.assertEqual((lab.ops.calls, len(lab.nsx.calls)), ([], 1), q)
 
 
 if __name__ == "__main__":

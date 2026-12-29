@@ -625,7 +625,7 @@ class VksCertificates:
         if dated:
             first = dated[0]
             head = (f"VKS·Supervisor 인증서 {len(shown)}개{f'({picked}, 전체 {len(every)}개 중)' if picked else ''}"
-                    f" — 가장 빠른 만료 {first['대상']} {first['만료(KST)']} ({first['_d']}일). ")
+                    f" — 가장 빠른 만료 {first['대상']} {first['만료(KST)']} ({'1일 미만' if first['_d'] == 0 else str(first['_d']) + '일'}). ")
             if soon or notice:
                 parts = ([f"{w}일 안 만료·만료됨 {soon}개"] if soon else []) + ([f"{w}~{n}일 {notice}개"] if notice else [])
                 head += " · ".join(parts) + "."

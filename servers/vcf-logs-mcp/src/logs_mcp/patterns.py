@@ -559,6 +559,11 @@ def _template(text: str) -> str:
     return t
 
 
+# Bundles in kb/ that explain no log line. The vSphere 9.0 books (#1194) are how-to pages, and two words shared with a title were
+# enough: "Failed to allocate memory for the session cache" was offered "Allocate Memory Resources to a Virtual Machine".
+_NOT_FOR_LOG_LINES = ("addon-vsphere90-manuals-",)
+
+
 class DocSearch:
     """Related documents for a pattern, from the same KB bundles the products use.
 
@@ -601,7 +606,7 @@ class DocSearch:
                 for fn in sorted(os.listdir(d)):
                     # Absolute: a relative LOGS_DOCS_SOURCE made every link dangle.
                     src, dst = os.path.abspath(os.path.join(d, fn)), os.path.join(merged, fn)
-                    if fn.startswith(".") or not os.path.isfile(src) or os.path.lexists(dst):
+                    if fn.startswith((".", *_NOT_FOR_LOG_LINES)) or not os.path.isfile(src) or os.path.lexists(dst):
                         continue
                     os.symlink(src, dst)
         except OSError as exc:

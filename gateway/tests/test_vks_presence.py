@@ -147,9 +147,83 @@ class TestTheMerge(unittest.TestCase):
             self.assertIn("VCF Operations(ks-ops-A)", P.merge(OPS_NONE, bare, "SupervisorCluster")["suggested_reply"])
         self.assertIn("연결된 vCenter에도 Supervisor 가 없습니다", said)
 
+    def test_a_vcenter_that_could_not_read_its_list_is_said_not_silent(self):
+        # #852 G-27 (R582-6): a read-only account's 403 turned the check off without a word.
+        from brcm_mcp import vkspresence as P
+        vc403 = {"error": "query_failed", "detail": "summaries HTTP 403",
+                 "suggested_reply": "Supervisor 목록을 읽지 못했습니다(HTTP 403).", "used": {"source": "vks certificates"}}
+        out = P.merge(OPS_NONE, vc403, "SupervisorCluster/GuestCluster")
+        said = out["suggested_reply"]
+        self.assertTrue(said.startswith(OPS_NONE["suggested_reply"]), said)      # Operations' answer stands, first
+        self.assertIn("vCenter(ks-vc-env)의 Supervisor 목록도 읽어 보았지만 읽지 못해 함께 확인하지 못했습니다(HTTP 403 -- "
+                      "연결 계정에 Supervisor 목록(Namespace Management) 읽기 권한이 없을 수 있습니다)", said)
+        self.assertNotIn("Supervisor 가 없습니다", said)                        # not a fact about Supervisors
+        # The answer's own host first (the fleet router writes the domain it asked).
+        self.assertIn("vCenter(ks-wld01-vc)의", P.merge(OPS_NONE, dict(vc403, vcenter="ks-wld01-vc"), "KubernetesPod")["suggested_reply"])
+
+        def why(**vc):
+            return P.merge(OPS_NONE, dict({"error": "query_failed", "used": {"source": "vks certificates"}}, **vc),
+                           "SupervisorCluster/GuestCluster")["suggested_reply"]
+        # R907-P2-1: only the list's 403 is a permission hint; 401 and a sign-in failure are authentication.
+        self.assertIn("(HTTP 503)", P.merge(OPS_NONE, VC_FAILED, "SupervisorCluster/GuestCluster")["suggested_reply"])
+        said = why(detail="summaries HTTP 401", suggested_reply="Supervisor 목록을 읽지 못했습니다(HTTP 401).")
+        self.assertIn("HTTP 401 -- vCenter 가 연결 계정의 인증을 받아들이지 않았습니다", said)
+        self.assertNotIn("권한", said)
+        said = why(detail="LoginFailed: vCenter login failed for ks-vc01.lab -- /api/session: HTTP 401",
+                   suggested_reply="Supervisor 목록을 vCenter 에서 읽지 못했습니다(LoginFailed).")
+        self.assertIn("(vCenter 로그인 실패 -- 연결 계정·비밀번호를 확인하세요)", said)
+        self.assertNotIn("HTTP 401", said)
+        # R907r2: a sign-in that never reached vCenter, or a vCenter restarting, is not the account's.
+        said = why(detail="LoginFailed: vCenter login failed for ks-vc01.lab -- ConnectError: All connection attempts failed",
+                   suggested_reply="Supervisor 목록을 vCenter 에서 읽지 못했습니다(LoginFailed).")
+        self.assertIn("(vCenter 로그인 실패: ConnectError)", said)
+        self.assertNotIn("비밀번호", said)
+        said = why(detail="LoginFailed: vCenter login failed for ks-vc01.lab -- /api/session: HTTP 503",
+                   suggested_reply="Supervisor 목록을 vCenter 에서 읽지 못했습니다(LoginFailed).")
+        self.assertIn("(vCenter 로그인 실패: HTTP 503)", said)
+        # R907-P3: the older session path's refusal and a 403 sign-in are the account's too; a 200 with no session is
+        # neither the account nor the network.
+        for tail in ("/rest/com/vmware/cis/session: HTTP 401", "/api/session: HTTP 403",
+                     "/rest/com/vmware/cis/session: HTTP 403"):
+            with self.subTest(tail):
+                said = why(detail=f"LoginFailed: vCenter login failed for ks-vc01.lab -- {tail}",
+                           suggested_reply="Supervisor 목록을 vCenter 에서 읽지 못했습니다(LoginFailed).")
+                self.assertIn("(vCenter 로그인 실패 -- 연결 계정·비밀번호를 확인하세요)", said)
+                self.assertNotIn("연결 안 됨", said)
+        said = why(detail="LoginFailed: vCenter login failed for ks-vc01.lab -- /rest/com/vmware/cis/session: no session id "
+                          "in response", suggested_reply="Supervisor 목록을 vCenter 에서 읽지 못했습니다(LoginFailed).")
+        self.assertIn("(vCenter 로그인 응답에 세션이 없음(no session id))", said)
+        self.assertNotIn("비밀번호", said)
+        self.assertNotIn("연결 안 됨", said)
+        # The product tries both session paths, so a vCenter restarting ends on the older path's code (R909-P3-1): the
+        # code is said, not "연결 안 됨", and never the account.
+        for tail, code in (("/rest/com/vmware/cis/session: HTTP 503", "HTTP 503"),
+                           ("/rest/com/vmware/cis/session: HTTP 500", "HTTP 500"),
+                           ("/rest/com/vmware/cis/session: HTTP 404", "HTTP 404")):
+            with self.subTest(tail):
+                said = why(detail=f"LoginFailed: vCenter login failed for ks-vc01.lab -- {tail}",
+                           suggested_reply="Supervisor 목록을 vCenter 에서 읽지 못했습니다(LoginFailed).")
+                self.assertIn(f"(vCenter 로그인 실패: {code})", said)
+                self.assertNotIn("비밀번호", said)
+                self.assertNotIn("연결 안 됨", said)
+        # Parentheses inside the product's cause do not cut the cause short.
+        said = why(detail="LoginFailed: vCenter login failed for ks-vc01.lab -- ConnectTimeout: timed out (connect (10s))",
+                   suggested_reply="Supervisor 목록을 vCenter 에서 읽지 못했습니다(LoginFailed).")
+        self.assertIn("(vCenter 로그인 실패: ConnectTimeout)", said)
+        # R907-P3: 404 says the version, and the product's own cause is kept.
+        self.assertIn("8.0 U1 이전", why(detail="summaries HTTP 404", suggested_reply="Supervisor 목록을 읽지 못했습니다(HTTP 404)."))
+        self.assertIn("(ConnectError)", why(detail="ConnectError: refused",
+                                            suggested_reply="Supervisor 목록을 vCenter 에서 읽지 못했습니다(ConnectError)."))
+        self.assertIn("(응답 모양이 예상과 다름)", why(detail="summaries: unexpected body",
+                                                  suggested_reply="Supervisor 목록 응답의 모양이 예상과 달라 읽지 못했습니다."))
+        # Another tool's failure, or another error code, is not this list's (R907-P2-2).
+        self.assertIsNone(P.merge(OPS_NONE, {"error": "query_failed", "suggested_reply": "VM 목록 실패"}, "KubernetesPod"))
+        self.assertIsNone(P.merge(OPS_NONE, {"error": "not_available_yet", "suggested_reply": "Supervisor 목록은 준비 중"},
+                                  "KubernetesPod"))
+
     def test_a_vcenter_that_could_not_tell_changes_nothing(self):
         from brcm_mcp import vkspresence as P
-        for vc in (VC_FAILED, {"ok": True, "reply": "VM 목록"}, {"ok": True, "supervisor_count": True},
+        for vc in ({"ok": True, "reply": "VM 목록"}, {"ok": True, "supervisor_count": True},
                    {"ok": True, "supervisor_count": "0"}, {"ok": True, "supervisor_count": -1}, None, "text"):
             with self.subTest(vc=vc):
                 self.assertIsNone(P.merge(OPS_NONE, vc, "SupervisorCluster/GuestCluster"))
@@ -231,6 +305,8 @@ class TestThroughTheGateway(unittest.TestCase):
                 text = call_tool(self.build(**kw), "ops_query", {"request": "Supervisor 전체 상태"})
                 self.assertIn("없다고 판단하지 않음", text)
                 self.assertNotIn("에도 Supervisor 가 없습니다", text)
+                # A list vCenter answered it could not read is said (#852 G-27); a raised call or no vCenter says nothing.
+                self.assertEqual("함께 확인하지 못했습니다" in text, kw.get("vc") is VC_FAILED, text)
         with mock.patch.dict(os.environ, {"BRCM_VKS_PRESENCE_TIMEOUT": "1"}):
             text = call_tool(self.build(slow=3.0), "ops_query", {"request": "Supervisor 전체 상태"})
         self.assertIn("없다고 판단하지 않음", text)
@@ -347,6 +423,10 @@ class TestInAFleet(unittest.TestCase):
         async def vcenter_query(request: str, name: str = "") -> dict:
             self.seen.append((label, request))
             if P.PRESENCE_MARK in request:
+                if supervisors == "403":
+                    # vks_certs._fail: no host in a failure (R907-P1).
+                    return {"error": "query_failed", "detail": "summaries HTTP 403",
+                            "suggested_reply": "Supervisor 목록을 읽지 못했습니다(HTTP 403).", "used": {"source": "vks certificates"}}
                 return dict(VC_TWO if supervisors else VC_NONE, vcenter=label)
             pages["n"] += 1
             return {"status": "ok", "ok": True, "reply": f"{label} 답 {pages['n']}"}
@@ -444,6 +524,16 @@ class TestTheDomainTheSentenceNames(unittest.TestCase):
                 self.assertIn("vCenter(ks-wld01)에는 Supervisor 가 2개 있습니다", text)
                 self.assertNotIn("vCenter(primary)", text)
                 self.assertEqual(self.seen, [("ks-wld01", P.PRESENCE_REQUEST)])
+
+    def test_a_named_domain_that_could_not_read_its_list_is_named_itself(self):
+        # R907-P1: the failure named the default vCenter (VC_HOST) and its account's permission while ks-wld01 was asked.
+        with mock.patch.dict(os.environ, {"VC_HOST": "ks-vc-env"}):
+            for q, args in (("ks-wld01-vc 에 Supervisor 있어?", {}), ("Supervisor 있어?", {"name": "ks-wld01"})):
+                with self.subTest(q=q):
+                    parent = self.build("ks-wld01", "ks-wld02", supervisors="403")
+                    text = call_tool(parent, "ops_query", dict(args, request=q))
+                    self.assertIn("vCenter(ks-wld01-vc.lab.test)의 Supervisor 목록도 읽어 보았지만", text)
+                    self.assertNotIn("ks-vc-env", text)
 
     def test_none_there_names_the_vcenters_that_were_not_checked(self):
         parent = self.build("ks-wld01", "ks-wld02", supervisors=0)

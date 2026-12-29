@@ -223,6 +223,10 @@ class TestNamedObjectZeroAlerts(unittest.TestCase):
         self.assertTrue(first.startswith("'esx08' 이름 확인 실패(object lookup failed)"), first)
         self.assertIn("전체 알림", first)
         self.assertNotIn("대상(object)", first)
+        # 이름 조회도 같은 호출이라 함께 실패한다 -- id 안내는 그 머리말 안에, 머리말은 하나(R977 P3).
+        # The name lookup is the same call and fails with it: the id remark goes inside that lead, one lead (R977 P3).
+        self.assertIn("대상은 id 앞 8자", first)
+        self.assertEqual(first.count("조회 실패") + first.count("확인 실패"), 1, first)
 
     def test_a_failed_name_lookup_is_a_failure_not_zero_alerts(self):
         out = asyncio.run(self._svc(TargetAlertsClient(names_fail=True)).query(
@@ -381,6 +385,9 @@ class TestLeanServerBuildsThreeTools(unittest.TestCase):
         from product_mcp.spec_index import ApiIndex
         module = types.ModuleType("fastmcp")
         module.FastMCP = FakeMCP
+        # The real module goes back: popped, a later test's build_server imported a second fastmcp beside the Client already
+        # loaded, and every call failed with "Invalid request parameters" (test_v11_ops_1224 in the whole run, 159 12-24).
+        real = sys.modules.get("fastmcp")
         sys.modules["fastmcp"] = module
         try:
             from product_mcp import server
@@ -389,6 +396,8 @@ class TestLeanServerBuildsThreeTools(unittest.TestCase):
             return server.build_server(config, ApiIndex(), None)
         finally:
             sys.modules.pop("fastmcp", None)
+            if real is not None:
+                sys.modules["fastmcp"] = real
 
     def test_lean_serves_only_the_read_tools(self):
         mcp = self._build(True)
@@ -432,6 +441,9 @@ class TestLeanServerBuildsThreeTools(unittest.TestCase):
                 return wrap
         sys_fastmcp.FastMCP = KeepFns
         import sys as _sys
+        # The real module goes back: popped, a later test's build_server imported a second fastmcp beside the Client already
+        # loaded, and every call failed with "Invalid request parameters" (test_v11_ops_1224 in the whole run, 159 12-24).
+        real = _sys.modules.get("fastmcp")
         _sys.modules["fastmcp"] = sys_fastmcp
         try:
             from product_mcp import server
@@ -441,6 +453,8 @@ class TestLeanServerBuildsThreeTools(unittest.TestCase):
                                 ApiIndex(), None)
         finally:
             _sys.modules.pop("fastmcp", None)
+            if real is not None:
+                _sys.modules["fastmcp"] = real
         def call(**kw):
             with mock.patch.object(ToolService, "_topn_query", fake_topn):
                 asyncio.run(fns["ops_top_n"](kind="VirtualMachine", metric="CPU usage", **kw))
@@ -459,19 +473,27 @@ class TestLeanServerBuildsThreeTools(unittest.TestCase):
         self.assertLess(lean * 3, full, f"lean {lean} vs full {full}")
 
 
-def pin_clock_kst(test: unittest.TestCase, hour: int = 14) -> None:
+def pin_clock_kst(test: unittest.TestCase, hour: int = 14, weekday: int = None, at: str = "") -> None:
     """Pin the wall clock (time.time and datetime.now/today) to today's KST `hour`:00 for one test.
 
     Several tests here read "어제", "지난 3일", "지난 30분" against now, with fixtures dated
     relative to now. Between 00:00 and ~01:00 KST the "어제" window ends within an hour of now and
     the code reads ongoing alerts too: update.sh on 159 refused a deploy at 00:34 KST (2026-10-23)
     on two of them. A fixed afternoon keeps every window inside one calendar day.
+
+    `weekday` (0 = Monday) goes back to the latest such day: "이번 주" begins on Monday 00:00, so a test that needs data in
+    this week has none in the first hours of a Monday. `at` ("2026-12-21T00:10") is that KST minute itself.
     """
     import time as _time
     from unittest import mock
     real_time, real_dt, real_date = _time.time, datetime.datetime, datetime.date
     kst = datetime.timezone(datetime.timedelta(hours=9))
-    target = real_dt.now(kst).replace(hour=hour, minute=0, second=0, microsecond=0).timestamp()
+    day = real_dt.now(kst).replace(hour=hour, minute=0, second=0, microsecond=0)
+    if weekday is not None:
+        day -= datetime.timedelta(days=(day.weekday() - weekday) % 7)
+    if at:
+        day = real_dt.fromisoformat(at).replace(tzinfo=kst)
+    target = day.timestamp()
     offset = target - real_time()
 
     def fake_time():
@@ -1137,8 +1159,83 @@ class TestVagueMetricFallsBackToTheKind(unittest.TestCase):
         out = asyncio.run(svc._license_query("라이선스 정보", None))
         self.assertIn("만료됨, expired 3일 지남", out["reply"])
         self.assertIn("licensed=false(라이선스 꺼짐, not licensed)", out["reply"])
-        # "50일 남음" also contains "0일 남음"; only a bare zero is the bug this guards.
-        self.assertNotRegex(out["reply"], r"(?<!\d)0일 남음")
+        # "50일 남음" also contains "0일 남음"; only a bare zero is the bug this guards. On the Operations line only: the
+        # fixture's two alerts expire on a fixed day (Dec 15, 2026), and on that day their own lines truthfully say
+        # "0일 남음" -- the whole-reply check failed every deploy and CI run of 2026-12-15 (159 run 49320437402).
+        ops_line = next((line for line in out["reply"].splitlines() if line.startswith("| VCF Operations")), None)
+        self.assertIsNotNone(ops_line, out["reply"])
+        self.assertNotRegex(ops_line, r"(?<!\d)0일 남음")
+
+    def test_the_alert_day_is_the_kst_day_of_the_utc_time_in_the_message(self):
+        """#1074 QA P3-1: "Dec 15, 2026 11:00:00 PM" (UTC) 은 KST 로 12-16 08:00 인데 12-15 로 읽었다."""
+        import datetime as _d
+        day = ToolService._license_msg_day
+        self.assertEqual(day("The expiration date is Dec 15, 2026 11:00:00 PM"), _d.date(2026, 12, 16))
+        self.assertEqual(day("The expiration date is Dec 14, 2026 10:30:00 PM"), _d.date(2026, 12, 15))
+        self.assertEqual(day("The expiration date is Dec 15, 2026 11:16:54 AM"), _d.date(2026, 12, 15))   # the lab's
+        self.assertEqual(day("The expiration date is Dec 15, 2026 2:59:59 PM"), _d.date(2026, 12, 15))
+        self.assertEqual(day("The expiration date is Dec 15, 2026 3:00:00 PM"), _d.date(2026, 12, 16))
+        # A's review of #1079: the day is moved by the first date's time whatever the words around it say.
+        for text in ("License valid until Dec 15, 2026 11:00:00 PM", "License will expire soon. End date: Dec 15, 2026 11:00:00 PM",
+                     "On Dec 15, 2026 11:00:00 PM the license expires", "라이선스가 Dec 15, 2026 11:00:00 PM 에 만료됩니다"):
+            self.assertEqual(day(text), _d.date(2026, 12, 16), text)
+        # no time: the written date stands; a later time in the sentence does not move an earlier bare date
+        self.assertEqual(day("about to expire on Dec 15, 2026."), _d.date(2026, 12, 15))
+        self.assertEqual(day("expires on Dec 15, 2026. Raised Dec 1, 2026 11:00:00 PM"), _d.date(2026, 12, 15))
+
+    def test_a_license_that_expires_today_is_said_as_today(self):
+        import datetime as _d
+        kst = _d.timezone(_d.timedelta(hours=9))
+        now = _d.datetime.now(kst)
+        # The day itself is two answers by the time (A's review of #1074, P3): still to come, or already past -- the
+        # day's two ends, either side of the 14:00 KST the clock is pinned at (setUp).
+        for days, hour, want in ((0, 23, "오늘 만료, expires today"), (0, 0, "오늘 만료됨, expired today"),
+                                 (1, 12, "1일 남음, days left"), (-1, 12, "만료됨, expired 1일 지남")):
+            end = (now + _d.timedelta(days=days)).replace(hour=hour, minute=59 if hour == 23 else 0,
+                                                          second=59 if hour == 23 else 0, microsecond=0)
+            svc = self._license_service(expires=int(end.timestamp() * 1000))
+            out = asyncio.run(svc._license_query("라이선스 정보", None))
+            line = next((x for x in out["reply"].splitlines() if x.startswith("| VCF Operations")), None)
+            self.assertIsNotNone(line, out["reply"])
+            self.assertIn(f"{end:%Y-%m-%d} ({want})", line, days)
+            self.assertNotRegex(line, r"(?<!\d)0일 남음")
+
+    def test_an_alert_row_whose_time_today_has_passed_is_said_as_expired(self):
+        """A's review of #1074, P3: the alert message carries the time (UTC) too. A bare date says the day only.
+        The clock is pinned at 14:00 KST today (setUp), so "past" and "to come" are an hour either side of it."""
+        import datetime as _d
+        kst = _d.timezone(_d.timedelta(hours=9))
+        now = _d.datetime.now(kst)
+        key = "AB1CD-EF2GH-IJ3KL-MN4OP-QR5ST"
+
+        def msg(when, who, lead="The expiration date is "):
+            when = when.astimezone(_d.timezone.utc)
+            stamp = f"{when:%b} {when.day}, {when.year} {when.hour % 12 or 12}:{when:%M:%S} {'AM' if when.hour < 12 else 'PM'}"
+            return {"resourceId": who, "message": f"License will expire soon. The license about to expire is {key}. {lead}{stamp}"}
+
+        def line(syms):
+            far = int((now + _d.timedelta(days=90)).timestamp() * 1000)
+            out = asyncio.run(self._license_service(expires=far, syms=syms)._license_query("현재 라이선스 내역 알려줘", None))
+            found = [x for x in out["reply"].splitlines() if "알림(alert) 메시지" in x]
+            self.assertEqual(len(found), 1, out["reply"])
+            return found[0]
+        past, soon = now - _d.timedelta(hours=1), now + _d.timedelta(hours=1)
+        self.assertIn("(오늘 만료됨, expired today)", line([msg(past, "a")]))
+        self.assertIn("(오늘 만료, expires today)", line([msg(soon, "a")]))
+        # One line for two nodes: expired only when the latest has passed, whichever came first (#1079 QA P3-1).
+        for pair in ([msg(past, "a"), msg(soon, "b")], [msg(soon, "a"), msg(past, "b")]):
+            self.assertIn("(오늘 만료, expires today)", line(pair))
+        self.assertIn("(오늘 만료됨, expired today)", line([msg(past, "a"), msg(past - _d.timedelta(hours=1), "b")]))
+        # One with no time in the line and the time is not known (P3-2); a time that is not the expiry's is none (P3-3).
+        bare = {"resourceId": "b", "message": f"License will expire soon. The license about to expire is {key}. "
+                                              f"The expiration date is {now:%b} {now.day}, {now.year}"}
+        for pair in ([msg(past, "a"), bare], [bare, msg(past, "a")]):
+            self.assertIn("(오늘 만료, expires today)", line(pair))
+        # Until #1153 this row read "(오늘 만료, expires today)": the raise day was written as the expiry. A raise time is no
+        # expiry, so the cell is "-" -- still never "expired" (P3-3).
+        raised = line([msg(past, "a", lead="Raised at ")])
+        self.assertIn("| - | Operations 알림(alert) 메시지 |", raised)
+        self.assertNotRegex(raised, "만료됨|오늘 만료")
 
     def test_an_alert_is_folded_into_the_operations_line_only_when_surely_the_same(self):
         """QA 2차: 대상 이름("group")과 날짜만으로 합쳤더니 다른 제품·다른 키의 라이선스까지 합쳐 적게 셌다.
@@ -1991,6 +2088,9 @@ class TestBusierThanLastWeekIsAChangeRanking(unittest.TestCase):
     """2026-10-20 "지난주 대비 이번 주 가장 바빠진 호스트는?": 이번 주(지난 7일) 평균 순위로 답해 늘 77% 인
     esx10 이 "가장 바빠진" 으로 나갔다. 두 기간 평균의 차이(뒤 - 앞)로 줄을 세워야 한다."""
 
+    def setUp(self):
+        pin_clock_kst(self, weekday=2)
+
     def test_the_host_that_got_busier_beats_the_host_that_is_always_busy(self):
         key = "cpu|capacity_usagepct_average"
         rows = [{"id": "h1", "name": "always-busy"}, {"id": "h2", "name": "got-busier"},
@@ -2763,6 +2863,165 @@ class TestTrendStartDateComesFromTheSeriesInTheTable(unittest.TestCase):
         self.assertIn("data", out)
 
 
+def set_clock_kst(test: unittest.TestCase, at: str) -> int:
+    """time.time and datetime.now at the KST minute `at` for one test; its epoch ms. Not pin_clock_kst: that keeps today's date."""
+    from unittest import mock
+    real = datetime.datetime
+    now = real.fromisoformat(at).replace(tzinfo=datetime.timezone(datetime.timedelta(hours=9)))
+
+    class Set(real):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+    for p in (mock.patch("time.time", lambda: now.timestamp()), mock.patch.object(datetime, "datetime", Set)):
+        p.start()
+        test.addCleanup(p.stop)
+    return int(now.timestamp() * 1000)
+
+
+class TestTheTrendChartOverTheNewYear(unittest.TestCase):
+    """A month of values that ended long ago lost its chart once the points were measured to now (84 days after the first value),
+    and labels without a year do not say which side of New Year they are on. The clock is set: this was found by turning it."""
+
+    CLOCKS = ("2026-12-31T23:50", "2027-01-01T00:10", "2027-02-10T14:00", "2028-02-29T14:00")
+    DAY_MS = 86_400_000
+
+    def ask(self, request, series, cap=2_800):
+        class Dated(RoutedClient):
+            async def send(self, prepared):
+                q = prepared.query or {}
+                if "/stats" not in str(prepared.url):
+                    return await super().send(prepared)
+                lo, hi = (int((q.get(k) or [0])[0] if isinstance(q.get(k), list) else q.get(k) or 0) for k in ("begin", "end"))
+                pts = [(t, x) for t, x in series if (not lo or t >= lo) and (not hi or t <= hi)]
+                key = q.get("statKey") or [""]
+                return 200, {"values": [{"resourceId": "h8", "stat-list": {"stat": [{"statKey": {"key": key[0] if isinstance(key, list) else key},
+                             "timestamps": [t for t, _ in pts], "data": [x for _, x in pts]}]}}]}, {}
+        resources = [{"id": "h8", "name": "esx08", "kind": "HostSystem", "adapter": "VMWARE"}]
+        svc = metric_service(resources, [], {})
+        svc.config.max_response_chars = cap
+        svc.client = svc._client = Dated(resources, [], {})
+        return asyncio.run(svc._metric_query(request, "esx08", svc._detect_stat_key("GPU 전력"), None))["reply"]
+
+    def chart(self, reply):
+        self.assertIn("```mermaid", reply)
+        title = re.search(r'title "『 esx08 GPU 전력 추이 \((.*?) KST\) 』"', reply).group(1)
+        names = re.findall(r'"([^"]*)"', re.search(r'x-axis "[^"]*" \[(.*?)\]', reply).group(1))
+        points = re.search(r"line \[(.*?)\]", reply).group(1).split(", ")
+        self.assertEqual(len(names), len(points))
+        self.assertEqual(len(set(names)), len(names), names)                  # mermaid merges equal names into one slot
+        return title, [n for n in names if re.match(r"\d", n)], points
+
+    def test_a_month_that_ended_long_ago_is_still_drawn(self):
+        first = int(datetime.datetime(2026, 10, 6, tzinfo=datetime.timezone.utc).timestamp() * 1000)
+        month = [(first + i * self.DAY_MS, 40.0 + i % 17) for i in range(30)]
+        for at in self.CLOCKS[:3]:                                            # a year back is all that is read: none of it in 2028
+            with self.subTest(at=at):
+                set_clock_kst(self, at)
+                title, names, points = self.chart(self.ask("esx08 GPU 전력 추이 그래프 그려줘", month))
+                self.assertEqual(title, ("" if at < "2027" else "2026-") + "10-05 ~ 11-04 09:00")   # where the values are, not to today
+                self.assertGreaterEqual(len(points), 5)
+                self.assertEqual(names[0], "10-05")
+
+    def test_a_history_over_the_new_year_says_which_year(self):
+        for at, back, want in (("2026-12-31T23:50", 200, ""), ("2027-01-01T00:10", 60, "2026"), ("2027-02-10T14:00", 80, "2026"),
+                               ("2027-02-10T14:00", 360, "2026"), ("2028-02-29T14:00", 80, "2027"), ("2028-02-29T14:00", 360, "2027")):
+            with self.subTest(at=at, back=back):
+                now = set_clock_kst(self, at)
+                day0 = now // self.DAY_MS * self.DAY_MS
+                title, names, _points = self.chart(self.ask("esx08 GPU 전력 추이 그래프 그려줘", [(day0 - i * self.DAY_MS, 40.0 + i % 17) for i in range(back, -1, -1)],
+                                                              cap=1_500 if back > 200 else 2_800))      # a year: the table is folded for the chart there
+                marked = [n for n in names if len(n) == 10]
+                if want:
+                    self.assertRegex(title, rf"^{want}-\d\d-\d\d ~ {at[:4]}-\d\d-\d\d \d\d:\d\d$")
+                    self.assertLessEqual(len(marked), 1)                      # one label carries the year: more would overlap
+                    self.assertTrue(all(n.startswith(at[:4] + "-0") for n in marked), names)
+                    if any(n < "03" for n in names[1:]):
+                        self.assertEqual(len(marked), 1, names)
+                else:
+                    self.assertRegex(title, r"^\d\d-\d\d ~ 12-31 23:50$")
+                    self.assertEqual(marked, [])
+                self.assertLessEqual(len(names), 9)
+
+    def days(self, now, first, last):
+        """One value a day, from `first` days ago to `last` days ago, stamped at 09:00 KST as Operations stamps a UTC day."""
+        day0 = now // self.DAY_MS * self.DAY_MS
+        return [(day0 - i * self.DAY_MS, 40.0 + i % 17) for i in range(first, last - 1, -1)]
+
+    def test_a_point_is_never_shorter_than_the_average_read(self):
+        """Four or five daily averages were drawn as "12시간 평균" (#1177 QA)."""
+        for at in ("2026-12-28T14:00", "2027-01-01T00:10", "2027-02-10T14:00"):
+            for n, word in ((4, "1일"), (5, "1일"), (6, "1일"), (11, "1일"), (14, "2일")):
+                for ago in (0, 10):
+                    with self.subTest(at=at, n=n, ago=ago):
+                        now = set_clock_kst(self, at)
+                        reply = self.ask("esx08 GPU 전력 추이 그래프 그려줘", self.days(now, ago + n - 1, ago))
+                        self.assertIn(f'x-axis "날짜 (KST, {word} 평균)"', reply)
+                        self.assertIn(f"한 점은 {word} 평균", reply)
+                        if n < 14:
+                            self.assertEqual(len(self.chart(reply)[2]), n)
+        now = set_clock_kst(self, "2026-12-28T14:00")
+        hours = [(now - i * 3_600_000, 40.0 + i % 17) for i in range(24 * 9, -1, -1)]
+        for said, axis in (("지난 24시간", "시간 (KST, 2시간 평균)"), ("지난 3일", "시간 (KST, 6시간 평균)"), ("지난 7일", "날짜 (KST, 1일 평균)")):
+            self.assertIn(f'x-axis "{axis}"', self.ask(f"esx08 {said} GPU 전력 추이 그래프 그려줘", hours), said)
+
+    def test_the_first_line_says_where_the_values_stop(self):
+        """The head ran to now and the chart to the last value, with nothing to say why (#1177 QA)."""
+        for at, last in (("2026-12-28T14:00", "2026-12-18"), ("2027-01-01T00:10", "2026-12-21"), ("2027-02-10T14:00", "2027-01-31")):
+            now = set_clock_kst(self, at)
+            for q in ("esx08 GPU 전력 추이 그래프 그려줘", "esx08 GPU 전력 추이"):
+                with self.subTest(at=at, q=q):
+                    self.assertIn(f"{at.replace('T', ' ')} KST(마지막 값(last value) {last}), 31일(days)", self.ask(q, self.days(now, 40, 10)).split("\n")[0])
+                    for ago in (0, 1):                                        # the values go on: the line it was
+                        self.assertIn(f"{at.replace('T', ' ')} KST, 31일(days)", self.ask(q, self.days(now, ago + 30, ago)).split("\n")[0])
+
+    def test_short_of_room_the_chart_and_the_table_outlast_that_day(self):
+        now = set_clock_kst(self, "2026-12-28T14:00")
+        for cap, q, kept in ((1_500, "esx08 GPU 전력 추이 그래프 그려줘", "```mermaid"), (1_000, "esx08 GPU 전력 추이", "7일 단위(weekly):")):
+            with self.subTest(cap=cap):
+                reply = self.ask(q, self.days(now, 40, 3), cap=cap)
+                self.assertIn(kept, reply)
+                self.assertNotIn("last value", reply)
+                self.assertIn("last value", self.ask(q, self.days(now, 40, 3)))
+
+    def test_the_chart_asked_for_is_there_whatever_the_table_takes(self):
+        """140 days that ended ten days ago: the tables alone fitted without that day, and the chart was never tried (Codex, #1177)."""
+        now = set_clock_kst(self, "2026-12-28T14:00")
+        for cap in (1_500, 2_000, 2_800):
+            for ago in (0, 10):                                               # values that go on lost it too, from 20 weeks at 2,000
+                for n in range(20, 355, 12):
+                    with self.subTest(cap=cap, days=n, ago=ago):
+                        self.assertIn("```mermaid", self.ask("esx08 GPU 전력 추이 그래프 그려줘", self.days(now, n + ago - 1, ago), cap=cap))
+
+    def test_values_of_another_year_alone_say_the_year(self):
+        for at, first, last, want in (("2027-01-01T00:10", 40, 10, "2026-11-20 ~ 12-21 09:00"), ("2027-02-10T14:00", 120, 60, "2026-10-12 ~ 12-12 09:00"),
+                                      ("2027-02-10T14:00", 30, 10, "01-10 ~ 01-31 09:00"), ("2026-12-28T14:00", 120, 60, "08-29 ~ 10-29 09:00")):
+            with self.subTest(at=at, want=want):
+                now = set_clock_kst(self, at)
+                self.assertEqual(self.chart(self.ask("esx08 GPU 전력 추이 그래프 그려줘", self.days(now, first, last)))[0], want)
+        now = set_clock_kst(self, "2027-02-10T14:00")
+        hours = [(now - i * 3_600_000, 40.0 + i % 17) for i in range(24 * 100, -1, -1)]
+        self.assertEqual(self.chart(self.ask("esx08 지난달 GPU 전력 추이 그래프 그려줘", hours))[0], "01-01 00:00 ~ 02-01 00:00")
+        self.assertEqual(self.chart(self.ask("esx08 12월 10일부터 12월 20일까지 GPU 전력 추이 그래프 그려줘", hours))[0], "2026-12-10 00:00 ~ 12-21 00:00")
+
+    def test_a_period_said_over_the_new_year(self):
+        now = set_clock_kst(self, "2027-01-01T00:10")
+        hours = [(now - i * 3_600_000, 40.0 + i % 17) for i in range(24 * 40, -1, -1)]
+        title, names, _ = self.chart(self.ask("esx08 지난 24시간 GPU 전력 추이 그래프 그려줘", hours))
+        self.assertEqual(title, "2026-12-31 00:10 ~ 2027-01-01 00:10")
+        self.assertTrue(all(len(n) <= 11 for n in names), names)
+        title, names, _ = self.chart(self.ask("esx08 지난 30일 GPU 전력 추이 그래프 그려줘", hours))
+        self.assertEqual(title, "2026-12-02 00:10 ~ 2027-01-01 00:10")
+
+    def test_only_the_first_label_shown_of_the_new_year_carries_it(self):
+        kst = datetime.timezone(datetime.timedelta(hours=9))
+        start = int(datetime.datetime(2026, 12, 20, tzinfo=kst).timestamp() * 1000)
+        names = trend.axis_names([start + i * 2 * self.DAY_MS for i in range(12)], 2 * self.DAY_MS, 24 * self.DAY_MS)
+        self.assertEqual([n for n in names if n[0].isdigit()], ["12-20", "12-24", "12-28", "2027-01-01", "01-05", "01-09"])
+        names = trend.axis_names([start + i * self.DAY_MS for i in range(8)], self.DAY_MS, 8 * self.DAY_MS)
+        self.assertEqual([n for n in names if n[0].isdigit()], [f"12-{d}" for d in range(20, 27)])
+
+
 class TestAWholeHistoryTrendIsDrawnWhenAChartIsAsked(unittest.TestCase):
     """2026-11-05 159 "esx10 CPU 추이 그래프 그려줘": 기간이 없으면 전체 이력이라 표만 나갔고 모델이 그 표로 막대그래프를
     제멋대로 그렸다(제목 『 』 없음, 세로축 이름이 눈금과 겹침, 읽는 법 없음). 같은 문장에 "지난 7일" 을 붙이면 서버가 그린
@@ -3218,6 +3477,622 @@ class TestHostDisconnectGivesCircumstancesNotACause(unittest.TestCase):
         self.assertIn("확인할 곳(Where to check)", r)
         self.assertLessEqual(wire_len(out), 1_000)
 
+    def test_another_hosts_disconnect_is_not_the_answer_for_the_host_asked_about(self):
+        # #944 (B, 158): Operations answers the resourceId filter with alerts of other objects too (93 for esx08, one of
+        # them its own). esx11's disconnect became "esx11 ... 2회" for the esx08 question, with used.hosts saying esx08.
+        d = DisconnectClient
+
+        class Others(DisconnectClient):
+            async def send(self, prepared):
+                body = prepared.body or {}
+                if prepared.method == "POST" and "alertCriticality" in body:
+                    self.alert_bodies.append(body)
+                    return 200, {"alerts": [
+                        d._alert(None, "Host has lost connection to vCenter Server", "CRITICAL",
+                                 _kst_ms(9, 18, 10, 37, 0), _kst_ms(9, 21, 10, 18, 0), "h11"),
+                        d._alert(None, "Host has lost connection to vCenter Server", "CRITICAL",
+                                 _kst_ms(9, 9, 8, 0, 0), _kst_ms(9, 9, 8, 5, 0), "h11"),
+                        d._alert(None, "vCenter Server has lost connection to a host", "CRITICAL",
+                                 _kst_ms(9, 18, 10, 37, 0), None, "vc1")]}, {}
+                return await super().send(prepared)
+
+        def svc():
+            one = self._svc(cap=2_000)
+            one.client = Others()
+            return one
+        out = asyncio.run(svc().query(request="esx08 호스트가 Not Responding 된 원인"))
+        first = out["reply"].splitlines()[0]
+        self.assertIn("esx08.rainbow.lab vCenter disconnect 알람 0건", first)
+        self.assertNotIn("esx11", out["reply"])
+        self.assertEqual(out["used"]["hosts"], ["esx08.rainbow.lab"])
+        # No host named: every host is asked about, and esx11's is the answer -- with the day on a recovery days later.
+        out = asyncio.run(svc().query(request="호스트 끊긴 적 있어?"))
+        self.assertIn("esx11.rainbow.lab vCenter disconnect 2회", out["reply"].splitlines()[0])
+        self.assertIn("2026-09-18 10:37 ~ 2026-09-21 10:18 (4301분)", out["reply"])
+        # An alert of an object that is no host asked about (the vCenter's own) is not a host's disconnect either.
+        out = asyncio.run(svc().query(request="esx11 연결 끊긴 원인"))
+        self.assertIn("esx11.rainbow.lab vCenter disconnect 2회", out["reply"].splitlines()[0])
+
+    def _leaky(self, lost, hosts=None, near=None, cap=2_000):
+        """A service whose alerts query answers with `lost` whatever the filter (what Operations does, #944)."""
+        d = DisconnectClient
+
+        class Leaky(DisconnectClient):
+            HOSTS = hosts or d.HOSTS
+
+            async def send(self, prepared):
+                body = prepared.body or {}
+                if prepared.method == "POST" and "alertCriticality" in body:
+                    return 200, {"alerts": lost}, {}
+                if prepared.method == "POST" and near is not None:
+                    return 200, {"alerts": near}, {}
+                return await super().send(prepared)
+        svc = self._svc(cap=cap)
+        svc.client = Leaky()
+        return svc
+
+    def test_the_follow_ups_of_the_950_review(self):
+        d = DisconnectClient
+        name = "Host has lost connection to vCenter Server"
+
+        def at(day, rid, alert=name):
+            return d._alert(None, alert, "CRITICAL", _kst_ms(9, day, 10, 0, 0), _kst_ms(9, day, 10, 5, 0), rid)
+        # P2-3: the count is the host's own -- esx09 once and esx11 twice was "esx09 ... 3회".
+        out = asyncio.run(self._leaky([at(9, "h11"), at(12, "h11"), at(20, "h9")]).query(request="호스트 끊긴 적 있어?"))
+        self.assertIn("esx09.rainbow.lab vCenter disconnect 1회", out["reply"].splitlines()[0])
+        self.assertIn("esx11 2회", out["reply"])
+        self.assertNotIn("같은 기간 다른 끊김", out["reply"])
+        # P2-2: a name is a whole word -- "esx10" picked esx1 too, and esx1's disconnect was the answer.
+        hosts = [{"id": "a1", "name": "esx1.corp.lab"}, {"id": "a10", "name": "esx10.corp.lab"}, {"id": "a2", "name": "esx2.corp.lab"}]
+        out = asyncio.run(self._leaky([at(20, "a1")], hosts=hosts).query(request="esx10 호스트 연결 끊긴 원인"))
+        self.assertIn("esx10.corp.lab vCenter disconnect 알람 0건", out["reply"])
+        self.assertEqual(out["used"]["hosts"], ["esx10.corp.lab"])
+        for q, host in (("esx1 호스트 연결 끊긴 원인", "esx1.corp.lab"), ("esx1.corp.lab 연결 끊긴 원인", "esx1.corp.lab"),
+                        ("ESX1 Not Responding 원인", "esx1.corp.lab")):
+            out = asyncio.run(self._leaky([at(20, "a1")], hosts=hosts).query(request=q))
+            self.assertIn(f"{host} vCenter disconnect 1회", out["reply"].splitlines()[0], q)
+        # #951 r1 P1: a name beside "-", "_" or letters is still that host -- a boundary by character shape lost it and
+        # every host was asked about, so another host's disconnect was the answer.
+        nodes = [{"id": f"n{i}", "name": f"node0{i}.corp.lab"} for i in (1, 2, 3)]
+        for q in ("node01-vmk0 연결 끊긴 원인", "node01-mgmt 연결 끊긴 원인", "rack-node01 호스트 연결 끊긴 원인", "node01_bmc 끊긴 원인",
+                  "dc1_node01 끊긴 원인", "node01a 끊긴 원인", "node01번 호스트 끊긴 원인"):
+            out = asyncio.run(self._leaky([at(20, "n2")], hosts=nodes).query(request=q))
+            self.assertIn("node01.corp.lab vCenter disconnect 알람 0건", out["reply"], q)
+        out = asyncio.run(self._leaky([at(20, "n2")], hosts=nodes).query(request="node01-node03 연결 끊긴 적 있어?"))
+        self.assertEqual(out["used"]["hosts"], ["node01.corp.lab", "node03.corp.lab"])
+        out = asyncio.run(self._leaky([at(20, "a1")], hosts=hosts).query(request="esx1 esx10 끊긴 적 있어?"))
+        self.assertEqual(out["used"]["hosts"], ["esx1.corp.lab", "esx10.corp.lab"])
+        out = asyncio.run(self._leaky([at(20, "h11")]).query(request="esx11-vmk0 끊긴 원인"))
+        self.assertIn("esx11.rainbow.lab vCenter disconnect 1회", out["reply"].splitlines()[0])
+        # #956 O-56: a longer number that is not in the inventory is not the shorter host -- "esx110" answered with
+        # esx11's disconnect. It is not_found naming what was asked; the existing longer host still wins.
+        for q, asked in (("esx110 호스트 연결 끊긴 원인", "esx110"), ("esx110.rainbow.lab 끊긴 적 있어?", "esx110"),
+                         ("esx1101 끊긴 원인", "esx1101")):
+            out = asyncio.run(self._leaky([at(20, "h11")]).query(request=q))
+            self.assertEqual(out.get("error"), "not_found", q)
+            self.assertIn(f"'{asked}'", out["detail"], q)
+            self.assertNotIn("disconnect 1회", str(out), q)
+        for q, asked in (("esx110-vmk0 끊긴 원인", "esx110"), ("ks-esx110 끊긴 적 있어?", "ks-esx110")):
+            out = asyncio.run(self._leaky([at(20, "h11")]).query(request=q))
+            self.assertIn(f"'{asked}' 호스트", out.get("detail", ""), q)
+        out = asyncio.run(self._leaky([at(20, "n2")], hosts=nodes).query(request="node011 끊긴 원인"))
+        self.assertEqual((out.get("error"), "'node011'" in out.get("detail", "")), ("not_found", True))
+        for q, picked in (("esx11 끊긴 원인", ["esx11.rainbow.lab"]), ("esx11 10일 동안 끊긴 적 있어?", ["esx11.rainbow.lab"]),
+                          ("esx11에서 끊긴 원인", ["esx11.rainbow.lab"])):
+            out = asyncio.run(self._leaky([at(20, "h11")]).query(request=q))
+            self.assertEqual(out["used"]["hosts"], picked, q)
+        # #1002 review P2: among several names, one the inventory lacks is named on the first line, not dropped in silence.
+        for q, hosts_, absent in (("esx08, esx110 끊긴 적 있어?", ["esx08.rainbow.lab"], ["esx110"]),
+                                  ("esx08 esx110 esx09 끊긴 적 있어?", ["esx08.rainbow.lab", "esx09.rainbow.lab"], ["esx110"]),
+                                  ("esx08, esx12 끊긴 적 있어?", ["esx08.rainbow.lab"], ["esx12"])):
+            out = asyncio.run(self._leaky([at(20, "h11")]).query(request=q))
+            self.assertEqual(out["used"]["hosts"], hosts_, q)
+            self.assertEqual(out["used"].get("not_found"), absent, q)
+            self.assertIn(f"'{absent[0]}': Operations 에 없는 호스트 이름", out["reply"].splitlines()[0], q)
+        out = asyncio.run(self._leaky([at(20, "h11")]).query(request="esx11, esx120 끊긴 적 있어?"))
+        self.assertIn("vCenter disconnect 1회입니다. ('esx120': Operations 에 없는 호스트 이름", out["reply"])
+        for q in ("esx08 esx11 끊긴 적 있어?", "esx11-vmk0 esx08 끊긴 원인", "esx08~esx11 끊긴 적 있어?", "esx08-11 끊긴 적 있어?"):
+            out = asyncio.run(self._leaky([at(20, "h11")]).query(request=q))
+            self.assertNotIn("not_found", out.get("used", {}), q)
+        out = asyncio.run(self._leaky([at(20, "a1")], hosts=hosts).query(request="esx1 esx10 끊긴 적 있어?"))
+        self.assertNotIn("not_found", out["used"])
+        # #1003 review P2-1: a cut host list cannot say a name is absent, only that it is not among those read.
+        many = [{"id": f"m{i}", "name": f"esx{i:03d}.corp.lab"} for i in range(600)]
+        out = asyncio.run(self._leaky([], hosts=many).query(request="esx001, esx550 끊긴 적 있어?"))
+        first = out["reply"].splitlines()[0]
+        self.assertIn("'esx550': 읽은 호스트 목록", first)
+        self.assertIn("나머지는 확인 못 함", first)
+        self.assertNotIn("Operations 에 없는 호스트 이름", first)
+        # P3-1·P3-2: a longer dashed name is not cut into a name never asked; a one-digit esx number may be a version.
+        for q in ("esx08, esx-wld01-host12, esx-wld01-host13 끊긴 원인", "esxi8 업그레이드 후 esx08 끊긴 원인",
+                  "esx08 esx09 연결 끊긴 적, vSphere esx8.0u3", "esx7 업그레이드 후 esx08 끊긴 원인"):
+            out = asyncio.run(self._leaky([at(20, "h11")]).query(request=q))
+            self.assertNotIn("not_found", out["used"], q)
+        # P3-3: the note stays short however long the names are.
+        longs = ", ".join(f"esx-very-long-host-name-for-the-cap-test-0000000{i:02d}" for i in range(15))
+        for lost_ in ([], [at(20, "h8")]):
+            out = asyncio.run(self._leaky(lost_, cap=1_000).query(request=f"esx08, {longs} 끊긴 원인"))
+            first = out["reply"].splitlines()[0]
+            self.assertLessEqual(wire_len(out), 1_000)
+            self.assertTrue("외 12개" in first or "물은 호스트 이름 15개" in first, first)
+        # Within a roomy cap the names are shown, the tail kept so names differing only in the number stay apart.
+        out = asyncio.run(self._leaky([], cap=2_000).query(request=f"esx08, {longs} 끊긴 원인"))
+        first = out["reply"].splitlines()[0]
+        self.assertIn("외 12개", first)
+        self.assertEqual(len(out["used"]["not_found"]), 4)
+        self.assertIn("cap-test-000000000'", first)
+        self.assertIn("cap-test-000000001'", first)
+        out = asyncio.run(self._leaky([at(20, "h8")], cap=1_000).query(
+            request="esx08, " + ", ".join(f"esx{i}" for i in range(20, 35)) + " 끊긴 원인"))
+        self.assertLessEqual(wire_len(out), 1_000)
+        # The last rung keeps the cut-list wording and turns used into a count.
+        many_longs = ", ".join(f"esx-very-long-host-name-for-the-cap-test-0000000{i:02d}" for i in range(15))
+        out = asyncio.run(self._leaky([at(20, "m1")], hosts=many, cap=1_000).query(request=f"esx001, {many_longs} 끊긴 원인"))
+        self.assertLessEqual(wire_len(out), 1_000)
+        if "물은 호스트 이름 15개" in out["reply"]:
+            self.assertIn("읽은 목록에 없음 -- 나머지는 확인 못 함", out["reply"])
+            self.assertEqual(out["used"]["not_found"], 15)
+        out = asyncio.run(self._leaky([at(20, "h8")], cap=1_000).query(request=f"esx08, {longs} 끊긴 원인"))
+        self.assertIn("물은 호스트 이름 15개는 Operations 에 없음", out["reply"])
+        self.assertEqual(out["used"]["not_found"], 15)
+        # One-digit names are names where the inventory uses them (same prefix), versions elsewhere.
+        out = asyncio.run(self._leaky([at(20, "a1")], hosts=hosts).query(request="esx2, esx3 끊긴 적 있어?"))
+        self.assertEqual(out["used"].get("not_found"), ["esx3"])
+        out = asyncio.run(self._leaky([at(20, "a1")], hosts=hosts).query(request="esx1 esxi8 업그레이드 뒤 끊긴 원인"))
+        self.assertNotIn("not_found", out["used"])
+        # The "ks-" prefix and the dash guard on the multi-name path (surviving mutants in the review).
+        out = asyncio.run(self._leaky([at(20, "h11")]).query(request="esx08, ks-esx110 끊긴 적 있어?"))
+        self.assertEqual(out["used"].get("not_found"), ["ks-esx110"])
+        out = asyncio.run(self._leaky([at(20, "h11")]).query(request="esx08, ks-esx12 끊긴 적 있어?"))
+        self.assertNotIn("not_found", out["used"])
+        # B's 158 check on #1003: the noun "끊김" right after a host name or "호스트" is a host disconnect; packet, network,
+        # log-collection, vSAN and device drops are not.
+        svc = self._leaky([at(20, "h11")])
+        for q in ("esx11 끊김 원인", "ks-esx110 끊김 원인", "esx08 호스트 끊김 이력", "호스트 끊김 있었어?", "esx08 끊김",
+                  "esx11.rainbow.lab 끊김 언제야?", "host 끊김 원인", "esx11 의 끊김 원인", "esx11이 끊김", "esx11가 끊김",
+                  "esx08 끊김 횟수", "esx11 끊김 발생했어?", "esxi-01 끊김 여부", "esx08 끊김?", "esx08 끊김 이력 보여줘",
+                  "esx08 끊김 알려줘", "esx08 끊김 확인", "esx08 끊김 됐어?", "esx08 끊김 났어?", "esx08 끊김 기록",
+                  "esx08 끊김이 있었어?", "esx08 끊김은 언제였어?", "최근 7일 esx08 끊김 이력", "esx08 끊김 몇 번?",
+                  "esx-01 끊김 원인", "esx08 끊김 있었어요?", "esx08 끊김 원인 알려줘요", "  esx08   끊김   원인  "):
+            self.assertTrue(svc._asks_about_disconnect(q), q)
+        for q in ("esx08 vmnic1 끊김 원인", "패킷 끊김 있어?", "esx08 네트워크 끊김", "로그 수집 끊김", "vSAN 끊김",
+                  "esx08 vmk0 끊김", "uplink2 끊김", "esx08 경로 끊김 로그", "ks-mgmt-cl01 연결끊김 알림", "10.0.0.1 끊김",
+                  "ghost 끊김",
+                  # #1004 review P1: names that are not esx hosts are other things, not another host's disconnect table.
+                  "web01 끊김", "vm-db01 끊김 원인", "edge01 끊김 원인", "ks-mgmt-cl01 끊김", "ds01 끊김", "vlan100 끊김",
+                  "ks-nsx9-mgr-01 끊김 원인", "bgp1 끊김", "eth0 끊김",
+                  # P2: a device tail, and negation, prevention, definition and trend tails.
+                  "esx08-vmk0 끊김", "esx08-vmnic1 끊김", "esx08 끊김 없는 업그레이드", "esx08 끊김 방지 설정",
+                  "esx08 끊김 없이 vMotion 하는 법", "esx08 끊김 알림 정의", "esx08 끊김 추이", "esx08 끊김 현상 해결",
+                  "esx08 vmhba1 끊김", "esx08 nvme 끊김",
+                  # r2 P2-A: an esx-led name with a tail is another object; P2-B: condition and how-to tails.
+                  "esx11-holodeck-911 끊김", "esx11-xcc 끊김 원인", "esx08-vm01 끊김", "esx08-bmc 끊김", "esx08-vmotion 끊김",
+                  "esx08-vmhba1 끊김", "esx08-uplink1 끊김", "vm-esx-test01 끊김", "esxtop1 끊김", "vesxi-nested01 끊김",
+                  "esx08 끊김 있을 때 HA 동작", "esx08 끊김 횟수 줄이는 법", "esx08 끊김 된 VM 목록",
+                  "esx08 끊김 발생하면 어떻게 해", "esx08 끊김 원인 해결", "esx08 끊김 됐을 때 vm 영향",
+                  "esx08 끊김 기록 남기는 설정", "esx08 끊김 여부 확인 스크립트", "esx08 끊김 있으면 알림 설정",
+                  "esx08 끊김 횟수 알림 설정", "esx08 끊김 문제",
+                  # r3 P2-1: a one-part dotted tail is a device or a BMC; a version is not a host; a number is needed.
+                  "esx08.vmnic1 끊김", "esx08.vmk0 끊김 원인", "esx08.vmhba1 끊김 이력", "esx08.bmc 끊김 원인", "esx8.0 끊김",
+                  "esx 끊김 원인"):
+            self.assertFalse(svc._asks_about_disconnect(q), q)
+        # r3 P2-2: long whitespace runs do not make the check backtrack for seconds.
+        import time as _t
+        t0 = _t.monotonic()
+        for q in ("호스트" + " " * 400 + "끊김" + " " * 400 + "상태", "esx1 끊김" + " " * 1600 + "x"):
+            svc._asks_about_disconnect(q)
+        self.assertLess(_t.monotonic() - t0, 1.0)
+        out = asyncio.run(self._leaky([at(20, "h11")]).query(request="esx11 끊김 원인"))
+        self.assertIn("esx11.rainbow.lab vCenter disconnect 1회", out["reply"].splitlines()[0])
+        out = asyncio.run(self._leaky([at(20, "h11")]).query(request="ks-esx110 끊김 원인"))
+        self.assertIn("'ks-esx110' 호스트", out.get("detail", ""))
+        # #956 O-56: hosts sharing a short name keep their full names among the other hosts' disconnects.
+        twins = [{"id": "ta", "name": "esx01.a.lab"}, {"id": "tb", "name": "esx01.b.lab"}, {"id": "tc", "name": "esx02.a.lab"}]
+        out = asyncio.run(self._leaky([at(9, "ta"), at(12, "tb"), at(14, "tb"), at(20, "tc")], hosts=twins).query(
+            request="호스트 끊긴 적 있어?"))
+        self.assertIn("esx02.a.lab vCenter disconnect 1회", out["reply"].splitlines()[0])
+        self.assertIn("esx01.b.lab 2회", out["reply"])
+        self.assertIn("esx01.a.lab 1회", out["reply"])
+        self.assertNotIn("esx01 2회", out["reply"])
+        out = asyncio.run(self._leaky([at(9, "h9"), at(20, "h11")]).query(request="호스트 끊긴 적 있어?"))
+        self.assertIn("esx09 1회", out["reply"])
+        # An IP-named host keeps its full address; case-only differences are the same short name.
+        ipn = [{"id": "i1", "name": "10.0.0.1"}, {"id": "i2", "name": "192.168.1.2"}]
+        out = asyncio.run(self._leaky([at(9, "i1"), at(20, "i2")], hosts=ipn).query(request="호스트 끊긴 적 있어?"))
+        self.assertIn("10.0.0.1 1회", out["reply"])
+        cases = [{"id": "ca", "name": "ESX01.a"}, {"id": "cb", "name": "esx01.b"}, {"id": "cc", "name": "esx02.a"}]
+        out = asyncio.run(self._leaky([at(9, "ca"), at(12, "cb"), at(20, "cc")], hosts=cases).query(request="호스트 끊긴 적 있어?"))
+        self.assertIn("ESX01.a 1회", out["reply"])
+        self.assertIn("esx01.b 1회", out["reply"])
+        # #956 O-56: the reboot and data-gap cells carry their date when it is not the disconnect's day
+        # (the fixture's metrics are on 09-21; a disconnect on 09-20 put a bare "13:31" beside "2026-09-20 10:00").
+        out = asyncio.run(self._leaky([at(20, "h11")]).query(request="esx11 끊긴 원인"))
+        self.assertIn("YES (rebooted) 2026-09-21 13:31", out["reply"])
+        self.assertIn("2026-09-21 13:25 ~ 13:40 (no data)", out["reply"])
+        # #1007 review P3: the alerts around it carry the date too, so one 13:30 does not read two ways.
+        self.assertIn("2026-09-21 13:10 vSAN Host Maintenance Mode", out["reply"])
+        # #1007 review P2: the added dates still fit the cap (they shorten to MM-DD, then context rows go).
+        # The fixture's dated answer is 673 long, so at 670 the year is cut (MM-DD stays) -- the sweep walks into
+        # the new rung; below that even the shortened answer outgrows the cap, as main's did.
+        seen = set()
+        for cap in range(670, 1010, 10):
+            out = asyncio.run(self._leaky([at(20, "h11")], cap=cap).query(request="esx11 끊긴 원인"))
+            self.assertLessEqual(wire_len(out), cap, cap)
+            m = re.search(r"YES \(rebooted\) ((?:2026-)?09-21) 13:31", out["reply"])
+            self.assertIsNotNone(m, cap)
+            seen.add(m.group(1))
+        self.assertEqual(seen, {"2026-09-21", "09-21"})
+        # #956 O-56: the Korean spelling of a device not responding stays here (other routes answered worse), but the
+        # first line says the device alert is not what was counted, so "0 disconnects" does not read as "device fine".
+        for q in ("esx08 디스크 응답 없음 알림 원인", "esx08 디스크가 응답 없음 알람", "esx08 GPU 응답 없음 알림 원인",
+                  "esx08 어댑터 응답없음 경보"):
+            out = asyncio.run(self._leaky([]).query(request=q))
+            self.assertIn("장치 알림은 세지 않음", out["reply"].splitlines()[0], q)
+            self.assertIn("0건", out["reply"], q)
+        out = asyncio.run(self._leaky([at(20, "h11")]).query(request="esx11 디스크 응답 없음 알림 원인"))
+        self.assertIn("1회입니다. ('디스크 응답 없음' 장치 알림은 세지 않음", out["reply"])
+        # Review P2-1, P3-1, P3-2: a device word ending a host name, a ruled-out device, and the user's case in the quote.
+        for q in ("ks-gpu 응답 없음 알림 원인", "esx08-gpu 응답 없음 알림 원인", "db-disk 응답 없음 알림", "esx.nic 응답 없음 알림",
+                  "esx08 디스크는 응답 없음 아님, 호스트 응답 없음 알림 원인", "esx08 디스크 응답 없음 아니고 호스트 응답 없음 알림",
+                  "esx08 디스크 응답 없음? 아니 호스트가 응답 없음 알림", "디스크 교체 후 esx08 응답 없음 알림"):
+            out = asyncio.run(self._leaky([]).query(request=q))
+            self.assertNotIn("장치 알림", out.get("reply", ""), q)
+        # O-56 leftovers: a particle before the negation, 아닌, and 말고·빼고·제외 also rule the device out.
+        for q in ("esx08 디스크 응답 없음은 아니고 호스트 응답 없음 알림 원인", "esx08 디스크 응답 없음 말고 호스트 응답 없음 알림",
+                  "esx08 디스크 응답 없음 빼고 호스트 응답 없음 알림", "esx08 디스크 응답 없음 제외하고 호스트 응답 없음 알림",
+                  "esx08 디스크 응답 없음이 아닌 호스트 응답 없음 알림", "esx08 GPU 응답 없음도 아님, 호스트 응답 없음 알림",
+                  # #1027 QA P2-1·P3-1: 을/만 before 제외·빼고, 아냐, 빼면.
+                  "esx08 디스크 응답 없음을 제외하고 호스트 응답 없음 알림", "esx08 디스크 응답 없음을 빼고 호스트 응답 없음 알림",
+                  "esx08 디스크 응답 없음만 빼고 호스트 응답 없음 알림 보여줘", "esx08 디스크 응답 없음 아냐, 호스트 응답 없음 알림",
+                  "esx08 디스크 응답 없음 빼면 호스트 응답 없음 알림 있어?",
+                  # #1027 QA r2 P2-1: conjugated 제외 (한·해·하고 spaced·시키), 뺀, 외에.
+                  "esx08 디스크 응답 없음 제외한 호스트 응답 없음 알림", "esx08 디스크 응답 없음은 제외해줘 호스트 응답 없음 알림만",
+                  "esx08 디스크 응답 없음 제외 하고 호스트 응답 없음 알림", "esx08 디스크 응답 없음을 제외시키고 호스트 응답 없음 알림",
+                  "esx08 디스크 응답 없음은 뺀 호스트 응답 없음 알림", "esx08 디스크 응답 없음 외에 호스트 응답 없음 알림 알려줘",
+                  # #1027 QA P3: the device phrase ends mid-verb.
+                  "esx08 디스크가 응답하지 않는 게 아니라 호스트 응답 없음 알림", "esx08 디스크 응답이 없는 건 아니고 호스트 응답 없음 알림",
+                  "esx08 디스크가 응답하지 않은 게 아니고 호스트 응답 없음 알림", "esx08 디스크 응답이 없는 것은 아니고 호스트 응답 없음 알림",
+                  "esx08 디스크 응답이 없는 것 말고 호스트 응답 없음 알림"):
+            out = asyncio.run(self._leaky([]).query(request=q))
+            self.assertNotIn("장치 알림", out.get("reply", ""), q)
+        # ...while a plain device alert with a following clause keeps the note.
+        # #1027 QA P3-2: suspecting the device (아닌지·아닌가) or another sense of 제외 is not ruling it out.
+        for q in ("esx08 디스크 응답 없음 알림 원인 말해줘", "esx08 디스크 응답 없음 알림이 계속 떠",
+                  "esx08 디스크 응답 없음 아닌지 확인해줘 알림", "esx08 알림이 디스크 응답 없음 아닌가요?",
+                  "esx08 디스크 응답 없음 제외 규칙이 있어? 알림 원인", "esx08 디스크 응답 없음 제외 대상이야? 알림",
+                  # #1027 QA r2 P3-1: "아냐?" suspects the device.
+                  "esx08 디스크 응답 없음 아냐? 알림 원인", "esx08 알림 원인이 GPU 응답 없음 아냐?", "esx08 디스크 응답 없음 아닌감 알림",
+                  # #1027 QA r3 P3-1: 외에도·말고도·빼고도 include the device.
+                  "esx08 디스크 응답 없음 외에도 호스트 응답 없음 알림 같이 보여줘", "esx08 디스크 응답 없음 말고도 호스트 응답 없음 알림 떠",
+                  "esx08 디스크 응답 없음 빼고도 알림이 많아",
+                  # ...while the verb forms that report the device alert keep it.
+                  "esx08 디스크가 응답하지 않는 게 문제야 알림 원인", "esx08 디스크 응답이 없는 건 언제부터야 알림"):
+            out = asyncio.run(self._leaky([]).query(request=q))
+            self.assertIn("장치 알림은 세지 않음", out.get("reply", ""), q)
+        for q in ("esx08_gpu 응답 없음 알림", "esx08/gpu 응답 없음 알림", "esx08 디스크 응답 없음 아닙니다 호스트 응답 없음 알림"):
+            out = asyncio.run(self._leaky([]).query(request=q))
+            self.assertNotIn("장치 알림", out.get("reply", ""), q)
+        for q, quote in (("esx08 디스크 응답 없음? 알림 원인 알려줘", "디스크 응답 없음"), ("İ esx08 디스크 응답 없음 알림 원인", "디스크 응답 없음")):
+            out = asyncio.run(self._leaky([]).query(request=q))
+            self.assertIn(f"('{quote}' 장치 알림은 세지 않음", out.get("reply", ""), q)
+        out = asyncio.run(self._leaky([]).query(request="esx08 GPU 응답하지 않음 알림 원인"))
+        self.assertIn("('GPU 응답하지' 장치 알림은 세지 않음", out["reply"])
+        # P2-2: the note never pushes an answer over a cap main fitted (short form first, then gone).
+        forms = set()
+        for cap in range(680, 1010, 10):
+            base = asyncio.run(self._leaky([at(20, "h11")], cap=cap).query(request="esx11 응답 없음 알림 원인"))
+            out = asyncio.run(self._leaky([at(20, "h11")], cap=cap).query(request="esx11 디스크 응답 없음 알림 원인"))
+            if wire_len(base) <= cap:
+                self.assertLessEqual(wire_len(out), cap, cap)
+            first = out["reply"].splitlines()[0]
+            forms.add("long" if "'디스크 응답 없음'" in first else "short" if "장치 알림은 세지 않음" in first else "none")
+        self.assertTrue({"long", "short"} <= forms, forms)
+        # The drop rung's narrow window: one-step caps around where main's answer just fits.
+        # The zero answer too (it has no ladder): around where main's answer just fits, the note shortens, then goes;
+        # whenever a note is kept the answer is within the cap.
+        zforms = set()
+        for cap in range(370, 460, 2):
+            out = asyncio.run(self._leaky([], cap=cap).query(request="디스크 응답 없음 알림 원인"))
+            form = "long" if "'디스크 응답 없음'" in out["reply"] else "short" if "장치 알림은" in out["reply"] else "none"
+            if form != "none":
+                self.assertLessEqual(wire_len(out), cap, cap)
+            zforms.add(form)
+        self.assertEqual(zforms, {"long", "short", "none"})
+        for cap in range(780, 1010, 10):
+            out = asyncio.run(self._leaky([at(20, "h11")], cap=cap).query(request="esx11 디스크 응답 없음 알림 원인"))
+            self.assertLessEqual(wire_len(out), cap, cap)
+            self.assertIn("장치 알림은 세지 않음", out["reply"].splitlines()[0], cap)
+        for q in ("esx08 응답 없음 알림 원인", "esx08 호스트가 응답 없음", "esx08 디스크 응답 없음", "esx08 Not Responding 알림 원인"):
+            out = asyncio.run(self._leaky([]).query(request=q))
+            self.assertNotIn("장치 알림은 세지 않음", out.get("reply", ""), q)
+        # An IP-named host's short name is a bare number: "최근 100일" is a period, not a longer host number.
+        ips = [{"id": "p1", "name": "10.0.0.1"}, {"id": "p11", "name": "10.0.0.11"}, {"id": "p2", "name": "192.168.10.11"}]
+        for q in ("최근 100일 호스트 끊긴 적 있어?", "1000번 끊긴 적 있어?"):
+            out = asyncio.run(self._leaky([at(20, "p2")], hosts=ips).query(request=q))
+            self.assertNotEqual(out.get("error"), "not_found", q)
+        # P2-2·P2-4: the note's count is the host's, and other hosts past five are counted, not dropped.
+        nine = [{"id": f"k{i}", "name": f"ks-esx-{i:02d}.corp.lab"} for i in range(9)]
+        lostn = [at(20, "k0")] + [at(10 + i, f"k{i}") for i in range(1, 9)]
+        out = asyncio.run(self._leaky(lostn, hosts=nine, cap=4_000).query(request="호스트 끊긴 적 있어?"))
+        self.assertIn("ks-esx-00.corp.lab 연결 끊김 1회", out["note"])
+        self.assertIn("외 3대(3회)", out["reply"])
+        self.assertLessEqual(wire_len(asyncio.run(self._leaky(lostn, hosts=nine, cap=1_000).query(request="호스트 끊긴 적 있어?"))), 1_000)
+        # P2-5: a device alert on the host is not its disconnect.
+        out = asyncio.run(self._leaky([at(20, "h8", "GPU is not responding")]).query(request="esx08 호스트 끊긴 적 있어?"))
+        self.assertIn("esx08.rainbow.lab vCenter disconnect 알람 0건", out["reply"])
+        out = asyncio.run(self._leaky([at(20, "h8", "Host is not responding")]).query(request="esx08 호스트 끊긴 적 있어?"))
+        self.assertIn("esx08.rainbow.lab vCenter disconnect 1회", out["reply"].splitlines()[0])
+        # P2-4: the alerts around it are the host's, its other views' and its parents' -- not whatever came back.
+        near = [d._alert(None, "Alert of an unrelated object", "WARNING", d.S - 60_000, None, "zz9"),
+                d._alert(None, "vSAN objects health", "CRITICAL", d.S - 120_000, None, "vc1")]
+        out = asyncio.run(self._leaky([d._alert(None, name, "CRITICAL", d.S, d.S + 600_000, "h8")], near=near)
+                          .query(request="esx08 호스트 끊긴 원인"))
+        self.assertIn("vSAN objects health", out["reply"])
+        self.assertNotIn("unrelated object", out["reply"])
+        # P2-1: a host list cut at 500 leaves the rest unread -- said beside "0건", not a plain zero.
+        many = [{"id": f"m{i}", "name": f"node{i:04d}.corp.lab"} for i in range(600)]
+        out = asyncio.run(self._leaky([at(20, "m550")], hosts=many).query(request="호스트 끊긴 적 있어?"))
+        self.assertIn("0건", out["reply"])
+        self.assertIn("확인 못 함", out["reply"])
+
+    def test_a_device_alert_named_not_responding_is_not_a_host_disconnect(self):
+        # #944: "GPU is not responding" is an alert name. With an alert word the sentence asks about that alert.
+        svc = self._svc()
+        for q in ("esx08 GPU is not responding 알림 원인", "esx08 vGPU not responding alert", "esx08 NIC is not responding 알람",
+                  "GPU is not responding 알림 원인"):
+            self.assertFalse(svc._asks_about_disconnect(q), q)
+        # Left as they were: no alert word, the host's own words beside it, the Korean forms, a name that ends in a device word.
+        for q in (self.Q, "esx08 host is not responding 알림", "esx08 GPU is not responding", "esx08 not responding 알림 원인",
+                  "esx08 GPU is not responding 알림인데 호스트 연결 끊긴 거야?", "esx08 디스크 응답 없음 알림 원인",
+                  "esx-gpu01 is not responding 원인", "호스트 끊긴 적 있어?", "esx08 disconnected 알림"):
+            self.assertTrue(svc._asks_about_disconnect(q), q)
+        out = asyncio.run(svc.query(request="esx08 GPU is not responding 알림 원인"))
+        self.assertNotIn("vCenter disconnect", json.dumps(out, ensure_ascii=False))
+
+    def _main_reading(self, svc):
+        """The same service with main's routing: a device word glued to a name is a device (before #956 O-56)."""
+        svc._asks_about_disconnect = lambda r, glued_as_name=True: ToolService._asks_about_disconnect(svc, r, False)
+        return svc
+
+    def test_a_host_whose_name_ends_in_a_device_word_is_that_hosts_disconnect(self):
+        # #956 O-56 (#950 review P3): host ks-gpu's "ks-gpu is not responding 알림 원인" went to the alert route and said
+        # "0 alerts named 'gpu'" while ks-gpu had dropped off vCenter.
+        d = DisconnectClient
+        lost = [d._alert(None, "Host has lost connection to vCenter Server", "CRITICAL", d.S, d.S + 600_000, "g1")]
+        for hosts in ([{"id": "g1", "name": "ks-gpu"}, {"id": "h8", "name": "esx08.rainbow.lab"}],
+                      [{"id": "g1", "name": "ks-gpu.corp.lab"}, {"id": "h8", "name": "esx08.rainbow.lab"}],
+                      [{"id": "g1", "name": "rack1_DISK"}, {"id": "h8", "name": "esx08.rainbow.lab"}]):
+            asked = hosts[0]["name"].split(".")[0]
+            for q in (f"{asked} is not responding 알림 원인", f"{asked} not responding alert", f"{asked} IS NOT RESPONDING 알람 언제야?",
+                      f"{asked} is  not responding 알림", f"최근 7일 {asked} is not responding 경보 원인"):
+                out = asyncio.run(self._leaky(lost, hosts=hosts).query(request=q))
+                with self.subTest(hosts=hosts[0]["name"], q=q):
+                    self.assertIn(f"{hosts[0]['name']} vCenter disconnect 1회", out.get("reply", "").splitlines()[0])
+                    self.assertEqual(out["used"]["hosts"], [hosts[0]["name"]])
+        # The same through the shared routes (ops_top_n and ops_get_metric come in there).
+        svc = self._leaky(lost, hosts=[{"id": "g1", "name": "ks-gpu"}])
+        out = asyncio.run(svc._shared_routes("ks-gpu is not responding 알림 원인", budget=2_000))
+        self.assertIn("ks-gpu vCenter disconnect 1회", out["reply"])
+
+    def test_a_device_word_glued_to_a_name_that_is_no_host_is_answered_as_main(self):
+        # Only a host the inventory has turns the sentence into a disconnect: "esx08-gpu" (a GPU of esx08), "vm-gpu"
+        # (a VM) and a failed host list stay on main's route, byte for byte.
+        d = DisconnectClient
+        lost = [d._alert(None, "Host has lost connection to vCenter Server", "CRITICAL", d.S, d.S + 600_000, "h8")]
+        hosts = [{"id": "g1", "name": "ks-gpu"}, {"id": "h8", "name": "esx08.rainbow.lab"}]
+        for q in ("esx08-gpu is not responding 알림 원인", "vm-gpu is not responding 알림", "esx08_nic is not responding alert",
+                  "ks-gpu01 is not responding 알림", "my.disk is not responding 알람", "ks-gpu, vm-gpu is not responding 알림",
+                  "esx08-gpu is not responding 알림 and ks-gpu is not responding 알림"):
+            with self.subTest(q=q):
+                ours = asyncio.run(self._leaky(lost, hosts=hosts).query(request=q))
+                main = asyncio.run(self._main_reading(self._leaky(lost, hosts=hosts)).query(request=q))
+                self.assertEqual(ours, main)
+                self.assertNotIn("vCenter disconnect", json.dumps(ours, ensure_ascii=False))
+
+        class Down(DisconnectClient):
+            async def send(self, prepared):
+                if (prepared.query or {}).get("resourceKind") == "HostSystem":
+                    return 500, {"message": "boom"}, {}
+                return await super().send(prepared)
+        svc, base = self._svc(), self._main_reading(self._svc())
+        svc.client, base.client = Down(), Down()
+        q = "ks-gpu is not responding 알림 원인"
+        self.assertEqual(asyncio.run(svc.query(request=q)), asyncio.run(base.query(request=q)))
+        # Sentences main already sent here are unchanged: another disconnect word, no alert word, a spaced device word,
+        # a path or a Korean name before it.
+        for q in ("esx08-gpu is not responding 알림, esx08 끊긴 적 있어?", "ks-gpu is not responding", "esx08 GPU is not responding 알림 원인",
+                  "esx08/gpu is not responding 알림", "서버-gpu is not responding 알림", "esx08 연결 끊김 원인"):
+            with self.subTest(q=q):
+                ours = asyncio.run(self._leaky(lost, hosts=hosts).query(request=q))
+                main = asyncio.run(self._main_reading(self._leaky(lost, hosts=hosts)).query(request=q))
+                self.assertEqual(ours, main)
+
+    def test_the_last_rungs_keep_long_names_and_frequent_drops_within_the_cap(self):
+        # #956 O-56 (#951 review): at a cap of 800 a long FQDN went 45 characters over and a host with many drops 31 over,
+        # after every rung had run. The host row (the first line names the host in full) goes, then the year of the other
+        # disconnects, then their times -- said, not silently.
+        d = DisconnectClient
+        name = "Host has lost connection to vCenter Server"
+
+        def at(day, rid):
+            return d._alert(None, name, "CRITICAL", _kst_ms(9, day, 10, 0, 0), _kst_ms(9, day, 10, 5, 0), rid)
+        longfq = [{"id": f"L{i}", "name": f"esx{i:02d}.very-long-workload-domain-name.region-a.datacenter.example.com"}
+                  for i in range(8, 20)]
+        cases = (([at(9 + i % 9, f"L{8 + i % 12}") for i in range(30)], longfq, "호스트 끊긴 적 있어?"),
+                 ([at(i, "h11") for i in range(1, 28)], None, "esx11 끊긴 원인"),
+                 ([at(9, "h11"), at(12, "h11"), at(20, "h9"), at(15, "h8")], None, "호스트 끊긴 적 있어?"),
+                 ([at(20, "h11")], None, "esx11, esx120, esx130 끊긴 적 있어?"))
+        for lost, hosts, q in cases:
+            for cap in range(750, 1510, 10):
+                out = asyncio.run(self._leaky(lost, hosts=hosts, cap=cap).query(request=q))
+                with self.subTest(q=q, cap=cap):
+                    self.assertLessEqual(wire_len(out), cap)
+                    self.assertIn("vCenter disconnect", out["reply"].splitlines()[0])
+        out = asyncio.run(self._leaky(cases[0][0], hosts=longfq, cap=800).query(request=cases[0][2]))
+        self.assertNotIn("| 호스트(Host) |", out["reply"])
+        self.assertIn("esx10.very-long-workload-domain-name.region-a.datacenter.example.com vCenter disconnect 3회",
+                      out["reply"].splitlines()[0])
+        # A host that dropped often: the year goes first, then the times become a count that says they were left out.
+        forms = {}
+        for cap in range(700, 1000, 5):
+            out = asyncio.run(self._leaky(cases[1][0], cap=cap).query(request=cases[1][2]))
+            row = next((r for r in out["reply"].splitlines() if r.startswith("| 같은 기간 다른 끊김")), "")
+            self.assertTrue(row, cap)
+            forms.setdefault("count" if "시각 생략" in row else "year" if "2026-09-2" in row else "short", cap)
+            if "시각 생략" in row:
+                self.assertIn("| 26회 (시각 생략, times omitted) |", row)
+        self.assertEqual(set(forms), {"count", "short", "year"}, forms)
+        # Where the answer fits, nothing changes: the host row and the dated times stay.
+        out = asyncio.run(self._leaky(cases[1][0], cap=2_800).query(request=cases[1][2]))
+        self.assertIn("| 호스트(Host) | esx11.rainbow.lab |", out["reply"])
+        self.assertIn("2026-09-22 10:00, 2026-09-23 10:00", out["reply"])
+
+    def test_a_host_joined_to_a_device_word_by_a_dot_is_that_host(self):
+        # #1119 QA F3 (M1): "." glues a name as "-" and "_" do -- a host named dgx-a100.nic is that host's disconnect.
+        d = DisconnectClient
+        lost = [d._alert(None, "Host has lost connection to vCenter Server", "CRITICAL", d.S, d.S + 600_000, "x1")]
+        hosts = [{"id": "x1", "name": "dgx-a100.nic"}, {"id": "h8", "name": "esx08.rainbow.lab"}]
+        out = asyncio.run(self._leaky(lost, hosts=hosts).query(request="dgx-a100.nic is not responding 알림 원인"))
+        self.assertIn("dgx-a100.nic vCenter disconnect 1회", out["reply"].splitlines()[0])
+
+    def test_a_glued_full_name_is_not_answered_by_its_short_name_twin(self):
+        # #1119 Codex review P2: with dgx-a100.nic and dgx-a100.disk both hosts, "dgx-a100.nic is not responding alert"
+        # passed the inventory check but the picker went by the short name dgx-a100 and took both; the later disconnect
+        # of .disk was the answer for .nic.
+        d = DisconnectClient
+        name = "Host has lost connection to vCenter Server"
+        lost = [d._alert(None, name, "CRITICAL", d.S - 86_400_000, d.S - 86_000_000, "n1"),
+                d._alert(None, name, "CRITICAL", d.S, d.S + 600_000, "k1")]
+        hosts = [{"id": "n1", "name": "dgx-a100.nic"}, {"id": "k1", "name": "dgx-a100.disk"},
+                 {"id": "h8", "name": "esx08.rainbow.lab"}]
+        for q in ("dgx-a100.nic is not responding alert", "DGX-A100.NIC is not responding 알림 원인"):
+            svc = self._leaky(lost, hosts=hosts)
+            asked, orig = [], svc.client.send
+
+            async def send(p, orig=orig, asked=asked):
+                if p.method == "POST" and "alertCriticality" in (p.body or {}):
+                    asked.append(p.body["resourceId"])
+                return await orig(p)
+            svc.client.send = send
+            out = asyncio.run(svc.query(request=q))
+            with self.subTest(q=q):
+                self.assertIn("dgx-a100.nic vCenter disconnect 1회", out["reply"].splitlines()[0])
+                self.assertEqual(out["used"]["hosts"], ["dgx-a100.nic"])
+                self.assertNotIn("dgx-a100.disk", out["reply"])
+                self.assertEqual(asked, [["n1"]])
+        # #1119 Codex review P2 (2nd): both twins named in full stay targets -- they used to remove each other, leave
+        # nothing picked and query every host, so esx08's newer disconnect could become the answer.
+        svc = self._leaky(lost + [d._alert(None, name, "CRITICAL", d.S + 900_000, d.S + 999_000, "h8")], hosts=hosts)
+        asked, orig = [], svc.client.send
+
+        async def send2(p, orig=orig, asked=asked):
+            if p.method == "POST" and "alertCriticality" in (p.body or {}):
+                asked.append(p.body["resourceId"])
+            return await orig(p)
+        svc.client.send = send2
+        out = asyncio.run(svc.query(
+            request="dgx-a100.nic is not responding alert and dgx-a100.disk is not responding alert"))
+        self.assertCountEqual(out["used"]["hosts"], ["dgx-a100.disk", "dgx-a100.nic"])
+        self.assertTrue(asked and all("h8" not in a for a in asked), asked)
+        self.assertNotIn("esx08", out["reply"])
+        # #1119 Codex review P2 (3rd): "A and B are not responding" glues only B; A, said in full, stays a target.
+        for q in ("dgx-a100.nic and dgx-a100.disk are not responding alert", "dgx-a100.nic, dgx-a100.disk is not responding 알림"):
+            svc = self._leaky(lost, hosts=hosts)
+            asked3, orig = [], svc.client.send
+
+            async def send3(p, orig=orig, asked3=asked3):
+                if p.method == "POST" and "alertCriticality" in (p.body or {}):
+                    asked3.append(p.body["resourceId"])
+                return await orig(p)
+            svc.client.send = send3
+            out = asyncio.run(svc.query(request=q))
+            with self.subTest(q=q):
+                self.assertCountEqual(out["used"]["hosts"], ["dgx-a100.disk", "dgx-a100.nic"])
+                self.assertTrue(asked3 and all(sorted(a) == ["k1", "n1"] for a in asked3), asked3)
+        # #1119 Codex review P2 (4th): the full name given as `name` is that host only, too.
+        svc = self._leaky(lost, hosts=hosts)
+        asked4, orig = [], svc.client.send
+
+        async def send4(p, orig=orig, asked4=asked4):
+            if p.method == "POST" and "alertCriticality" in (p.body or {}):
+                asked4.append(p.body["resourceId"])
+            return await orig(p)
+        svc.client.send = send4
+        out = asyncio.run(svc.query(request="dgx-a100.nic is not responding alert", name="dgx-a100.nic"))
+        self.assertEqual(out["used"]["hosts"], ["dgx-a100.nic"])
+        self.assertEqual(asked4, [["n1"]])
+        # The short name alone is as before: both hosts, the later disconnect first.
+        out = asyncio.run(self._leaky(lost, hosts=hosts).query(request="dgx-a100 is not responding"))
+        self.assertCountEqual(out["used"]["hosts"], ["dgx-a100.disk", "dgx-a100.nic"])
+        self.assertIn("dgx-a100.disk vCenter disconnect 1회", out["reply"].splitlines()[0])
+        # A short glued name (ks-gpu for ks-gpu.corp.lab) still finds its host.
+        out = asyncio.run(self._leaky(lost, hosts=hosts + [{"id": "g1", "name": "ks-gpu.corp.lab"}]).query(
+            request="ks-gpu is not responding 알림 원인"))
+        self.assertEqual(out["used"]["hosts"], ["ks-gpu.corp.lab"])
+
+    def test_the_host_list_is_read_once_when_a_glued_name_is_no_host(self):
+        # #1119 QA F4: query() read the host list, declined, and _shared_routes read it again (0 -> 2 reads; a stalled
+        # Operations waited out the timeout twice). Within one request it is read once.
+        d = DisconnectClient
+        lost = [d._alert(None, "Host has lost connection to vCenter Server", "CRITICAL", d.S, d.S + 600_000, "g1")]
+        hosts = [{"id": "g1", "name": "ks-gpu"}, {"id": "h8", "name": "esx08.rainbow.lab"}]
+        for q, reads in (("vm-gpu is not responding 알림 원인", 1), ("esx08-gpu is not responding 알림", 1),
+                         ("ks-gpu is not responding 알림 원인", 1), ("esx08 GPU is not responding 알림 원인", 0)):
+            svc = self._leaky(lost, hosts=hosts)
+            n = {"host": 0}
+            orig = svc.client.send
+
+            async def send(p, orig=orig, n=n):
+                if (p.query or {}).get("resourceKind") == "HostSystem":
+                    n["host"] += 1
+                return await orig(p)
+            svc.client.send = send
+            asyncio.run(svc.query(request=q))
+            self.assertEqual(n["host"], reads, q)
+        # Called on its own (ops_top_n, ops_get_metric) the shared routes still decide for themselves.
+        svc = self._leaky(lost, hosts=hosts)
+        out = asyncio.run(svc._shared_routes("ks-gpu is not responding 알림 원인", budget=2_000))
+        self.assertIn("ks-gpu vCenter disconnect 1회", out["reply"])
+
+    def test_a_full_page_keeps_its_lower_bound_down_to_the_last_rung(self):
+        # #1119 QA F2·F3 (M11): a full alert page with a long FQDN went 29 over at 800; the other disconnects, once a
+        # count, keep "이상" (the page may hold more), and the last rung drops that row since the first line has the count.
+        d = DisconnectClient
+        name = "Host has lost connection to vCenter Server"
+        longfq = [{"id": f"L{i}", "name": f"esx{i:02d}.very-long-workload-domain-name.region-a.datacenter.example.com"}
+                  for i in range(8, 20)]
+        lost = [d._alert(None, name, "CRITICAL", _kst_ms(9, 1 + i % 27, i % 24, 0, 0), _kst_ms(9, 1 + i % 27, i % 24, 5, 0), "L10")
+                for i in range(1000)]
+        seen = set()
+        for cap in range(800, 1205, 5):
+            out = asyncio.run(self._leaky(lost, hosts=longfq, cap=cap).query(request="esx10 끊긴 적 있어?"))
+            with self.subTest(cap=cap):
+                self.assertLessEqual(wire_len(out), cap)
+                self.assertIn("1000회 이상", out["reply"].splitlines()[0])
+                row = next((r for r in out["reply"].splitlines() if r.startswith("| 같은 기간 다른 끊김")), "")
+                if "시각 생략" in row:
+                    self.assertIn("| 999회 이상 (시각 생략, times omitted) |", row)
+                seen.add("count" if "시각 생략" in row else "gone" if not row else "times")
+        self.assertTrue({"count", "gone", "times"} <= seen, seen)
+
+    def test_other_disconnects_across_a_new_year_keep_the_year(self):
+        # MM-DD across December and January would read as one year; then the times go straight to a count.
+        d = DisconnectClient
+        name = "Host has lost connection to vCenter Server"
+        import datetime as _dt
+        kst = _dt.timezone(_dt.timedelta(hours=9))
+
+        def at(y, m, day):
+            ms = int(_dt.datetime(y, m, day, 10, 0, tzinfo=kst).timestamp() * 1000)
+            return d._alert(None, name, "CRITICAL", ms, ms + 300_000, "h11")
+        lost = [at(2025, 12, day) for day in range(20, 32)] + [at(2026, 1, day) for day in range(1, 6)]
+        for cap in range(700, 1000, 5):
+            out = asyncio.run(self._leaky(lost, cap=cap).query(request="esx11 끊긴 원인"))
+            row = next((r for r in out["reply"].splitlines() if r.startswith("| 같은 기간 다른 끊김")), "")
+            with self.subTest(cap=cap):
+                self.assertTrue("2025-12-31 10:00" in row or "2026-01-01" in row or "시각 생략" in row, row)
+                self.assertNotRegex(row, r"\| (?:\d\d-\d\d \d\d:\d\d, )")
+
     def test_the_lost_connection_search_filters_by_criticality(self):
         svc = self._svc()
         asyncio.run(svc.query(request=self.Q))
@@ -3238,6 +4113,275 @@ class TestHostDisconnectGivesCircumstancesNotACause(unittest.TestCase):
         # reply 만 -- "없음" 이 뒤집힐 수 있는 data·note 는 싣지 않는다.
         self.assertIn("vCenter disconnect 알람 0건입니다.", out["reply"])
 
+    def _full_page(self, lost):
+        """끊김 찾기가 1,000건 꽉 찬 쪽을 돌려주는 대역 -- 다른 객체의 CRITICAL 알림 999건(또는 1,000건) + 물은 호스트의 끊김.
+        A double whose disconnect search returns a full 1,000-alert page: other objects' CRITICAL alerts plus the host's."""
+        svc = self._svc(lost=lost, cap=2_800)
+        client = svc.client
+        send = client.send
+
+        async def full(prepared):
+            status, body, h = await send(prepared)
+            if prepared.method == "POST" and "alertCriticality" in (prepared.body or {}):
+                own = body["alerts"]
+                body = {"alerts": own + [client._alert("vSAN object health", "CRITICAL", client.S - 60_000 * i, None, "vc1")
+                                          for i in range(1000 - len(own))]}
+            return status, body, h
+        client.send = full
+        return svc
+
+    def test_a_full_alert_page_makes_zero_no_verdict(self):
+        """#956 O-56: 1,000건 쪽이 꽉 찼는데 "0건입니다" 로 단정했다 -- 그 밖에 끊김이 있을 수 있다.
+        A full page answered "0" as a verdict; disconnects past it may exist."""
+        out = asyncio.run(self._full_page(lost=False).query(request=self.Q))
+        self.assertIn("읽은 알림 1,000건 안에서 vCenter disconnect 알람 0건입니다 (알림 1,000건 상한 -- 더 있을 수 있어 전체는 확인 못 함", out["reply"])
+        self.assertEqual(out["used"]["alerts_read"], "1000 (page full)")
+
+    def test_a_full_alert_page_makes_the_count_a_lower_bound(self):
+        out = asyncio.run(self._full_page(lost=True).query(request=self.Q))
+        self.assertIn("vCenter disconnect 1회 이상입니다 (알림 1,000건 상한 -- 더 있을 수 있어 전체는 확인 못 함, alert page full).", out["reply"])
+        self.assertIn("Disconnected", out["reply"])
+        # note 도 하한과 "읽은 것 중" 을 말한다(#1017 리뷰 P3-4). / The note says the lower bound too.
+        svc = self._full_page(lost=True)
+        svc.config.max_response_chars = 20_000
+        note = asyncio.run(svc.query(request=self.Q))["note"]
+        self.assertIn("연결 끊김 1회 이상(읽은 알림 1,000건 기준), 읽은 것 중 가장 최근 것", note)
+
+    def test_a_failed_disconnect_search_is_not_zero(self):
+        """#1017 리뷰 P2-1: 403·500·시간 초과가 "disconnect 알람 0건입니다" 로 나갔다.
+        A failed search went out as zero disconnects."""
+        for status in (403, 500):
+            svc = self._svc(lost=False)
+            send = svc.client.send
+
+            async def failing(prepared, send=send, status=status):
+                if prepared.method == "POST" and "alertCriticality" in (prepared.body or {}):
+                    return status, {"message": "nope"}, {}
+                return await send(prepared)
+            svc.client.send = failing
+            out = asyncio.run(svc.query(request=self.Q))
+            with self.subTest(status=status):
+                self.assertNotIn("0건입니다", str(out))
+                self.assertIn("알림 조회 실패", str(out))
+
+    def test_other_counts_in_a_full_page_are_lower_bounds_too(self):
+        """#1017 리뷰 P2-2: 첫 줄은 "N회 이상" 인데 다른 호스트 칸은 "esx10 3회" 로 정확한 수처럼 읽혔다.
+        The other hosts' counts read as exact beside a lower-bound head line."""
+        svc = self._full_page(lost=True)
+        send = svc.client.send
+
+        async def more(prepared):
+            status, body, h = await send(prepared)
+            if prepared.method == "POST" and "alertCriticality" in (prepared.body or {}):
+                body = {"alerts": [svc.client._alert("Host has lost connection to vCenter Server", "CRITICAL",
+                                                     svc.client.S - 3_600_000 * i, None, "h9") for i in (1, 2)]
+                        + [svc.client._alert("Host has lost connection to vCenter Server", "CRITICAL",
+                                             svc.client.S - 3_600_000 * 3, None, "h8")]
+                        + body["alerts"][:997]}
+            return status, body, h
+        svc.client.send = more
+        svc.config.max_response_chars = 20_000
+        out = asyncio.run(svc.query(request="9월 21일 호스트 끊긴 적 있어?"))
+        self.assertIn("esx09 2회 이상", out["reply"])
+        self.assertRegex(out["reply"], r"같은 기간 다른 끊김\(other disconnects\) \| [^\n]*\(읽은 것 중\) \|")
+        for cap in (900, 950, 1000):
+            svc.config.max_response_chars = cap
+            out = asyncio.run(svc.query(request="9월 21일 호스트 끊긴 적 있어?"))
+            with self.subTest(cap=cap):
+                self.assertNotRegex(out["reply"], r"\| \d+대 \d+회 \|")
+                self.assertIn("읽은 것 중 1대 2회", out["reply"])
+
+    def test_the_full_page_mark_stays_within_the_cap(self):
+        # 표시는 줄어도 빠지지 않는다; 바닥(734)은 main(710)보다 조금 길다 -- 그 위의 상한에서 넘지 않는다.
+        # The mark shortens but stays; above the floor the answer fits.
+        for lost in (True, False):
+            for cap in range(740, 1310, 10):
+                svc = self._full_page(lost)
+                svc.config.max_response_chars = cap
+                out = asyncio.run(svc.query(request=self.Q))
+                with self.subTest(lost=lost, cap=cap):
+                    self.assertLessEqual(wire_len(out), cap)
+                    self.assertIn("1,000건 상한", out["reply"])
+                    if lost:
+                        self.assertIn("1회 이상입니다", out["reply"])
+
+    def test_a_page_short_of_full_says_nothing_of_it(self):
+        # 작은 상한에서도 안 찬 쪽은 main 의 행을 그대로 둔다(#1017 리뷰 P3-4: 주변 알림 행 빼기가 꽉 찬 쪽만인지).
+        # A page short of full keeps main's rows at small caps too.
+        for lost in (True, False):
+            for cap in (720, 760, 1000):
+                out = asyncio.run(self._svc(lost=lost, cap=cap).query(request=self.Q))
+                with self.subTest(lost=lost, cap=cap):
+                    self.assertNotIn("1,000건", out["reply"])
+                    self.assertNotIn("alerts_read", out.get("used", {}))
+                    if lost:
+                        self.assertIn("주변 1시간 다른 알람", out["reply"])
+
+    def test_a_not_responding_alert_with_a_how_to_setting_or_definition_tail_is_not_the_disconnect_table(self):
+        # #1119 QA F1: "<host> not responding 알림" + a how-to, setting or definition tail was the host's disconnect table
+        # (main too, with esx08). The disconnect phrase only names the alert there; such a sentence goes where main sends it
+        # without the disconnect phrase, byte for byte. Only a tail that is wholly one closed form leaves (#1124 QA round 2).
+        d = DisconnectClient
+        lost = [d._alert(None, "Host has lost connection to vCenter Server", "CRITICAL", d.S, d.S + 600_000, "g1"),
+                d._alert(None, "Host has lost connection to vCenter Server", "CRITICAL", d.S - 86_400_000, d.S - 86_000_000, "h8")]
+        hosts = [{"id": "g1", "name": "ks-gpu"}, {"id": "h8", "name": "esx08.rainbow.lab"}, {"id": "h9", "name": "esx09.rainbow.lab"}]
+        tails = ("알림 뜨면 어떻게 해?", "알림 설정 어디서 바꿔?", "alert threshold 바꾸려면", "알림 정의가 뭐야?",
+                 "알림 심각도 뭐야", "알림 어디서 봐?", "alert definition", "alert severity", "alert threshold",
+                 "alert settings", "알림 없애려면", "알림 어떻게 해결해?", "알림 어떻게 꺼?", "알림 어떻게 대응해?",
+                 "알림 무시해도 돼?", "알림 how do I disable it", "알림이 뭐야?", "알림 조치 방법", "알림 임계값", "알림 방지하려면",
+                 "알림 무슨 뜻이야?", "알림 의미가 뭐야?", "alert what does it mean", "알림 끄는 법", "알림 뜨면 어떻게 돼?",
+                 "알림이 뜨면 어떻게 대처해야 하나요?", "알림 뜨면 뭐 해야 돼?", "알림 임계치 바꾸려면?", "알림 정의 알려줘",
+                 "alert threshold setting", "알림 어떻게 설정해?", "알림정의", "알림  설정   어디서 바꿔 ？")
+        for host in ("ks-gpu", "esx08", "ESX08"):
+            for tail in tails:
+                q = f"{host} is not responding {tail}"
+                with self.subTest(q=q):
+                    self.assertFalse(self._leaky(lost, hosts=hosts)._asks_about_disconnect(q))
+                    ours = asyncio.run(self._leaky(lost, hosts=hosts).query(request=q))
+                    self.assertNotIn("vCenter disconnect", json.dumps(ours, ensure_ascii=False))
+                    plain = asyncio.run(self._leaky(lost, hosts=hosts).query(request=f"{host} {tail}"))
+                    self.assertEqual(ours, plain)
+        # The shared routes (ops_top_n, ops_get_metric) read the same way.
+        out = asyncio.run(self._leaky(lost, hosts=hosts)._shared_routes("esx08 is not responding 알림 정의가 뭐야?", budget=2_000))
+        self.assertNotIn("vCenter disconnect", json.dumps(out or {}, ensure_ascii=False))
+        # Everything off that short list keeps the table, as on main: an accepted-tail list (round 1) dropped 64 of 86
+        # ordinary disconnect-fact sentences (#1124 QA F1).
+        for tail in ("알림 원인", "알림 원인 좀 알려줘", "알림 발생 원인", "알림이 왜 떴어?", "알림 왜 떴는지 알려줘",
+                     "알림 언제 처음 떴어?", "알림 지난주에 몇 번 떴어?", "알림 이번 달 이력", "알림 계속 떠요 원인이 뭐야",
+                     "알림 어떻게 된 거야?", "알림 점검해줘", "알림 분석해줘", "알림 봐줘", "알림 체크해줘", "알림 무슨 일이야?",
+                     "알림 뭐가 문제야?", "알림 떴는데 뭐야?", "알림 목록", "알림 안 없어져요", "알림 아니고?", "alert what happened",
+                     "alert investigate", "alert check", "alert why did it fire", "alert show history", "알림 원인？", "알림",
+                     "알림 정리해줘", "알림 괜찮아?", "알림 상세히 보여줘"):
+            q = f"esx08 is not responding {tail}"
+            with self.subTest(q=q):
+                out = asyncio.run(self._leaky(lost, hosts=hosts).query(request=q))
+                self.assertIn("esx08.rainbow.lab vCenter disconnect 1회", out["reply"].splitlines()[0])
+        out = asyncio.run(self._leaky(lost, hosts=hosts).query(request="esx08 응답 없음 경보 점검해줘"))
+        self.assertIn("esx08.rainbow.lab vCenter disconnect 1회", out["reply"].splitlines()[0])
+        # Left as they were: no alert word, or a disconnect phrase after the alert word asks about the disconnect itself;
+        # a how-to with "방법" still goes to the documentation gate before any of this.
+        for q in ("esx08 not responding 뜨면 어떻게 해?", "esx08 연결 끊기면 어떻게 해?", "esx08 not responding",
+                  "esx08 GPU is not responding 알림인데 호스트 연결 끊긴 거야? 설정", "esx08 연결 끊김 알림 기록"):
+            with self.subTest(q=q):
+                self.assertTrue(self._leaky(lost, hosts=hosts)._asks_about_disconnect(q))
+        out = asyncio.run(self._leaky(lost, hosts=hosts).query(request="ks-gpu is not responding 알림 해결 방법"))
+        self.assertNotIn("vCenter disconnect", json.dumps(out, ensure_ascii=False))
+
+    def test_a_fact_question_with_a_how_to_or_setting_word_in_it_keeps_the_disconnect_table(self):
+        # #1124 QA round 2 N1: round 2 searched the tail for a blocked word anywhere, and 23 fact questions that merely
+        # contain one ("설정", "임계치", "어떻게", "심각도", "…면", "threshold", "how do I") lost main's disconnect table.
+        # The tail must now be wholly one closed form; any other word keeps the table, as on main.
+        d = DisconnectClient
+        lost = [d._alert(None, "Host has lost connection to vCenter Server", "CRITICAL", d.S, d.S + 600_000, "g1"),
+                d._alert(None, "Host has lost connection to vCenter Server", "CRITICAL", d.S - 86_400_000, d.S - 86_000_000, "h8")]
+        hosts = [{"id": "g1", "name": "ks-gpu"}, {"id": "h8", "name": "esx08.rainbow.lab"}, {"id": "h9", "name": "esx09.rainbow.lab"}]
+        for tail in ("알림 뜬 거면 재부팅된 거야?", "알림 설정 말고 실제 발생 시각 알려줘", "알림 심각도 뭐였어? 언제 떴어?",
+                     "알림 몇 번 떴는지 보면 돼?", "알림 전면 장애야?", "알림 하드웨어 측면 원인 있어?", "알림 화면 캡처 있어?",
+                     "알림 뜰 때 CPU 임계치 넘었어?", "알림 뜨기 전에 메모리 임계치 넘었었나?", "알림 지금 어떻게 돼?",
+                     "알림 어떻게 돼?", "알림 어떻게 처리됐어?", "알림 처리됐어?", "알림 어떻게 하다 뜬 거야?",
+                     "alert how do I know when it started?", "alert severity was critical?", "alert impact on VMs?",
+                     "알림 영향으로 vMotion 실패했어?", "알림 뜬 뒤 설정 바뀌었나?", "알림 상태 변경 이력 보여줘",
+                     "알림 어디서 난 거야?", "알림 네트워크 문제가 아니라면 원인 뭐야?", "알림 다시 떴는지 보려면 어디 봐?",
+                     "알림 뜨면서 재부팅됐어?", "알림 뜬 다음 어떻게 됐어?", "알림이 vSAN 에 영향 있어?",
+                     "알림 원인 그리고 HA 영향", "알림이 뜨면 HA 동작해?", "알림 뜨면 vm 은 어떻게 돼?", "알림 확인해줘",
+                     # "확인·봐" are a how-to only with 어떻게/어디서; a closed head after a fact word is not the whole tail.
+                     "알림 확인해", "알림 봐", "알림 원인이랑 심각도",
+                     "알림 원인 아니고 esx08 발생 이력 보여줘",
+                     # Another alert's definition in a later clause is not this alert's tail (#1124 Codex P2).
+                     "원인 알려줘 그리고 CPU 알림 정의가 뭐야?", "알림 원인 알려주고 메모리 알림은 어떻게 꺼?"):
+            q = f"esx08 not responding {tail}"
+            with self.subTest(q=q):
+                svc = self._leaky(lost, hosts=hosts)
+                self.assertTrue(svc._asks_about_disconnect(q))
+                out = asyncio.run(svc.query(request=q))
+                self.assertIn("esx08.rainbow.lab vCenter disconnect 1회", out["reply"].splitlines()[0])
+        out = asyncio.run(self._leaky(lost, hosts=hosts).query(request="esx08 lost connection alert 떴는데 threshold 넘은 거야?"))
+        self.assertIn("esx08.rainbow.lab vCenter disconnect 1회", out["reply"].splitlines()[0])
+        # The closed form, piece by piece: "어떻게 돼" is a how-to only after a condition clause; a past ending is a fact.
+        closed = ToolService._ALERT_NOT_FACT_TAIL
+        for tail in ("뜨면 어떻게 돼?", "뜰 때 어떻게 해?", "발생하는 경우 어떻게 대응해야 돼?", "threshold", "임계치 바꾸려면",
+                     "어떻게 처리해야 하나요?", "설정해도 돼?"):
+            self.assertTrue(closed.fullmatch(tail), tail)
+        for tail in ("지금 어떻게 돼?", "어떻게 돼?", "어떻게 처리됐어?", "어떻게 처리했어?", "threshold 넘었어?",
+                     "임계치 바꿨어?", "설정 바뀌었나?", "심각도 뭐였어?", "뜬 거면 재부팅된 거야?", "확인해줘"):
+            self.assertFalse(closed.fullmatch(tail), tail)
+
+    def test_not_a_but_b_asks_about_b_only_when_b_names_a_host(self):
+        # #1119 QA F1: "ks-gpu is not responding 알림 아니고 esx08 끊김 원인" answered with ks-gpu, the host set aside.
+        # #1124 QA F2: split only when B names a host -- round 1 split every "아니고" for routing and fell back to the whole
+        # sentence only for names, so "원인이 네트워크 아니고 전원이야?" left the route and "원인 아니고 이력 보여줘" got raw JSON.
+        set_clock_kst(self, "2026-12-23T14:00")                       # "9월 21일" is the latest one: another year's from 2027-09-21 on
+        d = DisconnectClient
+        lost = [d._alert(None, "Host has lost connection to vCenter Server", "CRITICAL", d.S, d.S + 600_000, "g1"),
+                d._alert(None, "Host has lost connection to vCenter Server", "CRITICAL", d.S - 86_400_000, d.S - 86_000_000, "h8")]
+        hosts = [{"id": "g1", "name": "ks-gpu"}, {"id": "h8", "name": "esx08.rainbow.lab"}, {"id": "h9", "name": "esx09.rainbow.lab"}]
+        e8, e9 = "esx08.rainbow.lab", "esx09.rainbow.lab"
+        for q, want in (("ks-gpu is not responding 알림 아니고 esx08 끊김 원인", [e8]),
+                        ("esx08 is not responding 알림 아니고 esx09 끊김 원인", [e9]),
+                        ("esx08 is not responding 알림이 아니라 esx09 끊긴 원인", [e9]),
+                        ("esx08 아니구 esx09 not responding 원인", [e9]),
+                        ("ESX08 아니고 ESX09 NOT RESPONDING 원인", [e9]),
+                        ("esx08 이 아니라 esx09.rainbow.lab not responding 원인", [e9]),
+                        ("esx08 아니고 esx09 도 아니고 ks-gpu not responding 원인", ["ks-gpu"]),
+                        # B names only an inventory host: the sentence is still the disconnect question, B the target.
+                        ("esx08,esx09 not responding 아니고 ks-gpu 원인", ["ks-gpu"]),
+                        ("esx08 not responding 아니고 esx09 랑 ks-gpu 끊긴 원인", ["ks-gpu", e9]),
+                        # B names no host: A set aside a cause or a wording, so the whole sentence is the question.
+                        ("esx08 not responding 이 아니라 disconnected 알림 원인", [e8]),
+                        ("esx08 not responding 인데 재부팅이 아니라 네트워크 때문이야?", [e8]),
+                        ("esx08 not responding 원인 아니고 이력 보여줘", [e8]),
+                        ("esx08 not responding 원인이 네트워크 아니고 전원이야?", [e8]),
+                        ("esx08 not responding 원인 스위치 아니고 NIC 이야?", [e8]),
+                        ("esx08 not responding 알림 원인이 스토리지가 아니라 네트워크야?", [e8]),
+                        ("esx08 not responding 하드웨어 문제 아니고 vCenter 쪽이야?", [e8]),
+                        # "뿐(만) 아니라" is "both", not "not A".
+                        ("esx08 뿐 아니라 esx09 도 not responding 알림 원인", [e8, e9]),
+                        ("esx08 뿐만 아니라 esx09 not responding 원인", [e8, e9]),
+                        # Particle-bearing additive forms (#1124 Codex P2, QA r3 P3-4).
+                        ("esx08뿐만이 아니라 esx09도 not responding 원인 알려줘", [e8, e9]),
+                        ("esx08 만이 아니라 esx09 도 not responding 원인", [e8, e9]),
+                        ("esx08 만 아니라 esx09 도 not responding 원인", [e8, e9]),
+                        ("esx08 뿐이 아니라 esx09 도 not responding 원인", [e8, e9]),
+                        # B names only the host A already named: A set aside a wording, not the host (#1124 QA round 2 N1).
+                        ("esx08 not responding 알림 원인 아니고 esx08 발생 이력 보여줘", [e8]),
+                        # A cause set aside after A's host, B offering another cause that names a host: still A's host
+                        # (#1124 Codex P2).
+                        ("esx08 not responding 알림 원인이 네트워크가 아니라 esx09 유지보수 때문이야?", [e8]),
+                        ("esx08 not responding 이유가 전원 아니고 esx09 vMotion 탓이야?", [e8]),
+                        # B is nothing but a host: an ellipsis asking A's question of B (#1124 QA round 2 N2).
+                        ("esx09 not responding 알림 몇 번 떴어? esx09 아니고 esx08", [e8]),
+                        ("esx08 not responding 알림 아니고요 esx09 은요?", [e9]),
+                        # The polite ending goes with the correction (#1124 Codex P2).
+                        ("esx08 not responding 알림 아니고요 esx09 끊김 원인", [e9]),
+                        ("esx08 not responding 알림이 아니라요, esx09 not responding 원인", [e9]),
+                        # The domain is part of the name in an ellipsis (#1124 Codex P2).
+                        ("esx08 not responding 알림 아니고 esx09.rainbow.lab", [e9]),
+                        ("esx08 not responding 알림 아니고 ESX09.rainbow.lab 은요?", [e9])):
+            with self.subTest(q=q):
+                svc = self._leaky(lost, hosts=hosts)
+                self.assertTrue(svc._asks_about_disconnect(q))
+                out = asyncio.run(svc.query(request=q))
+                self.assertEqual(sorted(out["used"]["hosts"]), sorted(want))
+        # The period is still read from the whole sentence.
+        out = asyncio.run(self._leaky(lost, hosts=hosts).query(request="9월 21일 esx08 is not responding 알림 아니고 esx09 끊김 원인"))
+        self.assertEqual(out["used"]["period"], "2026-09-21 00:00 ~ 2026-09-22 00:00")
+        # A B that names a host but asks no disconnect question leaves the route.
+        self.assertFalse(self._leaky(lost, hosts=hosts)._asks_about_disconnect("esx08 not responding 아니고 esx09 vmnic 문제야?"))
+        # Only a B with a host splits, so "아니라면 뭐야?", "아니고?" and a cause set aside never split.
+        for q in ("esx08 끊긴 거 아니고?", "esx08 끊긴 거 아니고 ?", "esx08 not responding 알림 아니라면 뭐야?",
+                  "esx08 not responding 원인 아니고 이력 보여줘", "esx08 아니고 ks-gpu 원인"):
+            self.assertEqual(ToolService._disconnect_subject(q), q)
+        self.assertEqual(ToolService._disconnect_subject("esx08 아니고 ks-gpu 원인", ["ks-gpu"]), "ks-gpu 원인")
+        self.assertEqual(ToolService._disconnect_subject("esx08 아니고 ks-gpu01 원인", ["ks-gpu"]), "esx08 아니고 ks-gpu01 원인")
+        self.assertEqual(ToolService._disconnect_subject("esx08 아니고 vm-esx09x 원인"), "esx08 아니고 vm-esx09x 원인")
+        self.assertEqual(ToolService._disconnect_subject("esx08 원인 아니고 esx08 이력"), "esx08 원인 아니고 esx08 이력")
+        self.assertEqual(ToolService._disconnect_subject("esx08 원인 아니고 esx08 랑 esx09 이력"), "esx08 랑 esx09 이력")
+        # Only a bare host is an ellipsis; a B that asks something of its own is judged on its own.
+        self.assertTrue(ToolService._names_only_hosts("esx08"))
+        self.assertTrue(ToolService._names_only_hosts("요 esx09 은요?"))
+        self.assertFalse(ToolService._names_only_hosts("esx09 vmnic 문제야?"))
+        self.assertFalse(ToolService._names_only_hosts("esx09 이력"))
+
     def test_a_how_to_question_still_goes_to_the_documentation_gate(self):
         out = asyncio.run(self._svc().query(request="호스트가 Not Responding 일 때 해결 방법"))
         self.assertNotIn("연결 끊김", str(out.get("data", "")))
@@ -3250,6 +4394,129 @@ class TestHostDisconnectGivesCircumstancesNotACause(unittest.TestCase):
                          (_kst_ms(9, 21, 0, 0), _kst_ms(9, 22, 0, 0)))
         self.assertEqual(svc._parse_time_range("어젯밤 호스트", now_ms=now),
                          (_kst_ms(10, 6, 18, 0), _kst_ms(10, 7, 9, 0)))
+
+
+class TestDisconnectNameForms(unittest.TestCase):
+    """#956 O-56: 범위·목록·인벤토리 꼴의 이름. 앞 이름 하나만 대상이 되어 가운데 호스트와 없는 이름이 말없이 빠졌고, IP 호스트의
+    짧은 이름 "10" 이 "최근 10일" 에 맞았다. / Range, list and inventory-shaped names: only the first name was a target and
+    the hosts between and absent names went in silence; an IP host's short "10" matched "최근 10일"."""
+
+    INV = {"esx": [f"esx{i:02d}.rainbow.lab" for i in range(8, 13)],
+           "ip": ["esx08.rainbow.lab", "10.0.0.1", "10.0.0.2"],
+           "kr": ["esx08.rainbow.lab", "ks-esx-01.lab", "ks-esx-02.lab"],
+           "node": ["esx08.rainbow.lab", "node01.lab", "node02.lab"],
+           "ip4": ["10.0.0.1", "10.0.0.2", "10.0.0.3"]}
+
+    def ask(self, inv, q):
+        index = ApiIndex()
+        index.add_spec(DISCONNECT_SPEC, "product")
+        client = DisconnectClient(True, None)
+        client.HOSTS = [{"id": "h8" if n.startswith("esx08") else f"x{i}", "name": n} for i, n in enumerate(self.INV[inv])]
+        out = asyncio.run(ToolService(Config(api_host="product", api_user="u", api_password="p", max_response_chars=2800),
+                                      index, client).query(request=q))
+        used = out.get("used") or {}
+        return used.get("hosts"), used.get("not_found"), out
+
+    def test_a_range_or_list_takes_the_hosts_between(self):
+        four = [f"esx{i:02d}.rainbow.lab" for i in (8, 9, 10, 11)]
+        for q in ("9월 21일 esx08~11 호스트 끊긴 적 있어?", "9월 21일 esx08-11 호스트 끊긴 적 있어?",
+                  "9월 21일 esx08~esx11 끊긴 적 있어?", "9월 21일 esx08 부터 esx11 까지 끊긴 적 있어?"):
+            with self.subTest(q):
+                self.assertEqual(sorted(self.ask("esx", q)[0]), four)
+        self.assertEqual(sorted(self.ask("esx", "9월 21일 esx08, 09, 10 끊긴 적 있어?")[0]), four[:3])
+        self.assertEqual(sorted(self.ask("esx", "9월 21일 esx08/09 끊긴 적 있어?")[0]), four[:2])
+        self.assertEqual(sorted(self.ask("node", "9월 21일 node01~02 끊긴 적 있어?")[0]), ["node01.lab", "node02.lab"])
+
+    def test_numbers_of_a_range_or_list_not_in_the_inventory_are_named(self):
+        hosts, absent, out = self.ask("esx", "9월 21일 esx08,09,15 끊긴 적 있어?")
+        self.assertEqual(absent, ["esx15"])
+        self.assertIn("'esx15': Operations 에 없는 호스트 이름", out["reply"])
+        hosts, absent, out = self.ask("esx", "9월 21일 esx08~15 호스트 끊긴 적 있어?")
+        self.assertEqual((hosts, absent), (5, ["esx13", "esx14", "esx15"]))
+
+    def test_absent_names_shaped_like_the_inventory_are_named(self):
+        for inv, q, name in (("kr", "9월 21일 esx08, ks-esx-05 끊긴 적 있어?", "ks-esx-05"),
+                             ("node", "9월 21일 esx08, node07 끊긴 적 있어?", "node07"),
+                             ("ip", "9월 21일 esx08, 10.0.0.9 끊긴 적 있어?", "10.0.0.9")):
+            with self.subTest(q):
+                hosts, absent, out = self.ask(inv, q)
+                self.assertEqual((hosts, absent), (["esx08.rainbow.lab"], [name]))
+        _, _, out = self.ask("node", "9월 21일 node07, node08 끊긴 적 있어?")
+        self.assertEqual(out.get("error"), "not_found")
+
+    def test_an_ip_host_is_found_by_its_whole_address_only(self):
+        self.assertEqual(self.ask("ip", "esx08 최근 10일 끊긴 적 있어?")[0], ["esx08.rainbow.lab"])
+        self.assertEqual(self.ask("ip", "9월 21일 10.0.0.1 끊긴 적 있어?")[0], ["10.0.0.1"])
+        self.assertEqual(self.ask("ip", "VCF 9.0.1.0 업그레이드 후 esx08 끊긴 적 있어?")[:2], (["esx08.rainbow.lab"], None))
+
+    def test_an_ip_range_or_list_takes_the_addresses_between(self):
+        # #1019 review P2-1: the short "10" picked every IP host by luck before; by whole address the middle went silent.
+        three = ["10.0.0.1", "10.0.0.2", "10.0.0.3"]
+        for q in ("10.0.0.1~3 끊긴 적", "10.0.0.1-3 끊긴 적", "10.0.0.1, 2, 3 끊긴 적", "10.0.0.1~10.0.0.3 끊긴 적",
+                  "10.0.0.1부터 10.0.0.3까지 끊긴 적"):
+            with self.subTest(q):
+                self.assertEqual(sorted(self.ask("ip4", q)[0]), three)
+
+    def test_what_follows_a_range_end_is_an_allow_list(self):
+        # #1019 review P1: a block-list of units read "esx08에서 100ms" as esx08..100 with dozens of made-up names.
+        for q in ("esx08에서 100ms 넘는 지연 뒤 끊겼어?", "esx08에서 64 GB 메모리 부족 후 끊긴 적", "esx08에서 25G 업링크 끊긴 적 있어?",
+                  "esx08 에서 40 vm 끊긴 적 있어?", "esx08에서 30 sec 동안 끊긴 적", "esx08에서 12 이상 끊긴 적",
+                  "esx08 ~ 11 오전 끊긴 적", "esx08 ~ 11am 끊긴 적", "esx08 - 11 am 끊긴 적", "esx08 ~ 12 KST 사이 끊긴 적",
+                  "esx08 ~ 12pm 끊긴 적", "esx08, 16 vCPU 끊긴 적", "esx08, 32 cores 끊긴 적", "esx08, 2026 끊긴 적",
+                  "esx08~250 끊긴 적", "esx8~11 끊긴 적", "esx08에서 11까지 끊긴 적", "esx08 to 11 끊긴 적"):
+            with self.subTest(q):
+                hosts, absent, _ = self.ask("esx", q)
+                self.assertNotEqual(hosts, 5)
+                self.assertFalse(hosts and len(hosts) > 1, hosts)
+                self.assertIsNone(absent)
+        # "to" pairs a vMotion's source and destination: the two hosts, not the range (round 2 P3-a).
+        for q in ("vMotion esx08 to esx11 끊긴 적", "esx08 에서 esx11 로 vMotion 하다 끊긴 적", "esx08에서 esx11로 마이그레이션 중 끊긴 적"):
+            with self.subTest(q):
+                self.assertEqual(sorted(self.ask("esx", q)[0]), ["esx08.rainbow.lab", "esx11.rainbow.lab"])
+
+    def test_a_range_followed_by_a_time_or_target_word_is_spread(self):
+        # #1019 round 2 P2-b: the allow-list blocked the commonest form, a period right after the names.
+        four = [f"esx{i:02d}.rainbow.lab" for i in (8, 9, 10, 11)]
+        for q in ("esx08 ~ esx11 어제 끊긴 적", "esx08 through esx11 어제 끊긴 적", "esx08~esx11 vmotion 후 끊긴 적",
+                  "esx08~11 어제 끊긴 적", "esx08~11 최근 7일 끊긴 적", "esx08~11 서버 끊긴 적 있어?",
+                  "esx08~11 모두 끊긴 적", "esx08~11 중에 끊긴 거 있어?", "esx08~11번 호스트 끊긴 적", "esx08, 09, 10, 11. 끊긴 적"):
+            with self.subTest(q):
+                self.assertEqual(sorted(self.ask("esx", q)[0]), four)
+
+    def test_an_absent_ip_on_another_subnet_is_asked_back_or_named(self):
+        # #1019 round 2 P2-a: filtering by /24 sent "172.16.0.21" back to an every-host answer.
+        for q in ("172.16.0.21 호스트 끊긴 적 있어?", "10.0.1.5 끊긴 적", "호스트 주소 10.0.0.9 끊긴 적 있어?",
+                  "IP주소 10.0.0.9 끊긴 적", "vc 10.0.0.9 끊긴 적"):
+            with self.subTest(q):
+                self.assertEqual(self.ask("ip4", q)[2].get("error"), "not_found")
+        self.assertEqual(self.ask("ip4", "10.0.0.1, 10.0.1.5 끊긴 적")[:2], (["10.0.0.1"], ["10.0.1.5"]))
+        self.assertEqual(self.ask("ip", "esx08 주소 10.0.0.9 끊긴 적")[:2], (["esx08.rainbow.lab"], ["10.0.0.9"]))
+        self.assertEqual(self.ask("ip", "esx08, mgmt-vc 10.0.0.9 끊긴 적")[:2], (["esx08.rainbow.lab"], ["10.0.0.9"]))
+
+    def test_a_sentence_that_leaves_hosts_out_is_not_spread(self):
+        # #1019 review P2-2: the hosts left out became the targets.
+        for q in ("esx08~11 제외하고 끊긴 적 있어?", "esx08~11 말고 esx12 끊긴 적", "esx08 ~ 11 끊긴 적, esx12 는 빼고"):
+            with self.subTest(q):
+                hosts = self.ask("esx", q)[0]
+                self.assertNotIn("esx09.rainbow.lab", hosts if isinstance(hosts, list) else [])
+                self.assertNotEqual(hosts, 5)
+
+    def test_odd_input_does_not_break_the_tool(self):
+        # #1019 review P3-1: int() of a 4,300-digit number raised ValueError.
+        _, _, out = self.ask("esx", "esx08~" + "9" * 5000 + " 끊긴 적")
+        self.assertIn("reply", out)
+        # P3-4: a netmask or another subnet's address is no absent host.
+        self.assertEqual(self.ask("ip", "esx08 255.255.255.0 서브넷 끊긴 적")[:2], (["esx08.rainbow.lab"], None))
+        self.assertEqual(self.ask("ip", "esx08 vmk0 192.168.10.10 끊긴 적")[:2], (["esx08.rainbow.lab"], None))
+        # A network address (x.x.x.0) is no absent host either (#1019 round 4 P3-1).
+        self.assertEqual(self.ask("ip", "esx08 10.0.0.0/24 대역 끊긴 적")[:2], (["esx08.rainbow.lab"], None))
+
+    def test_numbers_that_are_times_counts_or_dates_are_no_range(self):
+        for q in ("esx08~11일 끊긴 적 있어?", "9월 21일 esx08 11일 끊긴 적 있어?", "esx08에서 11번 끊겼어?",
+                  "esx08 - 11:30 이후 끊긴 적 있어?", "esx08 ~ 12/1 끊긴 적 있어?", "esx08, 9/21 끊긴 적 있어?",
+                  "9월 21일 esx08, 3 호스트 끊긴 적 있어?", "9월 21일 esx08-1 끊긴 적 있어?", "esx08 부터 10시까지 끊긴 적 있어?"):
+            with self.subTest(q):
+                self.assertEqual(self.ask("esx", q)[:2], (["esx08.rainbow.lab"], None))
 
 
 class HaClient:
@@ -3886,6 +5153,29 @@ class TestPasswordExpiryComesFromFleetPasswordManagement(unittest.TestCase):
         self.assertTrue(all(u.endswith("/accounts/query") for u, _ in client.bodies))
         self.assertNotIn("passwordAccountKey", out["reply"])
 
+    def test_some_hours_left_is_not_zero_days(self):
+        # #1074 QA P3-3: the count floors, and "0일" read as nothing left.
+        import time as _t
+        client = PasswordClient()
+        client.accts[2]["expiryDate"] = int(_t.time() * 1000) + 3 * 3_600_000
+        out = asyncio.run(self._svc(client).query(request="비밀번호 만료 임박 계정"))
+        row = next(line for line in out["reply"].splitlines() if "esx08.rainbow.lab" in line)
+        self.assertIn("| 1일 미만 |", row)
+        self.assertNotIn("| 0일 |", out["reply"])
+        # Operations already says EXPIRED while hours are left on the clock (158, B's review): not "1일 미만".
+        client = PasswordClient(("ACTIVE", "ACTIVE", "EXPIRED", None))
+        client.accts[2]["expiryDate"] = int(_t.time() * 1000) + 3 * 3_600_000
+        out = asyncio.run(self._svc(client).query(request="비밀번호 만료 임박 계정"))
+        row = next(line for line in out["reply"].splitlines() if "esx08.rainbow.lab" in line)
+        self.assertIn("| 오늘 만료됨 |", row)
+        self.assertIn("EXPIRED", row)
+        # Just expired is not "1일 미만": the floor makes it -1, as before (#1075 review P3-2, a `<= 0` mutant lived).
+        client = PasswordClient()
+        client.accts[2]["expiryDate"] = int(_t.time() * 1000) - 3_600_000
+        out = asyncio.run(self._svc(client).query(request="비밀번호 만료 임박 계정"))
+        row = next(line for line in out["reply"].splitlines() if "esx08.rainbow.lab" in line)
+        self.assertIn("| -1일 |", row)
+
     def test_an_account_without_expiry_is_not_the_soonest(self):
         # 실서버: expiryDate 0 이 1970-01-01, -20735일 로 맨 위에 나왔다.
         client = PasswordClient()
@@ -3894,6 +5184,33 @@ class TestPasswordExpiryComesFromFleetPasswordManagement(unittest.TestCase):
         self.assertNotIn("1970", out["reply"])
         # 만료일 없는 계정은 "가장 가까운 만료" 표 맨 위에 오지 않는다(개수 행은 2026-10-20 항목 표와 함께 뺌).
         self.assertNotIn("| 1970", out["reply"])
+
+    def test_a_status_with_the_window_in_it_is_expiring_too(self):
+        # 159, 12-15: Operations marks the account EXPIRING_30, and the first line said "만료 임박 계정 0개" above a
+        # row with 4 days left.
+        out = asyncio.run(self._svc(PasswordClient(("EXPIRED", "ACTIVE", "EXPIRING_30", "expiring_7"))).query(
+            request="비밀번호 만료 임박 계정은?"))
+        self.assertTrue(out["reply"].startswith("만료 임박 계정 2개, 만료된 계정 1개입니다."), out["reply"][:80])
+
+    def test_asked_for_the_expired_ones_they_come_first_and_the_count_reads_any_case(self):
+        # QA on #1087: P3-1 the first number is read as the answer; P3-2 "expired" was not counted; P3-3 the
+        # no-expiry count was dropped when it equalled a count in the head (159: 4 and 4); P3-4 "비번".
+        client = PasswordClient(("expired", "EXPIRED", "EXPIRING_30", "ACTIVE"))
+        client.accts[1]["expiryDate"] = 0
+        client.accts[3]["expiryDate"] = 0
+        for q in ("만료된 비밀번호 보여줘", "비밀번호 만료된 계정 있어?", "비번 만료됐어?"):
+            out = asyncio.run(self._svc(client).query(request=q))
+            self.assertTrue(out["reply"].startswith("만료된 계정 2개, 만료 임박 계정 1개입니다."), (q, out["reply"][:80]))
+            self.assertIn("만료일 미설정(No expiry date) 총 2개", out["reply"].splitlines()[0], q)
+        out = asyncio.run(self._svc(client).query(request="비밀번호 만료 임박 계정은?"))
+        self.assertTrue(out["reply"].startswith("만료 임박 계정 1개, 만료된 계정 2개입니다."), out["reply"][:80])
+        # A's review: "비번" inside another word is no password, and an EXPIRED_30 would be counted as expired.
+        for q in ("esx01 장비번호 알려줘", "호스트 설비번호 목록", "준비번호 확인"):
+            self.assertFalse(ToolService._asks_password(q), q)
+        self.assertTrue(ToolService._asks_password("비번 만료됐어?"))
+        out = asyncio.run(self._svc(PasswordClient(("EXPIRED_30", "EXPIRED", "EXPIRING_30", "ACTIVE"))).query(
+            request="비밀번호 만료 임박 계정은?"))
+        self.assertTrue(out["reply"].startswith("만료 임박 계정 1개, 만료된 계정 2개입니다."), out["reply"][:80])
 
     def test_the_reply_states_zero_as_a_number(self):
         out = asyncio.run(self._svc(PasswordClient(("ACTIVE",) * 4)).query(
@@ -4278,11 +5595,11 @@ class TestCalendarPeriods(unittest.TestCase):
     def span(self, text):
         return service([])._parse_time_range(text, now_ms=self.NOW)
 
-    def test_last_week_is_the_last_seven_days(self):
-        # 2026-10-20 사용자 결정: "지난주라고 하면 7일이라고 잡아야". 전에는 지난 월요일 0시 ~ 이번 월요일 0시.
-        self.assertEqual(self.span("지난주 CPU 상위 5개 VM"), (self.NOW - 7 * 86_400_000, self.NOW))
-        self.assertEqual(self.span("저번 주 알림"), (self.NOW - 7 * 86_400_000, self.NOW))
-        self.assertEqual(self.span("이번 주 알림"), (self.NOW - 7 * 86_400_000, self.NOW))   # 이번 주도 지난 7일
+    def test_last_week_is_the_calendar_week(self):
+        # 관리자 결정 2026-12-22: 달력 주(월요일 0시부터). 2026-10-20 의 "둘 다 지난 7일" 을 대체한다.
+        self.assertEqual(self.span("지난주 CPU 상위 5개 VM"), (_kst_ms(9, 28, 0, 0), _kst_ms(10, 5, 0, 0)))
+        self.assertEqual(self.span("저번 주 알림"), (_kst_ms(9, 28, 0, 0), _kst_ms(10, 5, 0, 0)))
+        self.assertEqual(self.span("이번 주 알림"), (_kst_ms(10, 5, 0, 0), self.NOW))
         # "지난 7일" 은 그대로 지금부터 7일 전
         self.assertEqual(self.span("지난 7일")[0], self.NOW - 7 * 86_400_000)
 
@@ -4700,6 +6017,147 @@ class TestTimeOfDayFilterOnOneObject(unittest.TestCase):
         self.assertEqual(out["data"][0]["avg"], 80.0)
         q = svc.client.queries[0]
         self.assertEqual((q.get("intervalType"), q.get("intervalQuantifier")), ("HOURS", 1))
+
+    def test_weekend_turned_down_is_the_weekdays(self):
+        # #942 (B, 158): "주말 빼고"·"주말 제외" filtered the weekend only -- the opposite question got the "주말만" answer.
+        # #942: "주말 빼고" 가 주말만 걸러 뜻이 반대인 답이 나갔다(점검표 꼴 1 부정).
+        def avg(q):
+            svc = self._svc(_hourly(14, lambda d: 70.0 if d.weekday() >= 5 else 30.0))
+            out = asyncio.run(svc._metric_query(q, "esx08", svc._detect_stat_key("CPU 사용률"), None))
+            return out["data"][0]["avg"], out["reply"].splitlines()[0]
+        for q in ("esx08 CPU 사용률 지난 14일 주말 빼고", "esx08 CPU 사용률 지난 14일 주말 제외", "esx08 CPU 사용률 지난 14일 주말은 빼고",
+                  "esx08 CPU 사용률 지난 14일 주말 말고", "esx08 CPU 사용률 지난 14일 주말 말고 평일만",
+                  "esx08 CPU usage last 14 days excluding weekends", "esx08 CPU 사용률 지난 14일 평일만"):
+            value, first = avg(q)
+            self.assertEqual(value, 30.0, q)
+            self.assertIn("평일(weekdays", first, q)
+        for q in ("esx08 CPU 사용률 지난 14일 주말만", "esx08 CPU 사용률 지난 14일 평일 빼고", "esx08 CPU 사용률 지난 14일 평일 말고 주말",
+                  "esx08 CPU usage last 14 days except weekdays"):
+            value, first = avg(q)
+            self.assertEqual(value, 70.0, q)
+            self.assertIn("주말(weekend", first, q)
+        # The label says what was left out.
+        self.assertIn("주말 빼고 = 평일", avg("esx08 CPU 사용률 지난 14일 주말 빼고")[1])
+
+    def test_every_word_that_turns_days_down(self):
+        # #946 r1 P3-1/P3-2: one sentence a word, so a word dropped from the list fails; mask only (the series is above).
+        from product_mcp import timeofday
+        for tail in ("주말 빼면", "주말 빼서", "주말 뺀", "주말 빼줘", "주말 빼놓고", "주말 없이", "주말 아닌 날", "주말이 아닌 날", "주말 아니라 평일",
+                     "주말 아니고", "주말 미포함", "주말 외", "주말 이외", "주말도 빼고", "주말는 제외", "주말을 제외", "주말만 제외",
+                     "주말에는 빼고", "주말엔 빼고", "weekends excluded", "without weekends", "except for weekends", "exclude weekends",
+                     "w/o weekends", "not on weekends", "not on the weekend", "excludes weekends", "주말빼고", "주말제외"):
+            mask = timeofday.time_mask("esx08 cpu 사용률 지난 14일 " + tail)
+            self.assertEqual(sorted(mask[2]), [0, 1, 2, 3, 4], tail)
+        for tail in ("주중 빼고", "평일 제외", "excluding weekdays"):
+            self.assertEqual(sorted(timeofday.time_mask("esx08 cpu 사용률 지난 14일 " + tail)[2]), [5, 6], tail)
+
+    def test_turned_down_twice_or_not_only_is_left_as_main_reads_it(self):
+        # #946 r1 P2-2, r2 P1-1/P1-2: not the days left out -- and a rule for what they are instead broke the neighbours
+        # twice. Main's reading stays (the day word alone, labelled), never the flipped one and never no condition.
+        from product_mcp import timeofday
+        for tail in ("주말 제외하지 말고", "주말 제외 안 하고", "주말 제외 없이", "주말 제외 안 하도록 해줘", "주말 제외 안 하게 해줘",
+                     "주말은 제외 안 하셔도 됩니다", "주말 제외 안 하더라도", "주말 제외 안 하면", "주말 제외 없이는 얼마야", "주말 제외는 없이", "주말 제외를 하지 말고", "주말만 말고 평일도", "주말만 아니라 평일도",
+                     "주말 말고도 평일까지", "주말 빼지 말고", "주말 포함", "주말 포함하지 말고", "주말 이외에도",
+                     "주말 포함해서 업무 시간", "주말 제외하지 말고 업무 시간",
+                     # #946 r3 P2-1: the other endings of the same "do not leave it out" flipped to weekdays.
+                     "주말 제외하지 마세요", "주말은 제외하지 마", "주말 제외하지마", "주말 제외하지는 말고",
+                     "주말 제외하지는 않고", "주말 제외하지도 말고", "주말 제외하진 말고", "주말 제외는 하지 말고", "주말 제외는 없이",
+                     "주말 제외하지 않고", "주말 제외시키지 마", "주말만 아니고 평일도",
+                     "주말 외에도", "주말 제외를 하지 마세요", "주말 제외도 하지 말고",                      "주말 제외 않고", "주말 제외하지도 않고"):
+            mask = timeofday.time_mask("esx08 cpu 사용률 지난 14일 " + tail)
+            self.assertEqual((sorted(mask[2]), mask[0].startswith("주말(weekend)")), ([5, 6], True), tail)
+
+    def test_weekdays_not_left_out_stay_weekdays(self):
+        # #946 r3 P2-1, the other way: "평일은 제외하지 마" read the weekend.
+        from product_mcp import timeofday
+        for tail in ("평일은 제외하지 마", "평일 제외하지 마세요", "평일 제외하지는 말고"):
+            self.assertEqual(sorted(timeofday.time_mask("esx08 cpu 사용률 지난 14일 " + tail)[2]), [0, 1, 2, 3, 4], tail)
+        # Still turned down: the words after "제외" that are not a negation.
+        # #948 r1 P1-2: "하지" and "안 해" are a negation only with the negating word after them -- "하지만" is "but",
+        # "하지?" a check, "안 해줘?" a request, and all three went back to the weekend only.
+        for tail in ("주말 제외하고", "주말 제외한 평균", "주말 제외해서", "주말 제외 평균", "주말 제외해줘", "주말은 제외", "주말 제외시켜",
+                     "주말은 제외하지만 야간은 포함", "주말 제외하지만 금요일 저녁은 넣어줘", "주말은 제외하지?", "주말은 제외하지요",
+                     "주말은 제외하지, 평일만", "주말 제외하지 못해?", "주말 제외는 하지만 공휴일은 포함", "주말 제외 안 해줘?",
+                     "주말 제외 안 해줬네 다시", "주말 제외 안 돼?", "주말 제외 안내",
+                     # #948 r2 P1: the same complaint without "주다", and the double negation the bare "않"·"할" let in.
+                     "주말 제외 안 했네 다시", "주말 제외 안 해서 높게 나왔네 제외해줘", "주말 제외 안 했잖아", "왜 주말 제외 안 했어",
+                     "주말 제외 안 했어?", "주말 제외 안 했는데요 다시", "주말 제외 안 한 거 아니야?", "주말 제외 안 한 거 같은데 다시",
+                     "주말 제외 안 해서 틀렸어", "주말 제외 않으면 안 됨", "주말 제외 안 할 이유 없으니 제외", "주말 제외하진 못해",
+                     # #948 r3: "안 한/했/해" is not told apart by its ending here -- as #946 reads it, the days left out.
+                     "주말 제외 안 한 것 아닌가요?", "주말 제외 안 한 듯한데 다시", "주말 제외 안 함? 다시", "주말 제외 안 했으면 다시 제외해줘",
+                     "주말 제외 안 한 평균", "주말 제외 안 했을 때",
+                     # #948 r4 N4-1: a particle before "안 하" is not main's shape -- the complaint flipped.
+                     "주말 제외를 안 하셨네요", "주말 제외는 안 하나요?", "왜 주말 제외를 안 하는 거야"):
+            self.assertEqual(sorted(timeofday.time_mask("esx08 cpu 사용률 지난 14일 " + tail)[2]), [0, 1, 2, 3, 4], tail)
+
+    def test_two_day_words_each_keep_their_own_reading(self):
+        # #956 O-54 (#948 r3·r4): "평일은 제외하지 마" beside "주말 빼고" dropped the turning down of the weekend as well --
+        # the weekend alone was the answer where main had the weekdays.
+        from product_mcp import timeofday
+        for tail in ("주말 빼고 평일은 제외하지 마", "주말 빼고 평일은 제외하지 마세요", "주말만 제외하고 평일은 제외하지 마",
+                     "주말 제외, 평일은 제외하지 마세요", "주말 빼고 평일은 제외하진 말고", "주말 빼고 평일 제외 않고"):
+            mask = timeofday.time_mask("esx08 cpu 사용률 지난 14일 " + tail)
+            self.assertEqual(sorted(mask[2]), [0, 1, 2, 3, 4], tail)
+        for tail in ("평일 빼고 주말은 제외하지 마", "평일 제외, 주말은 제외하지 마세요"):
+            self.assertEqual(sorted(timeofday.time_mask("esx08 cpu 사용률 지난 14일 " + tail)[2]), [5, 6], tail)
+        # #962 r1 F3: the order the other way round, two left-as-main readings, and the English word before one.
+        for tail, days in (("평일은 제외하지 말고 주말 빼고", [0, 1, 2, 3, 4]), ("주말은 제외하지 말고 평일 빼고", [5, 6]),
+                           ("주말 제외하지 말고 평일 제외하지 말고", [5, 6]), ("excluding weekends 는 제외하지 말고", [5, 6])):
+            self.assertEqual(sorted(timeofday.time_mask("esx08 cpu 사용률 지난 14일 " + tail)[2]), days, tail)
+        # #962 r1 F2: the same days turned down in one clause and kept in another -- judged by the characters only, the
+        # answer was the very filter the sentence said not to apply. Left as main reads it.
+        for tail in ("지난번엔 주말 빼고 봤는데 이번엔 주말 제외하지 말고", "주말 빼고가 아니라 주말 제외하지 말고",
+                     "주말 빼고 본 것과 주말 제외 안 하고 본 것 비교", "주말 빼고 아니 주말만 말고 평일도"):
+            mask = timeofday.time_mask("esx08 cpu 사용률 지난 14일 " + tail)
+            self.assertEqual((sorted(mask[2]), mask[0].startswith("주말(weekend)")), ([5, 6], True), tail)
+        mask = timeofday.time_mask("esx08 cpu 사용률 지난 14일 평일 제외했었는데 이번엔 평일 제외하지 말고")
+        self.assertEqual((sorted(mask[2]), mask[0].startswith("평일(weekdays)")), ([0, 1, 2, 3, 4], True))
+        # #962 r2 N1: the English and "주중" families -- a family read wrong gave the same answer for the sentences above.
+        # "주말 빼고 평일 빼고" contradicts itself: since #956 O-54 no day filter, said on the label (it read the first one).
+        self.assertEqual(sorted(timeofday.time_mask("esx08 cpu 사용률 지난 14일 주말 빼고 평일 빼고")[2]), list(range(7)))
+        self.assertIn("둘 다 빼라고", timeofday.time_mask("esx08 cpu 사용률 지난 14일 주말 빼고 평일 빼고")[0])
+        for tail, days in (("not on weekends, 평일은 제외하지 마", [0, 1, 2, 3, 4]), ("excluding weekdays, weekend 제외하지 마", [5, 6])):
+            self.assertEqual(sorted(timeofday.time_mask("esx08 cpu 사용률 지난 14일 " + tail)[2]), days, tail)
+        for tail in ("주중 제외했었는데 이번엔 평일 제외하지 말고", "weekdays excluded 였는데 이번엔 평일 제외하지 말고"):
+            mask = timeofday.time_mask("esx08 cpu 사용률 지난 14일 " + tail)
+            self.assertEqual((sorted(mask[2]), mask[0].startswith("평일(weekdays)")), ([0, 1, 2, 3, 4], True), tail)
+        # One day word turned down twice is still left as main reads it.
+        for tail in ("주말 제외하지 마세요", "주말은 제외하지 말고", "주말만 말고 평일도"):
+            mask = timeofday.time_mask("esx08 cpu 사용률 지난 14일 " + tail)
+            self.assertEqual((sorted(mask[2]), mask[0].startswith("주말(weekend)")), ([5, 6], True), tail)
+
+    def test_particles_that_still_turn_down(self):
+        # #946 r2 P1-1: "주말만 빼고" leaves out the weekend only, "빼고도" is "even with it left out"; P2-4: "외에".
+        from product_mcp import timeofday
+        for tail, days in (("주말만 빼고", [0, 1, 2, 3, 4]), ("주말 빼고도 80% 넘어?", [0, 1, 2, 3, 4]),
+                           ("주말 제외하고도 높아?", [0, 1, 2, 3, 4]), ("주말을 빼고도", [0, 1, 2, 3, 4]),
+                           ("주말 외에", [0, 1, 2, 3, 4]), ("주말 외에는", [0, 1, 2, 3, 4]), ("주말 외의 날", [0, 1, 2, 3, 4]),
+                           ("평일만 빼고", [5, 6]), ("주중만 빼고 알려줘", [5, 6]), ("평일 외에", [5, 6]),
+                           ("평일 빼고 주말 포함", [5, 6]), ("주말 빼지 말고 평일은 빼고", [5, 6]), ("평일 포함", [0, 1, 2, 3, 4]),
+                           ("주말 외부 트래픽", [5, 6])):
+            self.assertEqual(sorted(timeofday.time_mask("esx08 cpu 사용률 지난 14일 " + tail)[2]), days, tail)
+
+    def test_english_words_that_do_not_turn_down(self):
+        # #946 r1 P2-3: "weekdays except Friday" leaves out Friday, "no weekend spike" asks of the weekend.
+        from product_mcp import timeofday
+        for q, days in (("esx08 cpu usage last 14 days weekdays except friday", [0, 1, 2, 3, 4]),
+                        ("esx08 cpu usage last 14 days weekends except sunday", [5, 6]),
+                        ("esx08 cpu last 14 days is there no weekend spike?", [5, 6]), ("esx08 cpu 지난 14일 주말 외출", [5, 6]),
+                        ("esx08 cpu last 14 days was it not weekend load?", [5, 6]),
+                        ("esx08 cpu last 14 days whether or not weekends are higher", [5, 6])):
+            self.assertEqual(sorted(timeofday.time_mask(q)[2]), days, q)
+
+    def test_business_hours_with_the_weekend_left_out(self):
+        svc = self._svc(_hourly(14, self.busy))
+        out = asyncio.run(svc._metric_query("지난 14일 업무 시간 주말 제외 esx08 CPU 사용률", "esx08",
+                                            svc._detect_stat_key("CPU 사용률"), None))
+        self.assertEqual(out["data"][0]["avg"], 80.0)
+
+    def test_no_sentence_is_offered_for_days_turned_down(self):
+        # Dropping "주말" from "주말 빼고" would leave another question (as "업무 시간 외").
+        from product_mcp import timeofday
+        self.assertEqual(timeofday.without_time_of_day("지난 7일 주말 빼고 전체 CPU 추이"), "")
+        self.assertEqual(timeofday.without_time_of_day("지난 7일 주말 전체 CPU 추이"), "지난 7일 전체 CPU 추이")
 
     def test_the_busiest_hour_of_the_day(self):
         svc = self._svc(_hourly(7, lambda d: 50.0 + (40.0 if d.hour == 14 else 0.0) - (30.0 if d.hour == 3 else 0.0)))
@@ -5226,17 +6684,17 @@ class TestQaFixes20261016(unittest.TestCase):
         out = asyncio.run(svc._alert_summary("이번 주 가장 자주 발생한 경보 종류는?", op, body, None))
         first = out["reply"].splitlines()[0]
         # 요일도 날짜에 -- gemma 가 앞 설명을 지워도 "월" 이 남는다.
-        self.assertTrue(first.startswith("이번 주(last 7 days) 10-19(월) 00:00 ~ 10-20(화) 13:38 KST "), first)
+        self.assertTrue(first.startswith("이번 주(this week, 월요일 0시부터) 10-19(월) 00:00 ~ 10-20(화) 13:38 KST "), first)
         self.assertIn("'NTP Servers are not reachable' 3건입니다(most frequent).", first)
         for gone in ("항목(Item)", "조치 상태", "해소(CANCELED)", "startTime 기준"):
             self.assertNotIn(gone, out["reply"])
         self.assertIn("| 알람(Alert) |", out["reply"])
-        # "지난주" 는 지난 7일이라고 적는다.
-        self.assertEqual(svc._period_basis("지난주 알림 요약"), "지난주(last 7 days)")
+        self.assertEqual(svc._period_basis("지난주 알림 요약"), "지난주(last week, 월~일)")
         self.assertEqual(svc._period_basis("지난주 수요일 알림"), "")      # 요일이면 날짜가 곧 설명
 
     def test_last_week_versus_this_week_does_not_overlap(self):
-        # "지난주" 가 지난 7일이 되면서 "지난주 대비 이번 주" 의 앞 기간이 이번 주 월·화를 품었다(2026-10-20).
+        pin_clock_kst(self, weekday=2)
+        # 둘 다 지난 7일이던 때 "지난주 대비 이번 주" 의 앞 기간이 이번 주 월·화를 품었다(2026-10-20).
         svc = service([])
         pair = trend.split_periods("지난주 대비 이번 주 CPU 사용률", svc._parse_time_range)
         self.assertIsNotNone(pair)

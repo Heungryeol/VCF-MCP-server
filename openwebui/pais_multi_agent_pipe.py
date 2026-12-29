@@ -2,16 +2,32 @@
 title: PAIS Multi-Agent Pipe (Authentik OAuth2 Password Grant)
 author: open-webui / merged by AI Assistant
 author_url: https://github.com/open-webui
-version: 0.1.0
+version: 0.2.5
 description: >
     VMware Private AI Services(PAIS)의 여러 Agent를 Open WebUI 모델 목록에
     동적으로 노출하고(1번 코드 방식), Authentik의 OAuth2 password grant로
     발급받은 토큰을 캐싱/자동 갱신하여 인증한다(2번 코드 방식).
+    PAIS 3.0 built-in 인증(Authentik 없음)에서는 Valves 의 AUTH_MODE=api_token 으로
+    PAIS 에서 발급한 API 토큰을 그대로 쓴다(0.2.0).
+    0.2.1: 오류 문구·로그에서 토큰·비밀번호를 가림, 줄바꿈 등이 섞인 토큰은 요청 전에 막음,
+    api_token 모드의 401 은 "토큰 만료·폐기" 로 말함, 모르는 AUTH_MODE 는 오류.
+    0.2.2: 오류 본문의 일반 문장("bearer 토큰이 뭐야", "Bearer token is missing")은 가리지 않음 —
+    "Bearer" 뒤가 한글 낱말이거나 정해 둔 영어 낱말일 때만, 그 밖의 값은 전처럼 모두 가림.
+    상태 200 인 답 안에 온 오류(스트림의 오류 이벤트, 비스트림의 error 본문)를 버리지 않고 이유로 보임.
+    앞 대화가 있으면 FORWARD_FALLBACK 의 max_tokens 를 그만큼 줄여 보냄(둘째 질문부터 빈 답이 나오던 것).
+    0.2.3: 출처 줄("KB N · … /article/M")의 두 번호가 한두 자리 다르면 라벨을 링크(앞 답에 나온 번호)에 맞춤, 출력 한도에 잘린 답은
+    끝에 그렇다고 적음, max_tokens 를 줄일 때 지금 질문의 길이도 셈.
+    0.2.4: 출처 줄의 라벨에서 자리가 빠지거나 더해진 것(KB 44065 → 440685)도 두 자리 이내면 맞춤, 지금 질문이 "KB N" 으로 말한 번호도 아는 번호로 셈.
+    도구가 MCP 서버에 연결하지 못해 답이 "All connection attempts failed" 뿐이면 값을 읽지 못했다는 문장으로 바꾸고, 짧은 답에 그 문구가
+    섞였으면 아래에 그 뜻을 한 줄 적음(#1184).
+    0.2.5: 앞 답의 표를 줄일 때 남기는 이름을 표마다 100자까지로 제한 — 앞에서부터 온전한 이름만, 나머지는 "외 N개"(첫 이름은 길어도 남김).
+    긴 쿠버네티스 VM 이름이 둘 든 목록 뒤의 추이가 빈 답이던 것(#1154).
     client_id 와 password 는 코드에 두지 않는다 -- Open WebUI 의 Valves 에 넣는다.
     코드를 바꿔 저장하면 Valves 가 빈 기본값으로 돌아갈 수 있으니 그때마다 다시 확인한다.
 requirements: httpx
 """
 
+import json
 import re
 import time
 import threading
@@ -32,6 +48,18 @@ class Pipe:
         VERIFY_SSL: bool = Field(
             default=False,
             description="PAIS 및 Authentik 토큰 엔드포인트 SSL 검증 여부. 사내 CA 신뢰 전까지 False 권장.",
+        )
+
+        # --- 인증 방식 ---
+        # PAIS 3.0 built-in(staticCredentials) 환경에는 Authentik 이 없다. 그때는 PAIS 로컬 계정으로
+        # 발급한 API 토큰을 그대로 Bearer 로 쓴다. 기본값은 기존 동작(authentik) 그대로다.
+        AUTH_MODE: str = Field(
+            default="authentik",
+            description="authentik = Authentik password grant(기존, 비우면 이것), api_token = PAIS 에서 발급한 API 토큰을 그대로 사용. 다른 값은 오류.",
+        )
+        PAIS_API_TOKEN: str = Field(
+            default="",
+            description="AUTH_MODE=api_token 일 때 쓰는 PAIS API 토큰. 코드에 두지 말고 Valves 에만 넣는다.",
         )
 
         # --- Authentik OAuth2 Password Grant 설정 ---
@@ -99,7 +127,8 @@ class Pipe:
                 "Controls 에서 일부러 낮춰 보는 것을 막지 않으면서, 새 채팅·API·ask --webui 처럼 "
                 "Controls 가 비어 있는 경로에도 상한이 걸린다. 기본 8192 는 서버가 낼 수 있는 가장 긴 답 "
                 "(KB 전문 VC_KB_FULL_CHARS=8000자)이 안 잘리는 값이다: 159 실측으로 토큰당 약 1.94자라 "
-                "8192 토큰이 약 15,900자다. 비우면 아무것도 안 건다."
+                "8192 토큰이 약 15,900자다. 앞 대화가 있거나 질문이 길면 max_tokens 는 그 길이만큼 자동으로 줄어든다"
+                "(3072 까지, 여기 적은 값보다 커지지는 않음). 비우면 아무것도 안 건다."
             ),
         )
         FORWARD_RETRY: bool = Field(
@@ -266,11 +295,13 @@ class Pipe:
         resp = client.post(self.valves.AUTHENTIK_TOKEN_URL, data=data)
 
         if resp.status_code != 200:
+            # An IdP may echo the submitted form back in its error body; the caller shows this text in the model list.
+            body = self._safe(resp.text)[:500]
             logger.error(
-                f"Authentik 토큰 발급 실패. Status: {resp.status_code}, Body: {resp.text[:500]}"
+                f"Authentik 토큰 발급 실패. Status: {resp.status_code}, Body: {body}"
             )
             raise RuntimeError(
-                f"Authentik token request failed (HTTP {resp.status_code}): {resp.text[:500]}"
+                f"Authentik token request failed (HTTP {resp.status_code}): {body}"
             )
 
         payload = resp.json()
@@ -286,6 +317,19 @@ class Pipe:
 
     def _get_access_token(self, force_refresh: bool = False) -> str:
         """캐시된 토큰을 반환하고, 없거나 만료 임박/강제 갱신 시 새로 발급한다."""
+        mode = self._auth_mode()
+        if mode is None:
+            raise RuntimeError(self._unknown_mode_text())
+        if mode == "api_token":
+            # A static PAIS token cannot be refreshed here; a 401 means it was revoked or expired in PAIS.
+            token = (self.valves.PAIS_API_TOKEN or "").strip()
+            if not token:
+                raise RuntimeError("AUTH_MODE=api_token 인데 PAIS_API_TOKEN 이 비어 있습니다.")
+            # httpx rejects such a header and puts the whole "Bearer <token>" in its exception text, which
+            # the model list and the log then show (QA #1143 F4). Stop before the request, naming no character.
+            if not self._HEADER_SAFE.fullmatch(token):
+                raise RuntimeError("PAIS_API_TOKEN 에 허용되지 않는 문자가 있습니다(줄바꿈 등).")
+            return token
         with self._token_lock:
             now = time.time()
             margin = self.valves.TOKEN_REFRESH_MARGIN_SECONDS
@@ -296,6 +340,114 @@ class Pipe:
             ):
                 return self._fetch_token()
             return self._access_token
+
+    # Spellings an admin types for each mode. Anything else is an error, not Authentik: a typo such as
+    # "api-tokn" used to fall back to Authentik and fail on an unrelated grant error (QA #1143 F4).
+    # Empty stays Authentik so a Valves record saved by 0.1.x keeps working.
+    _AUTH_MODES = {
+        "": "authentik", "authentik": "authentik", "oidc": "authentik",
+        "api_token": "api_token", "api-token": "api_token", "apitoken": "api_token", "token": "api_token",
+        "apikey": "api_token", "api_key": "api_token", "api-key": "api_token",
+    }
+    # Printable ASCII and inner spaces only: a pasted newline, tab, zero-width space or other non-ASCII
+    # character cannot travel in an HTTP header.
+    _HEADER_SAFE = re.compile(r"[\x20-\x7e]+")
+    # "Bearer <value>" in any text we show or log; the value runs to a space or a quote, so the repr()
+    # form httpx prints ("b'Bearer abc\\ndef'") is hidden whole. Whatever follows is hidden, short, cut or
+    # odd as it may be, unless it is plainly a word of a sentence: Hangul to its end ("bearer 토큰이 뭐야")
+    # or one of these English words ("Bearer token is missing"). A word hidden is the lesser harm.
+    _CREDENTIAL = re.compile(
+        r"(?i)\b(bearer)\s+"
+        r"(?!(?:[가-힣]+|tokens?|is|was|not|must|auth|authentication|authorization|scheme|header|credentials?"
+        r"|required|missing)[.:;?!)]*(?:[\s'\",}]|$))"
+        r"[^\s'\",}]+")
+    # A JWT with no "Bearer" in front ("token eyJ... expired"), whole or cut: "eyJ" is how base64 writes '{"'. To the
+    # same end as above. The same letters stand inside names ("keyJson", "KeyJwt"), so: at the start of a word -- an
+    # escape before it ("\\n", "\\x22", "%20") is no part of one -- and long, or with a dot; anywhere when its second
+    # part is JSON too.
+    _JWT = re.compile(r"(?:(?:(?<![A-Za-z0-9_])|(?<=\\[nrt])|(?<=\\x[0-9a-fA-F]{2})|(?<=\\u[0-9a-fA-F]{4})|(?<=%[0-9a-fA-F]{2}))"
+                      r"eyJ(?=[A-Za-z0-9_-]{8}|[A-Za-z0-9_-]*\.)|eyJ(?=[A-Za-z0-9_-]*\.eyJ))[^\s'\",}]*")
+    API_TOKEN_REJECTED = (
+        "PAIS API 토큰이 만료되었거나 폐기되었습니다 — PAIS 에서 새 토큰을 발급해 "
+        "PAIS_API_TOKEN 을 바꾸세요(만료 기본 720h)."
+    )
+
+    def _auth_mode(self) -> Optional[str]:
+        """'authentik', 'api_token', or None for a value this pipe does not know."""
+        return self._AUTH_MODES.get((self.valves.AUTH_MODE or "").strip().lower())
+
+    def _uses_api_token(self) -> bool:
+        return self._auth_mode() == "api_token"
+
+    def _unknown_mode_text(self) -> str:
+        raw = (self.valves.AUTH_MODE or "").strip()
+        # A long value is most likely a token pasted into the wrong Valve; do not echo it.
+        shown = f"'{raw}'" if len(raw) <= 20 and self._HEADER_SAFE.fullmatch(raw) else "(20자 넘는 값 — 토큰을 잘못 넣지 않았는지 확인)"
+        return f"AUTH_MODE 값 {shown} 을 알 수 없습니다(authentik 또는 api_token)."
+
+    def _auth_failure_label(self) -> str:
+        mode = self._auth_mode()
+        if mode == "api_token":
+            return "PAIS API 토큰"
+        if mode is None:
+            return "인증 설정"
+        return "Authentik 토큰 발급"
+
+    def _safe(self, text) -> str:
+        """Text for the chat, the model list or the log, with every credential this pipe knows hidden.
+
+        One helper for every exception and error body: httpx quotes the Authorization header in its
+        messages, and a server may echo it or the password-grant form back in an error body.
+        Give it the whole text and cut the result: half a token at the end of a cut text is no longer one it knows."""
+        text = str(text)
+        secrets = [
+            self.valves.PAIS_API_TOKEN, (self.valves.PAIS_API_TOKEN or "").strip(),
+            self.valves.OIDC_PASSWORD, self.valves.OIDC_CLIENT_SECRET, self._access_token or "",
+        ]
+        # Longest first, so a stripped token does not leave the pasted spaces' neighbours behind.
+        for value in sorted({s for s in secrets if s}, key=len, reverse=True):
+            # Under 4 characters, hiding would blank ordinary words in every message.
+            if len(value) < 4:
+                continue
+            for form in (value, repr(value)[1:-1], repr(value.encode("utf-8", "replace"))[2:-1]):
+                text = text.replace(form, "***")
+        return self._JWT.sub("***", self._CREDENTIAL.sub(lambda m: f"{m.group(1)} ***", text))
+
+    ERROR_CHARS = 1000
+
+    def _error_text(self, error) -> str:
+        """The reason in an error PAIS or vLLM sent -- a string, {"message", "type", "code"}, or any other JSON -- on one
+        line. Hidden first and cut after: cut first, half a token would no longer be the one _safe knows."""
+        if isinstance(error, dict) and isinstance(error.get("message"), str) and error["message"].strip():
+            kind = [str(error[k]) for k in ("type", "code") if error.get(k)]
+            error = error["message"] + (f" ({', '.join(kind)})" if kind else "")
+        elif not isinstance(error, str):
+            error = json.dumps(error, ensure_ascii=False)
+        text = " ".join(self._safe(error).split())
+        return text if len(text) <= self.ERROR_CHARS else text[:self.ERROR_CHARS - 1] + "…"
+
+    def _error_in(self, data, named: bool = False) -> str:
+        """The error a JSON body or a stream event carries, "" when it carries none. `named`: the event said `event: error`,
+        so whatever its data is, it is one."""
+        if isinstance(data, dict):
+            if data.get("error"):
+                return self._error_text(data["error"])
+            if data.get("object") == "error":
+                return self._error_text(data)
+        return self._error_text(data) if named and data else ""
+
+    def _error_in_text(self, text: str) -> str:
+        """The same of text that was no event: an error page, or a JSON error written over several lines."""
+        try:
+            data = json.loads(text)
+        except ValueError:
+            data = None
+        return self._error_in(data) or self._error_text(text)
+
+    @staticmethod
+    def error_line(error: str) -> str:
+        """The error under an answer that had already begun."""
+        return f"\n\n(PAIS 가 답하는 도중 오류를 보냈습니다: {error})"
 
     def _auth_headers(self, token: Optional[str] = None) -> dict:
         token = token or self._get_access_token()
@@ -318,8 +470,8 @@ class Pipe:
         try:
             headers = self._auth_headers()
         except Exception as e:
-            logger.error(f"토큰 발급 중 오류: {e}")
-            return [{"id": "error", "name": f"Authentik 토큰 발급 실패: {str(e)}"}]
+            logger.error(f"토큰 발급 중 오류: {self._safe(e)}")
+            return [{"id": "error", "name": f"{self._auth_failure_label()} 실패: {self._safe(e)}"}]
 
         try:
             client = self._get_http_client()
@@ -330,8 +482,15 @@ class Pipe:
 
             logger.error(
                 f"Agent 목록 조회 실패. Status: {response.status_code}, "
-                f"Body: {response.text[:500]}"
+                f"Body: {self._safe(response.text)[:500]}"
             )
+            if self._uses_api_token():
+                # The static token has no refresh: a 401 here is the token itself, and saying
+                # "check the URL" sent people looking in the wrong place (QA #1143 F2).
+                if response.status_code == 401:
+                    return [{"id": "error", "name": self.API_TOKEN_REJECTED}]
+                return [{"id": "error", "name": "PAIS에서 모델 목록을 가져오지 못했습니다. PAIS API 토큰/API Base URL을 확인하세요."}]
+            # Authentik mode keeps the 0.1.x wording byte for byte (QA #1143 F1).
             return [
                 {
                     "id": "error",
@@ -339,11 +498,11 @@ class Pipe:
                 }
             ]
         except httpx.TimeoutException as e:
-            logger.error(f"Agent 목록 조회 타임아웃: {e}")
+            logger.error(f"Agent 목록 조회 타임아웃: {self._safe(e)}")
             return [{"id": "error", "name": "PAIS 모델 목록 조회 타임아웃"}]
         except Exception as e:
-            logger.error(f"Agent 목록 조회 오류: {e}")
-            return [{"id": "error", "name": f"모델 목록 조회 오류: {str(e)}"}]
+            logger.error(f"Agent 목록 조회 오류: {self._safe(e)}")
+            return [{"id": "error", "name": f"모델 목록 조회 오류: {self._safe(e)}"}]
 
     def get_assistant(self, assistant_id: str) -> Optional[dict]:
         for assistant in self.assistants:
@@ -483,6 +642,28 @@ class Pipe:
     # A typed question number, either case: "Q4 ...", "q1. ...".
     _QLABEL = r"^\s*[Qq]\d+[.):]?\s*"
     # "나머지 보여줘" and its variants; a sentence with more in it is a new question.
+    # A sentence that is a document reference and nothing else (#1041), by its whole shape -- an allow-list. The first
+    # rule here took any sentence holding "p.<n>" or "KB <n>" unless a listed word said it leaned on the chat, and the
+    # words not on that list ("위 VM 들 중에 KB 318825 영향 받는 거 있어?", "KB 318825 말고 다른 방법 없어?", "KB 440685 관련 알림
+    # 떠 있어?") lost their history and were told to open the KB (#1046 QA, 31 of 138 sentences). What is not one of
+    # these shapes is shaped as before.
+    #   the products' page chip      "<title> (p.4254) 보여줘", "show <title> (p.4254)" -- one digit too: notes are "(p.1)".
+    #                                The title in Latin letters, as the manuals' are: a Korean one may be a sentence
+    #                                ("앞 답이랑 비교해서 Configure Hosts (p.1234) 보여줘") and is taken only as an offered chip.
+    #   a page by its citation       "VCF 9.1 문서 p.4241 요약해줘", "p. 529 보여줘", with a section's English heading
+    #   a KB by its number           "KB 440685 요약해줘", "KB 440685 Cause 보여줘", "kb440685 나머지 보여줘", "summarize KB 440685"
+    _DOC_SECTION = r"(?:\s+[A-Za-z][A-Za-z /]{0,40}?)?"
+    _DOC_ASK = r"\s*(?:나머지\s*)?(?:요약|(?:요약해|보여|알려)\s*(?:줘|주세요))"
+    _DOC_ONLY = (
+        r"(?:[^\u3131-\u318E\uAC00-\uD7A3]+\(p\.\d+\)\s*보여\s*줘|show\s+[^\u3131-\u318E\uAC00-\uD7A3]+\(p\.\d+\)"
+        r"|(?:[\w.]+(?:\s+[\w.]+){0,3}\s+문서\s+)?p\.\s?\d{2,}" + _DOC_SECTION + _DOC_ASK +
+        r"|kb\s*#?\s*\d{5,}" + _DOC_SECTION + _DOC_ASK +
+        r"|(?:show|summarize)\s+kb\s*#?\s*\d{5,}" + _DOC_SECTION + r")\s*[.!?]?"
+    )
+    # A chip this pipe offered that names a page or a KB is one too, whatever its shape (the chips are remembered).
+    _DOC_NAMED = r"\(p\.\d+\)|(?<![\w.-])p\.\s?\d{2,}(?!\d)|(?<![a-z0-9])kb\s*#?\s*\d{5,}(?!\d)"
+    # An answer out of the documents: its first line is the citation ("VCF 9.1 문서 p.4241 · …", "KB 434080 · …").
+    _DOC_ANSWER = r"\bKB\s*\d{5,}|문서\s+p\.\s?\d+|knowledge\.broadcom\.com|근거\s*일치도"
     _PAGING = (
         r"(?:나머지|다음|더|계속|이어서)\s*(?:도|를|은|는)?\s*(?:페이지|거|것)?\s*(?:도|를)?\s*"
         r"(?:보여\s*줘|보여\s*주세요|보여\s*줄래|알려\s*줘|알려\s*주세요|줘|주세요|보기|해\s*줘)?[.!?]?"
@@ -500,9 +681,31 @@ class Pipe:
         bare = re.sub(r"[\s.,!?~·]+", "", bare).lower()
         return re.sub(r"(?:주세요|줘요|줘|요)$", "", bare)
 
+    # Letters the kept names of one table may take. The count alone was limited: a top five with two Kubernetes VM names of some
+    # sixty letters kept 146, and on 159 the trend asked after it came back empty six times of seven, while up to 117 it never
+    # did in 46 (BRCM-MCP #1154). No valve: a new one can empty the saved ones when the code is replaced.
+    _NAMES_CHARS = 100
+
+    @classmethod
+    def _names_kept(cls, firsts: list) -> str:
+        """The first names whole, from the top, within _NAMES_CHARS; the rest as a count. Never a part of a name: the model
+        would call a tool with it. The first one stays whatever its length -- "그 VM" is most often it. A name is said and counted
+        once (a host's five NICs are five rows of one host), and a row with none in it is not counted."""
+        every = list(dict.fromkeys(f for f in firsts if f))
+        names = every[:8]
+        kept, size = [], 0
+        for name in names:
+            size += len(name) + (2 if kept else 0)
+            if kept and size > cls._NAMES_CHARS:
+                break
+            kept.append(name)
+        if len(kept) < len(names):
+            return ", ".join(kept) + f" 외 {len(every) - len(kept)}개"
+        return ", ".join(kept) + (" …" if len(every) > 8 else "")
+
     @classmethod
     def _compact_tables(cls, text: str, table_mark, keep_header: bool = True) -> str:
-        """Each markdown table becomes one line naming up to eight first-column values. QA on
+        """Each markdown table becomes one line naming up to eight first-column values (_names_kept). QA on
         81b561b: replacing the whole answer lost what "그 호스트 로그 보여줘" points at; the values
         themselves stay out so there is nothing to copy. The header row went too on 11-10
         (keep_header=False from the valve): a nine-column DFW header left in view came back as a
@@ -520,8 +723,7 @@ class Pipe:
                     cells = lines[i].strip().strip("|").split("|")
                     firsts.append(cells[0].strip() if cells else "")
                     i += 1
-                shown = ", ".join(f for f in firsts[:8] if f) + (" …" if len(firsts) > 8 else "")
-                out.append(cls._TABLE_ROWS.format(n=len(firsts), names=shown or "-"))
+                out.append(cls._TABLE_ROWS.format(n=len(firsts), names=cls._names_kept(firsts) or "-"))
                 continue
             out.append(lines[i])
             i += 1
@@ -534,7 +736,7 @@ class Pipe:
             return content
         if isinstance(content, list):
             return " ".join(
-                p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"
+                p["text"] for p in content if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str)
             )
         return ""
 
@@ -582,7 +784,46 @@ class Pipe:
                 fixed[key] = self._coerce(value)
         return fixed
 
-    def forwarded_values(self, body: dict) -> dict:
+    # What PAIS puts around the earlier turns and this pipe cannot count, the length of a first question that leaves the
+    # value alone, and the least a table answer is left with.
+    FALLBACK_MARGIN = 512
+    FALLBACK_SHORT = 64
+    FALLBACK_FLOOR = 3072
+
+    @classmethod
+    def _tokens(cls, content) -> int:
+        """A message's tokens, estimated on the large side: one per non-ASCII character and per digit (addresses, UUIDs
+        and timestamps are cut digit by digit), one per three other ASCII ones. The text parts only of a list."""
+        used = 0
+        for part in content if isinstance(content, list) else [content]:
+            text = part.get("text") if isinstance(part, dict) else part
+            if isinstance(text, str):
+                plain = sum(c.isascii() and not c.isdigit() for c in text)
+                used += len(text) - plain + -(-plain // 3)
+        return used
+
+    def _room_left(self, limit, messages: list, question=None):
+        """FORWARD_FALLBACK's max_tokens, less what the earlier turns of `messages` (as sent to PAIS) and the user's
+        `question` take. A first question within FALLBACK_SHORT keeps the value; a longer one gives up what is over it.
+
+        159, 12-22: the second question of a chat got an empty answer five times out of five at 8192 and an answer at
+        every value from 7700 down to 4096; a first question is answered at 8192. Presumably the instructions, tools,
+        earlier turns, tool results and 8192 together pass the model's window of 17,408 tokens -- PAIS's own error was
+        not seen. Read so, that second question's input was 9,217~9,708 tokens and a first one's is at most 9,216: a
+        first question has as little as nothing to spare at 8192 (hence SHORT, not MARGIN), and a later one sent with
+        this value stays 512 or more under the window for a tool result of the size seen there.
+        The question is counted as the user wrote it: the hints this pipe adds went with those first questions too."""
+        if type(limit) is not int or limit <= 0:
+            return limit
+        earlier = [m for m in messages or [] if m.get("role") != "system"]
+        asked = next((i for i in range(len(earlier) - 1, -1, -1) if earlier[i].get("role") == "user"), None)
+        if asked is not None:
+            del earlier[asked]
+        used = self._tokens(question) + sum(self._tokens(m.get("content")) for m in earlier)
+        room = limit - self.FALLBACK_MARGIN - used if earlier else min(limit, limit + self.FALLBACK_SHORT - used)
+        return max(min(self.FALLBACK_FLOOR, limit), room)
+
+    def forwarded_values(self, body: dict, messages: list = None) -> dict:
         """이 호출이 PAIS 로 보낼 샘플링 파라미터.
 
         FORWARD_DEFAULTS(고정) > Controls > FORWARD_FALLBACK(아무도 안 줬을 때) 순이다.
@@ -592,6 +833,8 @@ class Pipe:
         max_tokens 8192 는 안전장치가 아니라 "정상 답이 안 잘리는 값"(KB 전문 8,000자)이라,
         Controls 에서 일부러 낮춰 보는 것을 막으면 안 된다.
         FORWARD_DEFAULTS (forced) > Controls > FORWARD_FALLBACK (when nobody gave one).
+        Only the fallback's max_tokens gives way to the earlier turns in `messages` (_room_left): the other two are
+        somebody's own number.
         """
         fixed = self._fixed_params()
         fallback = self._fixed_params(self.valves.FORWARD_FALLBACK)
@@ -599,6 +842,8 @@ class Pipe:
         for key in list(fixed) + list(fallback):   # 적어 둔 키는 목록에 없어도 보낸다(적은 사람이 뜻한 것)
             if key not in keys:
                 keys.append(key)
+        question = next((m.get("content") for m in reversed((body or {}).get("messages") or [])
+                         if isinstance(m, dict) and m.get("role") == "user"), None)
         out = {}
         for key in keys:
             if key in fixed:
@@ -606,8 +851,41 @@ class Pipe:
             elif (body or {}).get(key) is not None:
                 out[key] = body[key]
             elif key in fallback:
-                out[key] = fallback[key]
+                out[key] = self._room_left(fallback[key], messages, question) if key == "max_tokens" else fallback[key]
         return out
+
+    def _offered(self, bare: str) -> bool:
+        """Whether the sentence is, word for word, a chip this pipe offered to some chat (HIDE_NEXT_LIST keeps them)."""
+        return any(bare.strip() == self._chip_text(found.group(1))
+                   for items in self._next_lists.values() for found in map(self._ITEM.match, items) if found)
+
+    # The product by its name, not by its subjects: "NSX", "NSX-T", "NSX에서" -- not inside a name ("nsx-edge-vm01").
+    _NSX_NAMED = r"(?<![A-Za-z0-9_-])NSX(?:-T)?(?![A-Za-z0-9_-])"
+
+    def _doc_call(self, earlier: list) -> str:
+        """Whom the call line of a document reference names (#1041). A chip is pressed under the answer that offered
+        it, so the tool is that answer's: NSX's when the citation line of the answer, or the question it answered, names
+        NSX -- walking back over chips, as the second chip of "원인 -> 해결" follows the first chip. The citation line and
+        not the text: a VCF page names NSX Manager among the services it starts, and the whole text sent the issue's own
+        chip to nsx_query. Four rounds of telling the product by the subjects of the question (BGP, T0, 엣지, 세그먼트 ...)
+        were wrong both ways -- "bgp-test-vm 디스크 통합 방법" is vCenter's, "TEP 터널 다운 원인" NSX's (#1046 QA) -- so no
+        list of subjects here. An NSX document whose question and title both leave the product out goes to vcenter_query,
+        which says it does not hold it; that is the gateway's to mend, which knows the product that answered last.
+        With no document answer just before, both tools are named and the model picks from the sentence, as it did."""
+        import re
+
+        answers = [i for i, m in enumerate(earlier) if m.get("role") == "assistant"]
+        if not answers or not re.search(self._DOC_ANSWER, self._text_of(earlier[answers[-1]].get("content"))):
+            return "vcenter_query(NSX 문서면 nsx_query)"
+        for i in reversed(answers):
+            text = self._text_of(earlier[i].get("content")).strip()
+            asked = next((self._text_of(m.get("content")) for m in reversed(earlier[:i]) if m.get("role") == "user"), "")
+            asked = re.sub(self._QLABEL, "", asked).strip()
+            if re.search(self._NSX_NAMED, (text.splitlines() or [""])[0] + "\n" + asked, re.I):
+                return "nsx_query"
+            if not re.fullmatch(self._DOC_ONLY, asked, re.I):
+                break
+        return "vcenter_query"
 
     def _shape_history(self, messages: list) -> list:
         """Trim what earlier turns the agent sees, so it calls a tool for every
@@ -682,6 +960,22 @@ class Pipe:
             current = {"role": "user", "content": cur_text}
         plain = current
         is_paging = bool(re.fullmatch(self._PAGING, bare, re.I))
+        # A document page or a KB named by its number and nothing else ("Start VCF Management Services (p.4254) 보여줘",
+        # "VCF 9.1 문서 p.4241 요약해줘", "KB 440685 Cause 보여줘") -- most often a chip pressed under a document answer --
+        # was answered in the same chat with no tool call and a start-up order the document does not hold (159 12-11,
+        # run 48784198813 rows 21·22, #1041; main too). The page is the server's to open: the turn goes alone with a line
+        # to call once with the sentence as it is, as "나머지 보여줘" does. No valve, for the reason given below.
+        # Not a turn with an attachment: the turn is rebuilt as text and a screenshot would be lost.
+        attached = isinstance(current.get("content"), list) and any(
+            isinstance(p, dict) and p.get("type") not in (None, "text") for p in current.get("content"))
+        doc_only = bool(re.fullmatch(self._DOC_ONLY, bare.strip(), re.I)
+                        or (re.search(self._DOC_NAMED, bare, re.I) and self._offered(bare)))
+        if doc_only and not is_paging and not attached:
+            # The answer just before, of the whole history: MAX_HISTORY_TURNS may be 0.
+            tool = self._doc_call(turns[:last_user])
+            hint = (f"문서 쪽·KB 를 가리킨 질문: {tool} 를 request 에 이 문장 그대로 넣어 한 번 호출하고 그 결과만 옮김 -- "
+                    "쪽·KB 의 내용·절차는 결과에 있는 것만, 앞 답이나 기억으로 쓰지 않음(앞 답은 이 대화에 없음)")
+            return system + [{"role": "user", "content": f"{cur_text}\n({hint})"}]
         if is_paging:
             prev_tool = None
             for m in reversed(shaped):
@@ -805,7 +1099,10 @@ class Pipe:
     # Heading variants seen from models: bold, "###", no colon, full-width colon.
     # The server's heading, and the model's rewordings of it ("이어서 다음과 같이 질문하실 수 있습니다:",
     # "이어서 물어볼 수 있는 질문:", 159 11-02 03:55): anything that starts with 이어서 and ends with a colon.
-    _HEAD = re.compile(r"^\s*(?:#+\s*)?\**\s*(?:(이어서\s*물어볼\s*만한\s*것|관련)\s*\**\s*[:：]?|(이어서[^|:：'\"]{0,30})\s*\**\s*[:：])\s*\**\s*$")
+    # English (BRCM-MCP #874, 12-01): asked in English, the model translated the heading to "Follow-up questions:"
+    # although the instructions say to keep it, and the chips stayed in the answer as a plain list.
+    _HEAD = re.compile(r"^\s*(?:#+\s*)?\**\s*(?:(이어서\s*물어볼\s*만한\s*것|관련)\s*\**\s*[:：]?|(이어서[^|:：'\"]{0,30})\s*\**\s*[:：]"
+                       r"|((?i:suggested\s+follow[- ]?ups?|follow[- ]?up\s+questions?|suggested\s+questions?|you\s+(?:can|could|may)\s+also\s+ask))\s*\**\s*[:：]?)\s*\**\s*$")
     _ITEM = re.compile(r"^(?:[-*•]|\d+[.)])\s+(.*)$")
     # The model's own offer list under another heading ("추가로 확인이 필요한 사항이 있다면 말씀해
     # 주세요:") with each item a quoted question and a gloss: '"다음 변화점 보여줘" (남은 변화점 확인)'
@@ -905,7 +1202,9 @@ class Pipe:
             h = cls._HEAD.match(line)
             if not h:
                 continue
-            key = "next" if (h.group(1) or h.group(2) or "").startswith("이어서") else "related"
+            # An English heading is the model's translation of 이어서 물어볼 만한 것 (#876 review P2-1). The
+            # server's own Korean list still wins when both are there: only its sentences route (#64, review P3-A).
+            key = "next_en" if h.group(3) else "next" if (h.group(1) or h.group(2) or "").startswith("이어서") else "related"
             got = []
             for j in range(i + 1, len(lines)):
                 raw = lines[j]
@@ -924,8 +1223,9 @@ class Pipe:
                 # A KB title with its Broadcom link is a reference, not a question to send back.
                 if q and "://" not in q and q not in got:
                     got.append(q)
-            lists.setdefault(key, got)
-        chips = lists.get("next") or []
+            if got or key not in lists:     # an empty list (links only) must not keep a later one out
+                lists[key] = lists.get(key) or got
+        chips = lists.get("next") or lists.get("next_en") or []
         # The model sometimes put the offers under "관련:" instead (159 10-23, 1022-final
         # instructions), with the "이어서" list empty or gone; take them from there then.
         if not chips:
@@ -999,7 +1299,7 @@ class Pipe:
             bare = line.rstrip("\r")
             if self.state == "text":
                 h = self.head_re.match(bare)
-                if h and (h.group(1) or h.group(2) or "").startswith("이어서"):
+                if h and (h.group(3) or (h.group(1) or h.group(2) or "").startswith("이어서")):
                     self.state, self.held = "list", ""
                     return ""
                 if self.offer_head_re is not None and self.offer_head_re.match(bare):
@@ -1052,8 +1352,11 @@ class Pipe:
                 out.append(self._line(line))
             return "".join(out)
 
-        def flush(self) -> str:
+        def flush(self, cut: bool = False) -> str:
+            """The end of the answer. `cut`: it stopped in mid-line at the output limit -- half a question is no chip."""
             rest, self.pending = self.pending, ""
+            if cut and self.state == "list" and re.match(r"[-*•\d]", rest.strip()):
+                rest = ""
             out = self._line(rest) if rest else ""
             if self.state == "offer":
                 if self.offer_items:
@@ -1063,6 +1366,84 @@ class Pipe:
                 else:
                     out, self.offer_held = out + self.offer_held, ""
             return out.rstrip("\n")
+
+    _KB_SAID = re.compile(r"\bKB\s*#?\s*(\d{5,7})(?!\d)|/article/(\d{5,7})(?!\d)", re.I)
+
+    @classmethod
+    def _kb_known(cls, messages: list) -> set:
+        """The KB numbers this chat has been answered with, as "KB N" or a link: in the earlier answers, of the whole
+        history, not of what _shape_history leaves of it. And those the question now asked names the same way: the first
+        answer to "KB 440685 보여줘" has no earlier one to go by (159, 12-23). Not a bare number, which may be a port, nor
+        an earlier question's, which may be a typo the answer has since put right."""
+        known, messages = set(), [m for m in messages or [] if isinstance(m, dict)]
+        asked = next((m for m in reversed(messages) if m.get("role") == "user"), None)
+        for m in messages:
+            if m.get("role") not in ("assistant", "tool") and m is not asked:
+                continue
+            text = cls._text_of(m.get("content")) or (cls._output_text(m.get("output")) if m.get("output") else "")
+            known.update(a or b for a, b in cls._KB_SAID.findall(text))
+        return known
+
+    class _CitationFixer:
+        """Mends the number of a citation line the model miscopied: "KB 440658 · Resolution (이어서) · https://…/article/440685"
+        for the tool's 440685, four times of four on 159 (#1157). Only the label, never the link: "KB 440685 · vSAN … /article/
+        326000" is a new document under the last one's label, and the link is what the reader opens. And only where it is a
+        slip of the pen: the link is a number of an earlier answer or of this question, the label is not, and at most two digits
+        were changed, left out, added or swapped with the next ("KB 44065" for 440685, 159 12-23).
+
+        A line is held only while it may still be a citation -- to its end when it begins with "KB <number>", a character
+        or two otherwise."""
+
+        _START = re.compile(r"[\s>*_#•\-\[(]*(?:(?:출처|Source)\**\s*[:：]\s*[*_\[]*)?KB\s*\d", re.I)
+        _MAY_START = re.compile(r"[\s>*_#•\-\[(]*(?:(?:출(?:처)?|S(?:o(?:u(?:r(?:ce?)?)?)?)?)?|(?:출처|Source)\**\s*[:：]?\s*[*_\[]*)(?:K(?:B\s*)?)?", re.I)
+        # The label may be two digits shorter or longer than an article's number; the link is the number itself. The "·" stands right
+        # behind the label, as the tools write it: "KB 44065 은 다른 문서입니다 · …" says something of KB 44065.
+        _LINE = re.compile(r"([^\n]*?\bKB\s*)(\d{3,9})(?!\d)([\s*_)\]]*·[^\n]*?/article/)(\d{5,7})(?!\d)([^\n]*)", re.I)
+        # A sentence about two documents ("KB 440658 · 폐기됨, 대신 …/article/440685 참고"): the label is what it says it is.
+        _TWO = re.compile(r"대신|폐기|대체|참고")
+        HOLD = 400
+
+        def __init__(self, known: set):
+            self.known, self.held, self.passing = known, "", False
+
+        @staticmethod
+        def _one_slip(n: str) -> set:
+            """`n` and what one slip makes of it: a digit left out, added or changed, or two neighbours swapped."""
+            cuts = [(n[:i], n[i:]) for i in range(len(n) + 1)]
+            return ({n} | {a + b[1:] for a, b in cuts if b} | {a + b[1] + b[0] + b[2:] for a, b in cuts if len(b) > 1}
+                    | {a + d + b[k:] for a, b in cuts for d in "0123456789" for k in (0, 1)})
+
+        def _mend(self, line: str) -> str:
+            m = self._LINE.fullmatch(line)
+            if not m or not self._START.match(line) or self._TWO.search(line) or re.search(r"\bKB\s*\d{5,}|/article/", m.group(3)[:-9] + m.group(5), re.I):
+                return line
+            said, linked = m.group(2), m.group(4)
+            if (said == linked or linked not in self.known or said in self.known
+                    or not self._one_slip(said) & self._one_slip(linked)):       # two slips apart at most: they meet half way
+                return line
+            logger.warning(f"pais pipe: citation line said KB {said} and linked {linked}; the label is made the link's")
+            return m.group(1) + linked + m.group(3) + linked + m.group(5)
+
+        def feed(self, chunk: str) -> str:
+            out = []
+            for piece in re.findall(r"[^\n]*\n|[^\n]+", chunk):
+                ends = piece.endswith("\n")
+                if self.passing:
+                    out.append(piece)
+                    self.passing = not ends
+                    continue
+                self.held += piece
+                if ends:
+                    out.append(self._mend(self.held[:-1]) + "\n")
+                    self.held = ""
+                elif len(self.held) > self.HOLD or not (self._START.match(self.held) or self._MAY_START.fullmatch(self.held)):
+                    out.append(self.held)
+                    self.held, self.passing = "", True
+            return "".join(out)
+
+        def flush(self) -> str:
+            line, self.held = self.held, ""
+            return self._mend(line)
 
     def _hiding(self, meta: dict) -> Optional[str]:
         """The chat id to remember a hidden list under, or None when lists stay."""
@@ -1078,11 +1459,11 @@ class Pipe:
         while len(self._next_lists) > 500:  # bounded: oldest chats first
             self._next_lists.pop(next(iter(self._next_lists)))
 
-    def strip_next_list(self, text: str, chat_id: Optional[str]) -> str:
+    def strip_next_list(self, text: str, chat_id: Optional[str], cut: bool = False) -> str:
         if not chat_id or not text:
             return text
         f = self._NextListFilter(self._HEAD, self._ITEM, self._OFFER_HEAD, self._QUOTED_ITEM)
-        out = f.feed(text) + f.flush()
+        out = f.feed(text) + f.flush(cut)
         self._remember(chat_id, f.items)
         return out.rstrip() + ("\n" if text.endswith("\n") else "")
 
@@ -1095,7 +1476,7 @@ class Pipe:
         meta = __metadata__ or {}
         tbody = meta.get("task_body") or body.get("metadata", {}).get("task_body") or {}
         chat = tbody.get("messages") if isinstance(tbody, dict) else None
-        prompt = self._text_of((body.get("messages") or [{}])[-1].get("content")) if body.get("messages") else ""
+        prompt = self._text_of((body["messages"][-1] or {}).get("content")) if body.get("messages") else ""
         if task in ("follow_up_generation", "follow_ups_generation"):
             answer = self._last_answer(chat) if chat else self._history_answer(prompt)
             cid = str(meta.get("chat_id") or (tbody.get("chat_id") if isinstance(tbody, dict) else "") or "")
@@ -1152,13 +1533,17 @@ class Pipe:
             target_assistant = self.get_assistant(target_id)
 
         if not target_assistant:
+            # Outside Authentik mode a list that failed is a token or AUTH_MODE problem the admin must fix;
+            # "Agent not found" hid it (QA #1143 F2). Authentik mode keeps its 0.1.x reply.
+            if self._auth_mode() != "authentik" and len(self.assistants) == 1 and self.assistants[0].get("id") == "error":
+                return f"Error: {self.assistants[0].get('name')}"
             return "Error: 요청한 Agent를 찾을 수 없습니다."
 
         try:
             token = self._get_access_token()
         except Exception as e:
-            logger.error(f"토큰 발급 중 오류: {e}")
-            return f"Error: Authentik 토큰 발급 실패: {str(e)}"
+            logger.error(f"토큰 발급 중 오류: {self._safe(e)}")
+            return f"Error: {self._auth_failure_label()} 실패: {self._safe(e)}"
 
         base_url = self.get_base_url()
         url = f"{base_url}/agents/{target_assistant['id']}/chat/completions"
@@ -1166,7 +1551,7 @@ class Pipe:
         # 주의(2번 코드에서 확인된 사항): payload에 "model" 필드를 넣으면
         # PAIS가 400 UNEXPECTED_MODEL 오류를 반환하므로 의도적으로 생략한다.
         payload = {
-            "messages": self._shape_history(body.get("messages", [])),
+            "messages": self._shape_history([m for m in body.get("messages") or [] if isinstance(m, dict)]),
             "stream": body.get("stream", self.valves.ENABLE_STREAMING),
         }
         # Open WebUI 의 Advanced Params 를 PAIS 로 넘긴다. 2026-11-04: 모델이 머리줄 한 문장을
@@ -1174,7 +1559,7 @@ class Pipe:
         # max_tokens=2048 을 걸어도 아무 일도 일어나지 않았다 -- 여기서 두 키만 담아 보내느라
         # 그 값이 버려지고 있었다. 위 model 주석이 보이듯 PAIS 는 모르는 키에 400 을 내므로,
         # 밸브로 키를 하나씩 늘리고 400 이 나면 뺀다. 기본값은 max_tokens 하나다.
-        sampling = self.forwarded_values(body)
+        sampling = self.forwarded_values(body, payload["messages"])
         payload.update(sampling)
         forwarded = list(sampling)
         if forwarded:
@@ -1194,6 +1579,11 @@ class Pipe:
             response = do_request(token)
 
             # 토큰이 만료/거부된 경우 한 번 강제 갱신 후 재시도 (커넥션은 그대로 재사용)
+            if response.status_code == 401 and self._uses_api_token():
+                # No refresh exists for a PAIS API token, so a retry would only send the same rejected token.
+                response.close()
+                logger.warning("pais pipe: PAIS rejected the API token (401)")
+                return f"Error: {self.API_TOKEN_REJECTED}"
             if response.status_code == 401:
                 response.close()
                 token = self._get_access_token(force_refresh=True)
@@ -1207,7 +1597,7 @@ class Pipe:
                 response.close()
                 logger.warning(
                     f"pais pipe: PAIS 400 with forwarded params {forwarded} -- retrying without them. "
-                    f"body={body_text[:300]}"
+                    f"body={self._safe(body_text)[:300]}"
                 )
                 for key in forwarded:
                     payload.pop(key, None)
@@ -1217,14 +1607,24 @@ class Pipe:
             if response.status_code != 200:
                 body_text = response.read().decode("utf-8", errors="ignore")
                 response.close()
-                return f"Error: PAIS 응답 오류 (Status {response.status_code}): {body_text[:1000]}"
+                return f"Error: PAIS 응답 오류 (Status {response.status_code}): {self._safe(body_text)[:1000]}"
 
             hide = self._hiding(__metadata__)
+            known = self._kb_known(body.get("messages"))
+            watch = self._ConnectionWatch(body.get("messages"), self._text_of)
             if payload["stream"]:
-                return self.stream_generator(response, __event_emitter__, hide)
+                return self.stream_generator(response, __event_emitter__, hide, known, watch)
             else:
-                data = response.json()
+                try:
+                    data = response.json()
+                    error = self._error_in(data)
+                except ValueError:
+                    if not response.text.strip():
+                        raise
+                    data, error = {}, self._error_in_text(response.text)
                 response.close()
+                if error:
+                    logger.error(f"pais pipe: PAIS sent an error in a 200 answer: {error}")
                 choice = (data.get("choices") or [{}])[0]
                 text = (choice.get("message") or {}).get("content") or ""
                 if not text.strip():
@@ -1233,56 +1633,172 @@ class Pipe:
                     thought = sum(len(message.get(k) or "") for k in said) if said else None
                     logger.warning(f"pais pipe: empty answer (finish_reason={choice.get('finish_reason')}, "
                                    f"reasoning {'not sent' if thought is None else f'{thought} chars'})")
-                    return self.empty_answer(choice.get("finish_reason"), thought)
-                return self.strip_next_list(text, hide)
+                    return self.empty_answer(choice.get("finish_reason"), thought, error)
+                cut = choice.get("finish_reason") == "length"
+                shown = self.strip_next_list(text, hide, cut)
+                listed = len(shown.rstrip()) < len(text.rstrip())
+                if known:
+                    fixer = self._CitationFixer(known)
+                    shown = fixer.feed(shown) + fixer.flush()
+                shown = watch.feed(shown) + watch.finish()
+                if cut and not listed:
+                    shown += self.CUT_LINE
+                return shown + (self.error_line(error) if error else "")
 
         except httpx.TimeoutException as e:
             return (
                 f"Error: {self.valves.READ_TIMEOUT}초 후 요청이 시간 초과되었습니다. "
-                f"READ_TIMEOUT을 늘리거나 요청을 단순화해보세요. ({e})"
+                f"READ_TIMEOUT을 늘리거나 요청을 단순화해보세요. ({self._safe(e)})"
             )
         except httpx.ConnectError as e:
-            return f"Error: PAIS에 연결할 수 없습니다. PAIS_API_BASE_URL과 네트워크 상태를 확인하세요. ({e})"
+            return f"Error: PAIS에 연결할 수 없습니다. PAIS_API_BASE_URL과 네트워크 상태를 확인하세요. ({self._safe(e)})"
         except Exception as e:
-            logger.error(f"예상치 못한 오류: {e}")
-            return f"Error: 예상치 못한 오류가 발생했습니다: {str(e)}"
+            logger.error(f"예상치 못한 오류: {self._safe(e)}")
+            return f"Error: 예상치 못한 오류가 발생했습니다: {self._safe(e)}"
+
+    # Under an answer the output limit cut off: it looked finished. Not when the hidden list of next questions had
+    # begun -- the answer above it is whole.
+    CUT_LINE = "\n\n(출력 한도에 닿아 잘렸습니다 — 범위를 좁혀 다시 물어보세요.)"
 
     @staticmethod
-    def empty_answer(finish: Optional[str], thought: Optional[int] = None) -> str:
-        """What the chat shows when PAIS ended the answer without a word of visible text.
+    def empty_answer(finish: Optional[str], thought: Optional[int] = None, error: str = "") -> str:
+        """What the chat shows when PAIS ended the answer without a word of visible text. `error` is the reason PAIS gave.
         `thought` is None when no reasoning field ever came: 0 would read as "it did not think"."""
         seen = "생각 글자 수는 받지 못함" if thought is None else f"생각 {thought}자"
         why = (f"모델이 답을 쓰기 전에 출력 한도(max_tokens)에 닿았습니다({seen})" if finish == "length"
                else f"모델이 보이는 글 없이 답을 끝냈습니다(finish_reason={finish or '없음'}, {seen})")
+        if error:
+            why = f"PAIS 가 오류를 보냈습니다: {error.rstrip('.')}"
         # Leading blank lines: whitespace the model did send must not turn this into a code block.
         return (f"\n\n답을 받지 못했습니다 -- {why}. 도구가 읽은 값은 있었을 수 있지만 화면에 옮겨지지 않았습니다. "
                 "같은 질문을 다시 보내거나, 대상을 하나로 좁혀 다시 물어보세요.")
 
-    def stream_generator(self, response, __event_emitter__=None, hide: Optional[str] = None):
+    class _ConnectionWatch:
+        """The words a tool call ends with when the MCP server is not there (httpx's, for a minute of every redeploy), written
+        up by the model as an answer: `esx09 에 "All connection attempts failed" 경보가 발생했습니다`, or alone (#1184, 159 12-23).
+
+        PAIS runs the tools itself and what it sends back, as far as this pipe has ever read it, is the answer's text: which
+        calls were made and how they ended is not seen here, so "every call failed" cannot be asked. Told from the text alone:
+        - the words and nothing else: FAILED is shown in their place -- but not when the question is about a log, an error or
+          a message, or the chat has spoken of the words before: "로그에서 가장 많이 나온 오류 메시지 한 줄만", "그 문구만 다시 적어줘"
+          are rightly answered with them (#1184 QA P2). There they stay, with NOTE under them;
+        - the words inside a short answer that carries no data: it may be true (a log's commonest message), so it is left as
+          it is, with NOTE under it, which holds either way -- and without it to such a question or in such a chat.
+        Anything longer, with a table, a time, a count the question did not give, a log line, or to a question about the words,
+        a log or an error, is not touched. Text is held only while all of it so far is the beginning of those words."""
+
+        WORDS = "all connection attempts failed"
+        FAILED = "MCP 서버에 연결하지 못해 값을 읽지 못했습니다(0건이라는 뜻이 아닙니다). 잠시 뒤 다시 물어 주세요."
+        NOTE = ("\n\n(\"All connection attempts failed\" 는 도구가 서버에 연결하지 못했을 때도 나오는 문구입니다 — 그런 경우라면 값을 읽지 못한 "
+                "것이고 0건이라는 뜻이 아닙니다. 잠시 뒤 다시 물어 주세요.)")
+        SHORT = 400
+        _AROUND = " \t\r\n\"'`*“”‘’()[]>-.!。"
+        _ABOUT = re.compile(r"로그|(?<![a-z])logs?(?![a-z])|오류|에러|error|메시지|문구|이벤트|event|실패|연결|connect|원인|의미|무슨|뭐야|(?<![가-힣])뜻", re.I)
+        _DATA = re.compile(r"^\s*\|.*\||```|~~~|\bKB\s*\d|://|조회한 결과|\d{1,2}:\d\d|\d{4}-\d\d", re.M)
+        # None at all is no data: "현재 경보는 0건입니다. (All connection attempts failed)" is the failure written up as a zero.
+        _COUNT = re.compile(r"(?<![\d.,])(?!0\s*(?:건|개|대|회|번))\d[\d.,]*\s*(?:건|개|대|회|번|%)")
+        # The model, or the server for a product it cannot reach ("ConnectError: …"), has said that it was not read.
+        _SAID = re.compile(r"연결(?:을|이)?\s*(?:하지|되지|할|될|안)|(?:읽|가져오|불러오|조회하)지(?:는|를)?\s*못|connect\s*error|login failed", re.I)
+
+        def __init__(self, messages: list, text_of):
+            said = [(m.get("role"), text_of(m.get("content"))) for m in messages or [] if isinstance(m, dict)]
+            last = next((i for i in range(len(said) - 1, -1, -1) if said[i][0] == "user"), None)
+            self.question = said.pop(last)[1] if last is not None else ""
+            self.off = self.WORDS in self._flat(self.question)
+            # An earlier answer that was the words alone, or that had NOTE put under it, is the same failure and not talk of it:
+            # in the minute the server is away one question follows another in one chat (#1184 QA G-1).
+            self.about = bool(self._ABOUT.search(self.question)) or any(
+                self.WORDS in self._flat(text) and not (role == "assistant" and (self.NOTE.strip() in text or self._alone(text)))
+                for role, text in said if role in ("user", "assistant"))
+            self.held, self.passing, self.seen = "", self.off, ""
+
+        @staticmethod
+        def _flat(text: str) -> str:
+            return " ".join(text.lower().split())
+
+        @classmethod
+        def _alone(cls, text: str) -> bool:
+            return cls._flat(text.strip(cls._AROUND)) == cls.WORDS
+
+        def feed(self, text: str) -> str:
+            if len(self.seen) <= self.SHORT:
+                self.seen += text
+            if self.passing or not (self.held or text.strip()):     # leading blank lines go out as they come
+                return text
+            self.held += text
+            so_far = self._flat(self.held.lstrip(self._AROUND))
+            if self.WORDS.startswith(so_far) or so_far.rstrip(self._AROUND) == self.WORDS:
+                return ""
+            out, self.held, self.passing = self.held, "", True
+            return out
+
+        def finish(self) -> str:
+            """What is still to be shown at the end of the answer."""
+            rest, self.held = self.held, ""
+            if self._alone(rest):
+                logger.warning("pais pipe: the answer was only the tool's connection failure")
+                return rest + self.NOTE if self.about else self.FAILED
+            seen = self.seen
+            if (self.off or self.about or len(seen) > self.SHORT or self.WORDS not in self._flat(seen)
+                    or self._DATA.search(seen) or self._SAID.search(seen)):
+                return rest
+            given = re.sub(r"\s", "", self.question)
+            if any(re.sub(r"\s", "", n) not in given for n in self._COUNT.findall(seen)):
+                return rest
+            logger.warning("pais pipe: a tool's connection failure is in the answer's text")
+            return rest + self.NOTE
+
+    def stream_generator(self, response, __event_emitter__=None, hide: Optional[str] = None, known: Optional[set] = None, watch=None):
         """SSE(data: {...}) 스트림을 파싱해서 delta content만 순차적으로 yield한다.
         공용 persistent client는 여기서 닫지 않고 response만 닫아 커넥션(keep-alive)을
         다음 요청에서도 재사용할 수 있게 한다."""
-        import json
-
         filt = self._NextListFilter(self._HEAD, self._ITEM, self._OFFER_HEAD, self._QUOTED_ITEM) if hide else None
+        cite = self._CitationFixer(known) if known else None  # after the filter: only what will be seen
+        watch = watch or self._ConnectionWatch([], self._text_of)      # last: what the reader is about to see
+        listed = False
         # 159 2026-11-18 23:14: a three-tool answer streamed for 180 s and ended with no text at all,
         # so the chat showed an empty bubble and nothing said why. Count what came, and say so.
         wrote, finish, thought = False, None, None
+        # The status is 200 before the model starts, so a failure after that comes inside the stream: as an error event,
+        # or as text that is no event at all. Both were skipped with the lines that hold no choices, and the chat said
+        # only "finish_reason=없음". `stray` is a guess, used where nothing says the answer ended well.
+        error, stray, event, ended = "", [], "", False
         try:
             for line in response.iter_lines():
                 if not line:
+                    event = ""  # a blank line ends the event: a name that came with no data is not the next one's
                     continue
-                if line.startswith("data: "):
-                    chunk_str = line[len("data: ") :].strip()
+                field, colon, value = line.partition(":")
+                if colon and field in ("event", "id", "retry", ""):  # "" is a comment (": keep-alive")
+                    if field == "event":
+                        event = value.strip()
+                    continue
+                if colon and field == "data":
+                    chunk_str = value.strip()
+                    named, event = event, ""
                 else:
-                    chunk_str = line.strip()
+                    chunk_str, named = line.strip(), ""
 
                 if chunk_str == "[DONE]":
+                    ended = True
                     break
 
                 try:
                     chunk = json.loads(chunk_str)
                 except ValueError:
+                    chunk = chunk_str
+                found = self._error_in(chunk, named == "error")
+                if found:
+                    logger.error(f"pais pipe: PAIS sent an error in the stream: {found}")
+                    error = error or found
+                if not isinstance(chunk, dict):
+                    # Not under another event's name ("event: ping"), nor a keep-alive. One word as an event's data
+                    # ("data: Unauthorized") is kept as such: it counts only where no text came. Bounded: an error
+                    # page can be long.
+                    word = field == "data" and not re.search(r"\s", str(chunk))
+                    if (not found and not re.fullmatch(r"ping|pong|keep-?alive|heartbeat", chunk_str, re.I)
+                            and named in ("", "message") and len(stray) < 200):
+                        stray.append((word, chunk_str[:20 * self.ERROR_CHARS]))
                     continue
 
                 choices = chunk.get("choices") or []
@@ -1298,27 +1814,59 @@ class Pipe:
                 if content:
                     if filt is not None:
                         content = filt.feed(content)
+                    if cite is not None and content:
+                        content = cite.feed(content)
                     if content:
                         wrote = wrote or bool(content.strip())
+                        content = watch.feed(content)
+                    if content:
                         yield content
 
             if filt is not None:
-                tail = filt.flush()
+                tail = filt.flush(finish == "length")
+                if cite is not None and tail:
+                    tail = cite.feed(tail)
                 if tail:
                     wrote = wrote or bool(tail.strip())
+                    tail = watch.feed(tail)
+                if tail:
                     yield tail
                 self._remember(hide, filt.items)
+                listed = bool(filt.items) or filt.state == "list"
                 filt = None  # remembered; the finally below must not forget it
+            if cite is not None:
+                tail, cite = cite.flush(), None
+                if tail:
+                    wrote = wrote or bool(tail.strip())
+                    tail = watch.feed(tail)
+                if tail:
+                    yield tail
+            tail = watch.finish()
+            if tail:
+                yield tail
+            if wrote and finish == "length" and not listed:
+                yield self.CUT_LINE
+            said = "\n".join(text for word, text in stray if not (word and wrote)).strip()
+            if not error and said and not (wrote and (ended or finish)):
+                error = self._error_in_text(said)
+                logger.error(f"pais pipe: the stream held text that is no event: {error}")
             if not wrote:
                 hidden = len(self._next_lists.get(hide) or []) if hide else 0
                 logger.warning(f"pais pipe: empty answer (finish_reason={finish}, "
                                f"reasoning {'not sent' if thought is None else f'{thought} chars'}, "
                                f"hidden next-list items {hidden})")
-                yield self.empty_answer(finish, thought)
+                yield self.empty_answer(finish, thought, error)
+            elif error:
+                yield self.error_line(error)
 
         except Exception as e:
-            logger.error(f"스트리밍 처리 중 오류: {e}")
-            yield f"\n\nError during streaming: {str(e)}"
+            logger.error(f"스트리밍 처리 중 오류: {self._safe(e)}")
+            held = watch.held + (cite.flush() if cite is not None else "")
+            if held:  # the start of a line that was waiting for its end
+                yield held
+            yield f"\n\nError during streaming: {self._safe(e)}"
+            if error:  # why the stream broke off, when PAIS had said so
+                yield self.error_line(error)
         finally:
             # A stream that broke off or was cancelled: forget the chat's earlier list,
             # or the chips of the answer before would show under this one.

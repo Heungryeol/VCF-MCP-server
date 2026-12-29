@@ -227,6 +227,9 @@ _K8S_STATS = ("Summary|NodeCount", "Summary|PodCount", "Summary|PodsNotRunningCo
 # 계정이 여럿이면 계정마다 자식을 한 번씩 읽는다 -- 그 수의 상한. 넘으면 "확인 못 함"(리뷰 622-8: 클러스터 22개에 56회).
 # With several accounts each one's children are read once; this caps how many. Beyond it: "not confirmed" (622-8).
 K8S_ACCOUNTS_MAX = 8
+# 계정이 그보다 많으면 노드마다 부모(계정)를 읽는다 -- 노드 수의 상한. 넘으면 "확인 못 함"(#851 O-15).
+# With more accounts than that, each node's parent (its account) is read instead; this caps the nodes (#851 O-15).
+K8S_NODE_PARENTS_MAX = 64
 
 
 @functools.lru_cache(maxsize=64)
@@ -482,6 +485,14 @@ def related(problems: List[str]) -> str:
             + " -- 내용은 그 제목·KB 번호로 물어보기(문서 검색).")
 
 
+# "Kubernetes 통합 계정 목록": Supervisor 개요가 나갔다(#956 O-15b). 계정 그 자체를 물은 문장만 받는다 -- 다른 말이 하나라도 붙으면 전의 보기다.
+# It was answered with the Supervisor overview. Only a sentence asking for the accounts themselves: with one word more it is the view of before.
+_ACCOUNTS = re.compile(
+    r"(?:(?:vcf\s*)?(?:operations|ops)\s*(?:의|에|에\s*등록된)?\s*)?(?:등록된\s*)?(?:kubernetes|k8s|쿠버네티스)\s*통합\s*(?:어댑터\s*)?계정(?:들)?(?:은|는|이|을|를|의)?\s*"
+    r"(?:(?:이름|상태|전체)\s*)?(?:목록|리스트|현황|몇\s*개(?:야|예요|인가요|있어|\s*있어)?|뭐\s*(?:있어|야)|있어|개수)?(?:을|를|은|는)?\s*(?:좀\s*)?(?:보여\s*줘|알려\s*줘|조회(?:해\s*줘)?|보여\s*주세요|알려\s*주세요)?"
+    r"|(?:(?:list|show)\s+)?(?:the\s+)?(?:kubernetes|k8s)\s+integration\s+accounts?(?:\s+list)?")
+
+
 def view(request: str) -> str:
     """질문이 보려는 것: alerts / pvc / services / vsphere_ns / namespaces / oom / workloads / pods / nodes /
     overview / zero."""
@@ -492,6 +503,8 @@ def view(request: str) -> str:
 def _plain_view(low: str) -> str:
     """zero 를 뺀 보기 -- answer() 가 zero 를 받지 않기로 했을 때 main 과 같은 보기로 돌아간다.
     The view without "zero": where answer() goes back to when it declines the zero view."""
+    if _ACCOUNTS.fullmatch(low.strip(" \t?!.")):
+        return "accounts"
     if _ALERT.search(low):
         return "alerts"
     if _PVC.search(low):
@@ -564,6 +577,7 @@ _NEXT: Dict[str, Tuple[str, ...]] = {
     "alerts": ("VKS 클러스터 상태 알려줘", "Supervisor 노드 상태"),
     "docs": ("VKS 클러스터 상태 알려줘", "Supervisor 서비스 상태"),
     "zero": ("VKS 클러스터 상태 알려줘", "Supervisor 노드 상태"),
+    "accounts": ("VKS 클러스터 상태 알려줘", "실행 안 되는 파드 있어?"),
 }
 ALERTS_NEXT = "VKS 알림 있어?"
 LOGS_NEXT = "VKS 파드 로그 보여줘"
@@ -857,10 +871,14 @@ async def _supervisor_line(run: _Run) -> str:
             usage.append(f"메모리 {g('Memory|UsagePercent')}%")
         days = (p.get("certificatesummarypropgroup|numberofdaystoexpire")
                 or p.get("vcfmanagementinfo|vcf_mgmt_certificate_info|vcf_mgmt_certificate_num_days_to_expire"))
-        if days:
+        if days not in (None, ""):
+            # int() 는 0 쪽으로 버려 -0.5(이미 만료)가 "0일 남음" 이 됐다(#1074 QA P3-3). 값은 props() 가 문자열로 준다.
+            # int() cuts toward zero: -0.5 (already expired) read "0일 남음". The values come as strings from props().
             try:
-                meta.append(f"인증서 {int(float(days))}일 남음")
-            except ValueError:
+                d = float(days)
+                meta.append(f"인증서 만료됨({int(-d) + (0 if d == int(d) else 1)}일 지남)" if d < 0
+                            else "인증서 1일 미만 남음" if d < 1 else f"인증서 {int(d)}일 남음")
+            except (TypeError, ValueError, OverflowError):      # "inf" raised out of the answer (#1075 review P3-3)
                 pass
         vp: Dict[str, Dict[str, str]] = {}
         try:
@@ -915,7 +933,7 @@ async def _overview(run: _Run, name: str, alerts: List[Dict[str, Any]],
     inside = await _inside(run, [g["name"] for g in guests
                                  if _num(st.get(g["id"], {}).get("summary|nodecount")) == 0
                                  and _num(st.get(g["id"], {}).get("summary|podcount")) == 0],
-                           [g["name"] for g in every])
+                           [g["name"] for g in every], {g["name"].lower(): g["id"] for g in every})
     rows, unseen = [], []
     for g in guests:
         v, p = st.get(g["id"], {}), pr.get(g["id"], {})
@@ -995,6 +1013,33 @@ async def _k8s_listing(run: _Run) -> Tuple[List[Dict[str, str]], List[Dict[str, 
             total > len(raw))
 
 
+async def _accounts(run: _Run) -> Tuple[str, List[Dict[str, Any]], str]:
+    """Kubernetes 통합 계정(KubernetesAdapter Instance)과 그 값. 값을 못 읽으면 이름만 내고 그렇게 적는다.
+    The Kubernetes integration accounts with their counts; with the counts unread, the names alone and said so."""
+    try:
+        accounts, _nodes, cut_short = await _k8s_listing(run)
+    except _Unread as exc:
+        raise _Fail(str(exc)) from exc
+    if cut_short and not accounts:
+        raise _Fail("Kubernetes 통합 목록이 잘려 계정을 읽지 못함, listing cut")
+    if not accounts:
+        return ("Operations 의 Kubernetes 통합 계정 0개입니다(no Kubernetes integration account) -- 목록은 읽었고, 지금 있는 KubernetesAdapter 계정 객체가 없음. "
+                "VKS 클러스터 자체는 'VKS 클러스터 상태 알려줘' 로 확인.", [], K8S_CLUSTER)
+    try:
+        values = await run.stats([a["id"] for a in accounts], _K8S_STATS)
+    except _Fail as exc:
+        values = {}
+        run.notes.append(f"노드·파드 수는 읽지 못함(counts not read: {exc}).")
+    rows = []
+    for a in sorted(accounts, key=lambda a: a["name"].lower()):
+        nodes, pods, idle = (_dash(_num(values.get(a["id"], {}).get(k.lower()))) for k in _K8S_STATS)
+        rows.append({"계정(account)": a["name"], "건강(health)": _health(a["health"]), "노드(nodes)": nodes, "파드(pods)": pods, "실행 안 되는 파드(not running)": idle})
+    head = f"Operations 의 Kubernetes 통합 계정(integration accounts) {len(rows)}개입니다: {', '.join(r['계정(account)'] for r in rows[:3])}{f' 외 {len(rows) - 3}개' if len(rows) > 3 else ''}."
+    if cut_short:
+        run.notes.append("목록이 잘려 계정이 더 있을 수 있음(listing cut).")
+    return head, rows, K8S_CLUSTER
+
+
 def _owner(node: str, names: List[str]) -> str:
     """이 노드 이름이 가리키는 VKS 클러스터: "<이름>-" 로 시작하는 이름 가운데 가장 긴 것, 없으면 "".
     The VKS cluster a node name points at: the longest name it starts with (plus "-"), else ""."""
@@ -1003,7 +1048,39 @@ def _owner(node: str, names: List[str]) -> str:
     return max(owners, key=len) if owners else ""
 
 
-async def _inside(run: _Run, zero: List[str], every: List[str]) -> Dict[str, Dict[str, Any]]:
+async def _vm_names(run: _Run, guest_id: str) -> Optional[set]:
+    """VKS 클러스터(GuestCluster)의 VM 이름들(소문자): GuestCluster -> 자식 리소스 풀(과 그 하위 풀 한 단계) -> VM. 못 읽거나 리소스 풀이 없으면
+    None -- "VM 없음" 이 아니라 "관계로 확인 못 함" 이다.
+    159(lab159 run 47260695583, #851): 계정(openwebui-k8s)에서 VKS 클러스터로 가는 관계는 없고, GuestCluster 의 자식인 리소스 풀
+    kubernetes-cluster-2zt4 의 자식 VM 마다 같은 이름의 K8s 노드가 있다. 그래서 노드 이름이 그 VM 이름 가운데 있으면 그 클러스터의
+    노드라고 관계로 말할 수 있다.
+    The VKS cluster's VM names (lowered): GuestCluster -> its resource pool -> VMs. None when unread or with no pool --
+    "not confirmed by relationship", never "no VM". On 159 there is no relationship from the account to the VKS cluster,
+    and every VM under the cluster's resource pool has a K8s node of the same name: a node named like one of those VMs is
+    that cluster's by relationship."""
+    try:
+        pools = [r for r in await run.related(guest_id, "children") if r["kind"] == "ResourcePool" and not r["gone"]]
+        if not pools:
+            return None
+        names: set = set()
+        # 한 단계 아래 리소스 풀까지 내려간다: VM 이 클러스터 풀 아래 하위 풀에 있는 빌드에서 VM 0개로 읽혔다(리뷰 R911 P2-1).
+        # One more level of pools: on a build with the VMs in a child pool, none were read (review R911 P2-1).
+        for pool in pools:
+            kids = await run.related(pool["id"], "children")
+            names |= {r["name"].lower() for r in kids if r["kind"] == "VirtualMachine" and not r["gone"] and r["name"]}
+            for sub in (r for r in kids if r["kind"] == "ResourcePool" and not r["gone"]):
+                names |= {r["name"].lower() for r in await run.related(sub["id"], "children")
+                          if r["kind"] == "VirtualMachine" and not r["gone"] and r["name"]}
+        # VM 이 하나도 없으면 관계가 아직 수집되지 않았을 수 있다 -- "VM 아님" 이 아니라 못 읽은 것(R911 P2-1).
+        # No VM at all may be a relationship not collected yet -- unread, never "not its VMs" (R911 P2-1).
+        return names or None
+    except _Fail as exc:
+        log.info("vks: VM relationship of %s not read: %s", guest_id, exc)
+        return None
+
+
+async def _inside(run: _Run, zero: List[str], every: List[str],
+                  ids: Optional[Dict[str, str]] = None) -> Dict[str, Dict[str, Any]]:
     """Supervisor 통합이 노드·파드 0 이라고 한 VKS 클러스터(zero)마다, Kubernetes 통합이 그 안을 수집하는지.
     {이름: {"state": "linked"|"none"|"unknown", ...}} -- linked 는 계정·노드·파드, unknown 은 "why"(확인 못 한 까닭).
 
@@ -1016,10 +1093,12 @@ async def _inside(run: _Run, zero: List[str], every: List[str]) -> Dict[str, Dic
       - 계정 하나 = 클러스터 하나: 계정의 노드가 모두 한 클러스터의 것일 때만 잇는다. 다른 것이 섞인 계정, 두 계정이
         같은 클러스터를 가리키는 경우, 이름이 같은 클러스터가 둘 이상인 경우는 "확인 못 함".
       - 목록이 잘렸거나 읽기가 실패했으면 "찾지 못함" 이 아니라 "확인 못 함"(622-12).
-    남는 한계: VKS 가 아닌 Kubernetes 계정의 노드가 모두 우연히 "<VKS 클러스터 이름>-" 로 시작하면 가릴 수 없다 --
-    그래서 답은 무엇으로 이었는지 적는다(622-5).
-    호출: 0 인 클러스터가 있을 때만 목록 1회, 이어진 클러스터가 있으면 값 1회, 계정이 여럿일 때만 계정당 자식 1회
-    (K8S_ACCOUNTS_MAX 까지 -- 클러스터 수와 무관, 622-8).
+    이름으로 이은 것은 관계로 확인한다(#851 O-15, 159 run 47260695583): 계정의 노드가 모두 그 클러스터 리소스 풀의 VM 이름이면
+    "VM 관계로 확인", 하나라도 아니면 잇지 않는다(VKS 가 아닌 계정의 노드가 우연히 "<클러스터>-" 로 시작하던 한계). 관계를 못
+    읽으면 이름으로 잇고 답이 그렇게 적는다(622-5).
+    호출: 0 인 클러스터가 있을 때만 목록 1회, 이어진 클러스터가 있으면 값 1회와 클러스터마다 VM 관계 1~2회(이은 수는 계정 수
+    이하), 계정이 여럿일 때 계정당 자식 1회(K8S_ACCOUNTS_MAX 까지), 그보다 많으면 노드마다 부모 1회(K8S_NODE_PARENTS_MAX 까지 --
+    클러스터 수와 무관, 622-8).
 
     For each VKS cluster the Supervisor integration reports at 0 nodes and pods: does the Kubernetes integration
     collect its inside. No Operations relationship between the two objects was confirmed in the lab; the node names
@@ -1028,10 +1107,12 @@ async def _inside(run: _Run, zero: List[str], every: List[str]) -> Dict[str, Dic
     the longest prefix among ALL existing VKS cluster names (among the zero ones only, "prod" took the nodes of
     "prod-2"); one account = one cluster (every node of the account must be that cluster's; a mixed account, two
     accounts on one cluster, or two clusters of one name are "not confirmed"); a cut listing or a failed read is "not
-    confirmed", never "none found" (622-12). Known limit: an account that is not VKS whose nodes all happen to start
-    with the cluster's name cannot be told apart, which is why the answer says what it matched by (622-5).
-    Calls: one listing only when a cluster reads 0, one stats read when one is linked, one children read per account
-    only when there are several (up to K8S_ACCOUNTS_MAX; independent of the number of clusters, 622-8)."""
+    confirmed", never "none found" (622-12). A name match is checked by relationship (#851 O-15): every node of the
+    account a VM under the cluster's resource pool -> "confirmed by VM relationship", else not linked; an unread
+    relationship keeps the name match and the answer says so (622-5).
+    Calls: one listing only when a cluster reads 0; one stats read and one or two relationship reads per linked cluster
+    (no more than the accounts); one children read per account up to K8S_ACCOUNTS_MAX, beyond it one parents read per
+    node up to K8S_NODE_PARENTS_MAX (independent of the number of clusters, 622-8)."""
     out: Dict[str, Dict[str, Any]] = {}
     if not zero:
         return out
@@ -1039,6 +1120,7 @@ async def _inside(run: _Run, zero: List[str], every: List[str]) -> Dict[str, Dic
     def unknown(why: str) -> Dict[str, Any]:
         return {"state": "unknown", "why": why}
     twice = {n.lower() for n in every if [e.lower() for e in every].count(n.lower()) > 1}
+    unread_for: set = set()
     try:
         accounts, nodes, cut_short = await _k8s_listing(run)
         if len(accounts) <= 1:
@@ -1049,6 +1131,24 @@ async def _inside(run: _Run, zero: List[str], every: List[str]) -> Dict[str, Dic
             for a in accounts:
                 kids = await run.related(a["id"], "children")
                 of_account[a["id"]] = [k for k in kids if k["kind"] == K8S_NODE and k["id"] in alive]
+        elif len(nodes) <= K8S_NODE_PARENTS_MAX:
+            # 계정이 많으면 노드 쪽에서 읽는다: 노드의 부모 가운데 계정이 그 노드의 계정이다. 계정 수가 아니라 노드 수에 비례한다
+            # -- 계정 9개부터 모든 0 클러스터가 "확인 못 함" 이던 한계(#851 O-15).
+            # Many accounts: read from the nodes -- a node's account is among its parents. In proportion to the nodes,
+            # not the accounts; from 9 accounts every zero cluster read "not confirmed" (#851 O-15).
+            of_account = {a["id"]: [] for a in accounts}
+            for n in nodes:
+                try:
+                    owners = [r for r in await run.related(n["id"], "parents") if r["kind"] == K8S_CLUSTER]
+                except _Fail as exc:
+                    # 나머지 노드는 읽어 둔다(어느 노드가 실패했는지 로그에 남는다) -- 잇기는 아래에서 모두 멈춘다.
+                    # The other nodes are still read (the log names the failed one); linking stops below.
+                    log.info("vks: parents of node %s not read: %s", n["id"], exc)
+                    unread_for.add(_owner(n["name"], every).lower())
+                    continue
+                for r in owners:
+                    if r["id"] in of_account:
+                        of_account[r["id"]].append(n)
         else:
             of_account = None
         # 계정 -> 그 계정의 노드가 모두 가리키는 한 클러스터(섞였으면 없음). / account -> the one cluster all its nodes name.
@@ -1068,6 +1168,41 @@ async def _inside(run: _Run, zero: List[str], every: List[str]) -> Dict[str, Dic
         # account's counts are several clusters' sum (#658 O-16). The stats read is skipped too.
         linked = {} if cut_short else {n: claims[n.lower()][0] for n in zero
                                        if n.lower() not in twice and len(claims.get(n.lower(), [])) == 1}
+        # 이름으로 이은 것을 관계로 확인한다: 계정의 노드가 모두 그 클러스터 리소스 풀의 VM 이름이면 확인됨, 하나라도 아니면
+        # 잇지 않는다 -- VKS 가 아닌 계정의 노드가 우연히 "<클러스터>-" 로 시작해 그 클러스터 값으로 붙던 한계(#851 O-15). 관계를
+        # 못 읽으면 전처럼 이름으로 잇고 답이 그렇게 적는다.
+        # The name match is checked by relationship: every node of the account a VM of the cluster's resource pool ->
+        # confirmed; one that is not -> not linked (a non-VKS account whose nodes happened to start with the cluster's
+        # name was linked, #851 O-15). An unread relationship keeps the name match, and the answer says so.
+        by_vm: Dict[str, bool] = {}
+        stale: Dict[str, Tuple[int, int]] = {}
+        apart: List[str] = []
+        # 부모를 못 읽은 노드는 어느 계정의 것인지 모른다 -- 그 노드를 품은 계정이 섞인 계정이면 그 계정의 수는 여러 클러스터의
+        # 합이다. 그래서 하나라도 못 읽었으면 어느 클러스터도 잇지 않는다(R911 2회차 P3-a; 1회차의 "그 클러스터만" 은 섞인 계정의
+        # 합을 한 클러스터 값으로 냈다).
+        # A node whose parents were not read may be any account's -- and if that account is a mixed one, its numbers are
+        # several clusters' sum. One unread node links no cluster (R911 round 2 P3-a).
+        if unread_for:
+            unread_for |= {x.lower() for x in zero}
+            linked = {}
+        for n, a in list(linked.items()):
+            gid = (ids or {}).get(n.lower())
+            vms = await _vm_names(run, gid) if gid else None
+            mine = of_account[a["id"]]
+            if vms is None or not mine:
+                continue
+            hits = sum(k["name"].lower() in vms for k in mine)
+            if hits == len(mine):
+                by_vm[n] = True
+            elif hits:
+                # 일부만 맞으면 다른 계정이 아니라 옛 노드일 수 있다(VKS 업그레이드는 노드를 모두 바꾼다): 이름으로 잇고 그
+                # 수를 적는다(R911 P2-2).
+                # Some match: likely stale nodes, not another account (a VKS upgrade replaces every node) -- linked by
+                # name, and the count is said (R911 P2-2).
+                stale[n] = (len(mine) - hits, len(mine))
+            else:
+                apart.append(n)
+                del linked[n]
         st = await run.stats(sorted({a["id"] for a in linked.values()}), _K8S_STATS) if linked else {}
     except (_Fail, _Unread) as exc:
         # 덤이 본문을 죽이지 않는다 -- 개요는 그대로 나가고, 이 클러스터들은 "확인 못 함" 으로 적힌다.
@@ -1088,14 +1223,25 @@ async def _inside(run: _Run, zero: List[str], every: List[str]) -> Dict[str, Dic
             # 계정의 NodeCount 가 없거나 0 인데 노드 객체가 있으면 객체 수 -- 그리고 그렇게 적는다(622-11).
             # No NodeCount on the account, or 0 beside existing node objects: the objects are counted, and said so.
             by_account = isinstance(said, int) and not isinstance(said, bool) and said > 0
-            out[n] = {"state": "linked", "account": acc["name"], "nodes": said if by_account else objects,
-                      "counted": "" if by_account else ("노드 객체 수, 계정 값 0" if said == 0 else "노드 객체 수"),
+            counted = "" if by_account else ("노드 객체 수, 계정 값 0" if said == 0 else "노드 객체 수")
+            if n in stale:
+                off, of = stale[n]
+                counted = "; ".join(x for x in (counted, f"계정 노드 {of}개 중 {off}개는 이 클러스터 VM 에 없음(옛 노드일 수 있음, "
+                                                          "stale nodes?)") if x)
+            out[n] = {"state": "linked", "account": acc["name"], "by_vm": by_vm.get(n, False),
+                      "nodes": said if by_account else objects,
+                      "counted": counted, "stale": n in stale,
                       "pods": _num(v.get("summary|podcount")), "not_running": _num(v.get("summary|podsnotrunningcount"))}
+        elif n.lower() in unread_for:
+            out[n] = unknown("노드의 계정(부모)을 일부 읽지 못함, node parents unread")
+        elif n in apart:
+            out[n] = unknown("이름이 맞는 노드가 이 클러스터 리소스 풀에서 읽은 VM 과 하나도 같지 않음 -- 다른 계정일 수 있어 "
+                             "잇지 않음, nodes match none of this cluster's VMs")
         elif cut_short:
             out[n] = unknown("Kubernetes 통합 목록이 잘림, listing cut")
         elif of_account is None:
-            out[n] = unknown(f"Kubernetes 통합 계정 {len(accounts)}개 -- 한 번에 {K8S_ACCOUNTS_MAX}개까지만 확인, "
-                             "too many accounts")
+            out[n] = unknown(f"Kubernetes 통합 계정 {len(accounts)}개·노드 {len(nodes)}개 -- 노드 "
+                             f"{K8S_NODE_PARENTS_MAX}개까지만 확인, too many nodes")
         elif len(claims.get(n.lower(), [])) > 1:
             out[n] = unknown(f"이 클러스터를 가리키는 계정 {len(claims[n.lower()])}개 -- 가리지 못함, several accounts")
         elif mine:
@@ -1135,15 +1281,23 @@ def _inside_lines(unseen: List[str], inside: Dict[str, Dict[str, Any]], lead: st
     out = ""
     linked = [n for n in unseen if inside[n]["state"] == "linked"]
     none = [n for n in unseen if inside[n]["state"] == "none"]
-    basis = "노드 이름 '<클러스터>-…' 로 이음, matched by node name"
+    # 모두 관계로 확인했을 때만 그렇게 적는다 -- 하나라도 이름으로만 이었으면 약한 쪽을 말한다.
+    # Said as confirmed by relationship only when all were; one matched by name alone says the weaker basis.
+    basis = ("노드 이름이 이 클러스터 리소스 풀의 VM 이름과 같음(VM 은 관계로 찾음), matched by VM relationship"
+             if linked and all(inside[n].get("by_vm") for n in linked) else
+             "노드 이름 '<클러스터>-…' 로 이음, matched by node name")
     if 0 < len(linked) <= 2:
         for n in linked:
             counted = f"; {inside[n]['counted']}" if inside[n]["counted"] else ""
             out += (f"{lead}{n}: 노드·파드 수는 Kubernetes 통합 계정 '{inside[n]['account']}' 의 값"
                     f"(Supervisor 통합의 값은 0; {basis}{counted}).")
     elif linked:
-        out += (f"{lead}{_some(linked)}: 노드·파드 수는 각 클러스터의 Kubernetes 통합 계정 값(Supervisor 통합의 값은 0; {basis})"
-                f" -- 계정 이름은 '{ZERO_NEXT}' 로.")
+        # The one shared sentence dropped each cluster's "counted" remark, so the stale-node warning (R911 P2-2) was
+        # said only with one or two clusters: the numbers stood but nothing said some nodes may be old (#956 O-15b).
+        stale = [n for n in linked if inside[n].get("stale")]
+        out += (f"{lead}{_some(linked)}: 노드·파드 수는 각 클러스터의 Kubernetes 통합 계정 값(Supervisor 통합의 값은 0; {basis}"
+                + (f"; {_some(stale)} 은 계정 노드 일부가 이 클러스터 VM 에 없음(옛 노드일 수 있음, stale nodes?)" if stale else "")
+                + f") -- 계정 이름은 '{ZERO_NEXT}' 로.")
     if none:
         # "계정 없음" 이 아니라 "찾지 못함": 본 것은 노드 이름이지 계정 목록이 아니다. / "Not found", not "none": what was
         # looked at is node names, not the account list.
@@ -1165,7 +1319,10 @@ def _inside_brief(unseen: List[str], inside: Dict[str, Dict[str, Any]], lead: st
     if not unseen:
         return ""
     n = {s: sum(1 for c in unseen if inside[c]["state"] == s) for s in ("linked", "none", "unknown")}
-    parts = [t for t in (f"Kubernetes 통합 값 {n['linked']}개" if n["linked"] else "",
+    # The stale-node warning is kept in the short form too, as a count (#956 O-15b).
+    stale = sum(1 for c in unseen if inside[c]["state"] == "linked" and inside[c].get("stale"))
+    parts = [t for t in (f"Kubernetes 통합 값 {n['linked']}개" + (f"(옛 노드 의심 {stale}, stale?)" if stale else "")
+                         if n["linked"] else "",
                          f"미수집 {n['none']}개" if n["none"] else "",
                          f"확인 못 함 {n['unknown']}개" if n["unknown"] else "") if t]
     return (f"{lead}노드·파드 수가 0 으로 온 VKS 클러스터 {len(unseen)}개(Supervisor 통합의 값): {', '.join(parts)}"
@@ -1210,7 +1367,7 @@ async def _zero(run: _Run, every: List[Dict[str, str]], name: str,
         v = st.get(g["id"], {})
         return _num(v.get("summary|nodecount")), _num(v.get("summary|podcount"))
     zero = list(dict.fromkeys(g["name"] for g in guests if read(g) == (0, 0)))
-    inside = await _inside(run, zero, [g["name"] for g in every])
+    inside = await _inside(run, zero, [g["name"] for g in every], {g["name"].lower(): g["id"] for g in every})
     rows = []
     for g in sorted(guests, key=lambda g: (g["name"] not in zero, g["name"])):
         nodes, pods = read(g)
@@ -1463,12 +1620,56 @@ async def _vsphere_namespaces(run: _Run, name: str) -> Tuple[str, List[Dict[str,
     return head + note, rows, "NamespaceV2"
 
 
+# 물은 파드 상태. phase 는 Operations 의 상태 값이 곧 답이고, 컨테이너의 이유(CrashLoopBackOff …)는 phase 가 Running 인 채일 수
+# 있어 상태 값에 없다고 "없다" 가 아니다(QA M6). 나머지 낱말은 허용 목록 -- "Pending 아닌 파드", "Pending 으로 바뀐 때" 는 전처럼.
+# The pod states a sentence asks for. A phase is Operations' own value; a container's reason may hide behind a Running
+# phase, so its absence there is no "none" (QA M6). Every other word is on an allow-list: "Pending 아닌 파드" stays as it was.
+_PHASES = ("Pending", "Failed", "Unknown")
+_REASONS = ("CrashLoopBackOff", "ImagePullBackOff", "ErrImagePull", "CreateContainerConfigError", "CreateContainerError",
+            "ContainerCreating", "Evicted")
+_STATE_ASKED = re.compile(r"(?<![a-z0-9_.-])(" + "|".join(_PHASES + _REASONS) + r")(?![a-z0-9_.-])", re.I)
+_STATE_REST = re.compile(
+    r"(?:파드|pods?|상태|status|state|vks|supervisor|슈퍼바이저|쿠버네티스|kubernetes|k8s|지금|현재|혹시|전체|모든|목록|리스트|list|show|me|any|are|there|is|in|the|all"
+    r"|있어|있나|있니|있는지|있나요|있습니까|있어요|없어|없나|없지|몇|몇개|개|수|개수|개야|인|이|중|중인|보여줘|보여주세요|보여|알려줘|알려주세요|알려|줘"
+    r"|확인|확인해줘|확인해|찾아줘|좀|이나|또는|혹은|에|에서|안에|중에|or|and)(?:들)?(?:은|는|이|가|을|를|의|에|과|와|도|로|으로|야|이야)?", re.I)
+
+
+def _states_asked(request: str, name: str = "") -> List[str]:
+    """문장이 물은 파드 상태("Pending 파드 있어?"), 다른 것을 함께 묻거나 부정하면 [].
+    The pod states the sentence asks for, [] when it asks or says anything else beside them."""
+    text = request or ""
+    if name and not _STATE_ASKED.fullmatch(name.strip()):
+        text = re.sub(re.escape(name.strip()), " ", text, flags=re.I)
+    known = {w.lower(): w for w in _PHASES + _REASONS}
+    said = list(dict.fromkeys(known[m.group(1).lower()] for m in _STATE_ASKED.finditer(text)))
+    left = [w for w in re.split(r"[\s,./?!~·()]+", _STATE_ASKED.sub(" ", text)) if w]
+    return said if said and all(_STATE_REST.fullmatch(w) for w in left) else []
+
+
+def _states_said(asked: List[str], count: Dict[str, int], total: int, no_status: int, no_ready: int) -> str:
+    """물은 상태의 수를 맨 앞에: Failed 1개만 보이고 "Pending 있어?" 의 답은 없었다(158, 12-28). 0 은 숫자로, 못 읽은 것은 따로.
+    The asked states' counts first: the table showed one Failed pod and never answered "Pending?" (158, 12-28)."""
+    out = f"Supervisor 파드 {total}개 중 " + ", ".join(f"{w} 상태 {count.get(w.lower(), 0)}개" for w in asked) + "(Operations 의 상태 값 기준)."
+    if no_status:
+        out += f" 상태 값이 없는 파드 {no_status}개는 확인 못 함(not read)."
+    if "Evicted" in asked and not count.get("evicted"):
+        # Evicted 는 이유이고 그 파드의 phase 는 Failed 다. / Evicted is a reason; such a pod's phase is Failed.
+        out += f" 퇴출된(Evicted) 파드는 상태 값이 Failed 로 보임 -- Failed {count.get('failed', 0)}개(이유는 읽지 않음)."
+    if any(w in _REASONS and w != "Evicted" and not count.get(w.lower()) for w in asked):
+        out += (" 상태 값이 Running 이어도 컨테이너는 그 상태일 수 있음 -- Ready 아님으로 보임"
+                + (f"(Ready 값이 없는 Running 파드 {no_ready}개는 확인 못 함)" if no_ready else "") + ".")
+    return out + " "
+
+
 async def _pods(run: _Run, request: str, name: str) -> Tuple[str, List[Dict[str, Any]], str]:
     pods, total = await run.objects(["KubernetesPod"])
     if not pods:
         raise _NoData("KubernetesPod")
     gone = total - len(pods)                   # 이름으로 좁히기 전에(랩: 1개를 물으면 '없어진 35개' 가 나갔다)
     pods, note = _named(pods, name)
+    asked = _states_asked(request, name)
+    if asked and _STATE_ASKED.fullmatch((name or "").strip()):
+        note = ""       # 모델이 상태를 name 에 넣었다 -- 객체 이름이 아니다 / the state itself in `name`, not an object
     ids = [p["id"] for p in pods]
     restart = bool(_RESTART.search((request or "").lower()))
     gone_txt = f"Operations 객체 {total}개 중 지금 있는 것; 없어진 파드 {gone}개 제외"
@@ -1476,9 +1677,13 @@ async def _pods(run: _Run, request: str, name: str) -> Tuple[str, List[Dict[str,
         return await _restarts(run, pods, gone_txt, note)
     pr = await run.props(ids, ("Summary|Status", "Summary|Ready"))
     rows, unknown = [], 0
+    count: Dict[str, int] = {}
+    no_ready = 0
     for p in pods:
         q = pr.get(p["id"], {})
         status, ready = q.get("summary|status", ""), _num(q.get("summary|ready"))
+        count[status.lower()] = count.get(status.lower(), 0) + 1
+        no_ready += status.lower() == "running" and ready is None
         if not status and ready is None:
             unknown += 1
             continue
@@ -1494,6 +1699,11 @@ async def _pods(run: _Run, request: str, name: str) -> Tuple[str, List[Dict[str,
             f"{len(rows)}개.")
     if unknown:
         head += f" 상태·Ready 값이 없는 파드 {unknown}개는 판단하지 않음(no value)."
+    if asked:
+        # 물은 상태의 행이 먼저 -- 상한에서 뒤의 행부터 빠진다. / The asked state's rows first: the cap drops from the end.
+        first = [w.lower() for w in asked] + (["failed"] if "Evicted" in asked else [])
+        rows.sort(key=lambda r: r["상태(status)"].lower() not in first)
+        head = _states_said(asked, count, len(pods), count.get("", 0), no_ready) + head
     return head + note, rows, "KubernetesPod"
 
 
@@ -1735,8 +1945,11 @@ async def answer(svc, request: str, name: str = "", budget: Optional[int] = None
             "지금 상태는 'VKS 클러스터 상태', '실행 안 되는 파드' 처럼 물어보세요."), "not_supported")
     which = "zero" if zero_of is not None else _plain_view(low)
     try:
-        alerts = await run.alerts()
-        if which == "zero":
+        # 계정 표는 Supervisor 알림과 무관하다: 그 조회가 실패해도 계정은 답한다. / The accounts have nothing to do with the Supervisor's alerts.
+        alerts = await run.alerts() if which != "accounts" else []
+        if which == "accounts":
+            head, rows, kind = await _accounts(run)
+        elif which == "zero":
             head, rows, kind = await _zero(run, zero_of, name, request)
         elif which in ("nodes", "overview") and name and await _guest_named(run, name, request):
             # "kubernetes-cluster-2zt4 노드 몇 개야": that VKS cluster's nodes are its row in the overview, not the
@@ -1792,7 +2005,7 @@ async def answer(svc, request: str, name: str = "", budget: Optional[int] = None
         # 수집 경고는 어느 보기든 제 줄에: 첫 문장에 붙어 있으면 수가 묻혔다(11-19).
         head = ((stale.strip() + "\n" if stale else "") + head + "".join(" " + n for n in run.notes)
                 + related(run.problems))
-    used = {"source": "VCF Operations", "adapterKind": ADAPTER, "resourceKind": kind, "view": which}
+    used = {"source": "VCF Operations", "adapterKind": K8S_ADAPTER if which == "accounts" else ADAPTER, "resourceKind": kind, "view": which}
     if run.problems:
         used["docs"] = KB_STATE
     cap = budget or svc.config.max_response_chars

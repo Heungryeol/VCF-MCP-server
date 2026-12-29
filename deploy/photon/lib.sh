@@ -80,11 +80,16 @@ pip_install() {
     rm -rf "$VENV"/lib/python3.*/site-packages/fastmcp
   fi
   # [vim] pulls pyvmomi for VC_ENABLE_VIM. 'mcp<2' guards a venv holding 2.x.
+  # Only the products this tree holds: the public release ships a subset (scripts/release_public.py PRODUCTS),
+  # and an -e on a folder that is not there fails the whole install.
+  local prod=() d
+  for d in "$APP_DIR/servers/nsx-mcp" "$APP_DIR/servers/vcf-ops-mcp" "$APP_DIR/servers/vcf-logs-mcp" \
+           "$APP_DIR/servers/avi-mcp" "$APP_DIR/servers/ni-mcp" "$APP_DIR/servers/vdefend-mcp"; do
+    [ -d "$d" ] && prod+=(-e "$d")
+  done
   "$VENV/bin/pip" install -q "${src[@]}" \
       -e "$APP_DIR/servers/vcenter-mcp[vim]" \
-      -e "$APP_DIR/servers/nsx-mcp" \
-      -e "$APP_DIR/servers/vcf-ops-mcp" \
-      -e "$APP_DIR/servers/vcf-logs-mcp" \
+      "${prod[@]}" \
       -e "$APP_DIR/gateway" \
       'mcp<2' || return 1
   # vsan-mcp was retired into vcenter-mcp/ops (2026-10-15); its editable
@@ -136,27 +141,71 @@ check_venv() {
   mv=$("$VENV/bin/pip" show mcp 2>/dev/null | awk '/^Version:/{print $2}')
   [[ $fv == 2.* ]] || die "fastmcp ${fv:-missing} -- these servers need 2.x"
   [[ $mv == 1.* ]] || die "mcp ${mv:-missing} -- fastmcp 2.x needs mcp 1.x"
-  "$VENV/bin/python" -W ignore -c "import brcm_mcp, vcenter_mcp, vcenter_mcp.vsan, nsx_mcp, product_mcp, logs_mcp" \
+  # The optional products only when the tree holds them: the public release ships a subset, and 1.0's check
+  # died importing ni_mcp (and avi_mcp) that it never installed.
+  local mods="brcm_mcp, vcenter_mcp, vcenter_mcp.vsan, nsx_mcp, product_mcp, logs_mcp" opt
+  for opt in avi-mcp:avi_mcp ni-mcp:ni_mcp vdefend-mcp:vdefend_mcp; do
+    [ -d "$APP_DIR/servers/${opt%%:*}" ] && mods+=", ${opt#*:}"
+  done
+  "$VENV/bin/python" -W ignore -c "import $mods" \
       || die "the packages do not import (see above)"
   "$VENV/bin/python" -c "$FTS5_PROBE" \
       || die "SQLite in $VENV has no FTS5 (Operations document search needs it)"
   echo "    fastmcp $fv, mcp $mv, sqlite $(venv_sqlite_version) with FTS5, imports ok"
 }
 
-# Offline tests: the gateway's plus each product's own suite. ~20 seconds.
-run_tests() {
+# Offline tests: the gateway's plus each product's own suite. About 26 min on 159 by 12-13 (it was ~20 s once) --
+# this is what makes a deploy long; scripts/lab159.py waits DEPLOY_TIMEOUT for it.
+#
+# Two lanes when the machine can hold them (12-14, #1063): measured one at a time, vCenter 367 s / 2.1 GB,
+# Ops 222 s / 3.0 GB, gateway 205 s / 4.0 GB, NSX 170 s / 2.1 GB, the rest under a minute and 0.1 GB. The
+# lanes pair them so the largest two never overlap (vCenter then gateway | Ops, NSX, the rest): at most
+# ~6.1 GB together, ~7 GB if 159's timings put gateway beside Ops. MemAvailable is read once, and the old
+# service keeps running beside the tests and may grow to its MemoryMax (3 GB): so below
+# BRCM_TEST_PARALLEL_MIN_MB of MemAvailable (default 10240 = 7 GB + 3 GB) it runs them one after another as before. Same suites, same logs, same verdict -- only the order in time changes.
+# BRCM_TEST_PARALLEL=off forces one lane.
+_test_one() {
+  # The log folder is a variable for test_lib.py's lane tests: they run inside this very step (the "ask" suite)
+  # next to the real suites, and writing /tmp/brcm-test-*.log there emptied the real logs (found 12-14).
+  local logs=${BRCM_TEST_LOG_DIR:-/tmp}
+  case $1 in
+    gateway)
+      ( cd "$APP_DIR/gateway/tests" && "$VENV/bin/python" -W ignore -m unittest -q test_gateway ) \
+          >"$logs/brcm-test-gateway.log" 2>&1 || { warn "gateway tests failed: $logs/brcm-test-gateway.log"; return 1; } ;;
+    ask)
+      # brcm-setup ask / flow (stdlib, a local fake Open WebUI on 127.0.0.1; no
+      # network) and lib.sh's own failure handling (bash with a stub pip).
+      ( cd "$APP_DIR/deploy/photon" && "$VENV/bin/python" -W ignore -m unittest -q test_ask test_flow test_lib ) \
+          >"$logs/brcm-test-ask.log" 2>&1 || { warn "ask tests failed: $logs/brcm-test-ask.log"; return 1; } ;;
+    *)
+      [ -d "$APP_DIR/servers/$1/tests" ] || return 0      # not in this tree (public release subset)
+      ( cd "$APP_DIR/servers/$1/tests" && PYTHONPATH=../src:. "$VENV/bin/python" -W ignore \
+          -m unittest discover -q -p "test_*.py" ) >"$logs/brcm-test-$1.log" 2>&1 \
+        || { warn "$1 tests failed: $logs/brcm-test-$1.log"; return 1; } ;;
+  esac
+}
+
+# Every suite of a lane runs even after one fails, as the single loop always did: the log of each is wanted.
+_test_lane() {
   local failed=0 s
-  ( cd "$APP_DIR/gateway/tests" && "$VENV/bin/python" -W ignore -m unittest -q test_gateway ) \
-      >/tmp/brcm-test-gateway.log 2>&1 || { failed=1; warn "gateway tests failed: /tmp/brcm-test-gateway.log"; }
-  for s in vcenter-mcp nsx-mcp vcf-ops-mcp vcf-logs-mcp; do
-    ( cd "$APP_DIR/servers/$s/tests" && PYTHONPATH=../src:. "$VENV/bin/python" -W ignore \
-        -m unittest discover -q -p "test_*.py" ) >"/tmp/brcm-test-$s.log" 2>&1 \
-      || { failed=1; warn "$s tests failed: /tmp/brcm-test-$s.log"; }
-  done
-  # brcm-setup ask / flow (stdlib, a local fake Open WebUI on 127.0.0.1; no
-  # network) and lib.sh's own failure handling (bash with a stub pip).
-  ( cd "$APP_DIR/deploy/photon" && "$VENV/bin/python" -W ignore -m unittest -q test_ask test_flow test_lib ) \
-      >/tmp/brcm-test-ask.log 2>&1 || { failed=1; warn "ask tests failed: /tmp/brcm-test-ask.log"; }
+  for s in "$@"; do _test_one "$s" || failed=1; done
+  return $failed
+}
+
+run_tests() {
+  local failed=0 avail cpus a b
+  avail=$(awk '/^MemAvailable:/{print int($2/1024); exit}' /proc/meminfo 2>/dev/null)
+  cpus=$(nproc 2>/dev/null || echo 1)
+  if [[ ${BRCM_TEST_PARALLEL:-auto} != off && ${cpus:-1} -ge 2 && ${avail:-0} -ge ${BRCM_TEST_PARALLEL_MIN_MB:-10240} ]]; then
+    echo "    two lanes (${avail} MB available, $cpus CPUs)"
+    _test_lane vcenter-mcp gateway & a=$!
+    _test_lane vcf-ops-mcp nsx-mcp vcf-logs-mcp avi-mcp ni-mcp vdefend-mcp ask & b=$!
+    wait "$a" || failed=1
+    wait "$b" || failed=1
+  else
+    echo "    one lane (${avail:-?} MB available, ${cpus:-?} CPUs)"
+    _test_lane gateway vcenter-mcp nsx-mcp vcf-ops-mcp vcf-logs-mcp avi-mcp ni-mcp vdefend-mcp ask || failed=1
+  fi
   return $failed
 }
 

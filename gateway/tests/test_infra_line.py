@@ -660,6 +660,27 @@ class TestWhichAnswers(Base):
         self.assertEqual(out["headline"], "데이터스토어 6개를 표시합니다.")
 
 
+class TestTheHostsOfOneCluster(Base):
+    def test_no_other_vcenter_is_offered_for_it(self):
+        # "ks-vcs8 ks-mgmt-cl01 호스트 목록" was: of a cluster that vCenter has not, so every host of it came (159, 12-27).
+        lab = L.Lab()
+        vim = lab.vc9.svc.vim
+        read, builds = vim.collect, vim.collect_host_builds
+
+        async def rows_of(kind, props):
+            return [{"name": "ks-mgmt-cl01", "_moid": "domain-c8"}] if kind == "ClusterComputeResource" else await read(kind, props)
+
+        async def builds_of():
+            return [r if r.get("_vcenter") else dict(r, cluster="ks-mgmt-cl01") for r in await builds()]
+        vim.collect, vim.collect_host_builds = rows_of, builds_of
+        for q in ("ks-mgmt-cl01 호스트 목록", "ks-mgmt-cl01 호스트 버전", "ks-mgmt-cl01 호스트 몇 대야?"):
+            out = lab.ask("vcenter_query", q)
+            self.assertIn("ks-mgmt-cl01 클러스터의 ESXi 호스트 4대", first(out), q)
+            self.assertFalse([c for c in out["next"] if "ks-mgmt-cl01" in c], q)
+            self.assertNotIn("다른 인프라는", str(out), q)
+        self.assertTrue([c for c in lab.ask("vcenter_query", "ks-mgmt-cl99 호스트 목록")["next"] if "ks-mgmt-cl99" in c])           # not of this one: it may be another's
+
+
 class TestTheRestOfTheList(Base):
     """"나머지 보여줘" continues the same list on the same infrastructure, and says whose it is."""
 
@@ -677,7 +698,7 @@ class TestTheRestOfTheList(Base):
         self.assertEqual(one["next"][0], "나머지 보여줘")                                # the product's first chip stays first
         self.assertEqual(one["next"][-2:], ["ks-vcs7 데이터스토어 목록 보여줘", "ks-vcs8 데이터스토어 목록 보여줘"])
         rest = lab.ask("vcenter_query", "나머지 보여줘")
-        self.assertEqual(rest["headline"], LEAD9 + "전체 40개 중 16~30번째를 표시합니다.")
+        self.assertEqual(rest["headline"], LEAD9 + "데이터스토어 이어서: 전체 40개 중 16~30번째를 표시합니다.")
         main = self.off_rest(Q)
         self.assertEqual(rest["data"], main["data"])
         # Headed, not guided again: the guide stood under the page before.
@@ -692,7 +713,7 @@ class TestTheRestOfTheList(Base):
                 one = lab.ask("vcenter_query", "ks-vcs7 데이터스토어 목록 보여줘")
                 self.assertEqual(one["next"][0], "ks-vcs7 나머지 보여줘")
                 rest = lab.ask("vcenter_query", again)
-                self.assertEqual(rest["headline"], LEAD7 + "전체 40개 중 16~30번째를 표시합니다.")
+                self.assertEqual(rest["headline"], LEAD7 + "데이터스토어 이어서: 전체 40개 중 16~30번째를 표시합니다.")
                 self.assertEqual(rest["target"], "legacy/ks-vcs7")
                 self.assertEqual(rest["data"], self.off_rest("ks-vcs7 데이터스토어 목록 보여줘")["data"])
                 self.assertEqual(lab.vc7.calls, [(Q, ""), ("나머지 보여줘", "")])
@@ -705,7 +726,7 @@ class TestTheRestOfTheList(Base):
         chip = lab.ask("vcenter_query", Q)["next"][-2]
         self.assertTrue(lab.ask("vcenter_query", chip)["headline"].startswith(LEAD7 + "전체 40개 중 15개"))
         rest = lab.ask("vcenter_query", "나머지 보여줘")                                # of ks-vcs7's, the list last shown
-        self.assertEqual(rest["headline"], LEAD7 + "전체 40개 중 16~30번째를 표시합니다.")
+        self.assertEqual(rest["headline"], LEAD7 + "데이터스토어 이어서: 전체 40개 중 16~30번째를 표시합니다.")
         self.assertEqual(len(lab.vc9.calls), 1)
 
 

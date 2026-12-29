@@ -62,6 +62,32 @@ class Topic:
 
 # 할당량(개수·크기·용량)은 지금도 조회된다. 아래 단어는 전부 "사용률·추이·경보"
 # 쪽이어야 한다. 'CPU' 나 '메모리' 만으로는 절대 걸리지 않게 한다.
+# The sentences nsx_query answers with its tier0_uplinks and edge_drops (nsx_mcp/uplinks.py): every word is one of these.
+_LIVE_ASK = (r"(?:지금|현재|nsx|show|check|the|상태|현황|정보|status|state|있어요?|있나요?|있는지|거"
+             r"|(?:보여|알려|확인해|조회해|점검해)\s*(?:줘요?|주세요)|어때요?)")
+_LIVE_T0 = r"(?:t0|tier[\s-]*0|티어[\s-]*0)(?:-[a-z0-9][a-z0-9._-]*)?(?![a-z0-9])"
+
+
+def _only(subject: str, asked: str, beside: str) -> "re.Pattern[str]":
+    word = rf"(?:{subject}|{asked}|{beside}|{_LIVE_ASK})(?:의|은|는|이|가|을|를|에서|에)?"
+    return re.compile(rf"^(?=.*(?:{subject}))(?=.*(?:{asked}))\s*{word}(?:[\s?!.]*{word})*[\s?!.]*$")
+
+
+NSX_UPLINKS = _only(_LIVE_T0, r"업\s*링크|uplinks?", r"게이트웨이|gateway|라우터|인터페이스|interfaces?|다운된|다운|down|목록|ip|정상이야|정상")
+NSX_EDGE_DROPS = _only(r"엣지|에지|edge", r"드롭|드랍|drops?|손실|유실|loss",
+                   r"노드별|노드|nodes?|패킷|packets?|카운터|counters?|통계|수|발생하고|발생해")
+
+# "BGP 세션이 계속 flap 해" (#1170 Q-5): a session going up and down, and nothing else in the sentence. BGP is a gateway's, and the
+# article about it (KB 322408) is in the NSX server's documents only; this server's nearest page was about changing an ASN.
+NSX_BGP_FLAP = re.compile(
+    r"^\s*(?:nsx\s*(?:의\s*)?)?bgp\s*(?:세션|피어|네이버|이웃|연결|sessions?|peers?|neighbou?rs?)?\s*(?:이|가|은|는)?\s*(?:계속|자꾸|자주|또|반복해서|keeps?)?\s*"
+    r"(?:flap(?:s|ping)?|플랩|플래핑)\s*(?:해요?|돼요?|됨|함|중|이야|하네|되네|하고\s*있어|되고\s*있어|현상)?\s*(?:원인|왜\s*그래|이유)?\s*[?.!~？]*\s*$", re.I)
+HCX_STATE = re.compile(
+    r"^(?=.*(?:실패|오류|에러|fail|상태|현황|진행|있))\s*(?:(?:지금|현재|오늘|어제|그제|그저께|(?:지지난|지난|이번)\s*(?:주말?|달)|(?:지난|최근)(?:\s*(?:\d+\s*(?:분|시간|일|주일?|개월)|하루|일주일|한\s*달))?)"
+    r"\s*(?:동안|간|에|의|부터)?\s*)?(?:vmware\s*)?hcx\s*(?:의\s*)?(?:마이그레이션|migrations?)\s*(?:작업|진행\s*(?:상황|상태|현황|중(?:인\s*(?:것|거|게|건|작업))?)|상태|현황|중에?)?\s*(?:이|가|은|는)?\s*"
+    r"(?:(?:실패|오류|에러|fail(?:ed|ures?)?)\s*(?:한|된|난)?\s*(?:것|거|게|건|작업|상태|목록|현황|이력|내역)?\s*(?:이|가|은|는)?\s*)?"
+    r"(?:있(?:었)?어요?|있(?:었)?나요?|있(?:었)?는지|있니|했어요?|됐어요?|났어요?|어때요?|(?:보여|알려|확인해|조회해)\s*(?:줘요?|주세요))?\s*[?.!~？]*\s*$", re.I)
+
 TOPICS: List[Topic] = [
     # 제품의 보안 인증(CC 인증·보안기능확인서·CSAP)은 매년 KISA 에 직접 받아 처리하는 서류이고
     # 어느 제품의 API 에도 없다. 전에는 여기 걸리지 않아 일반 no_match 로 떨어졌고, 그 안내문이
@@ -275,6 +301,49 @@ TOPICS: List[Topic] = [
         reply_ko=("NSX Application Platform·Intelligence·Federation 문서, NSX 토폴로지 그림과 "
                   "Edge 클러스터 구성도는 NSX 서버(nsx_query)가 답합니다."),
     ),
+    Topic(
+        # "T0 업링크 상태 보여줘" (#1170 Q-2, asked of this tool on 159) was the hosts' vmnic table with their physical
+        # switches: 업링크 is that table's word. A Tier-0's uplink and an Edge node's drops are NSX's. Anchored patterns
+        # over known words only (NSX_UPLINKS, NSX_EDGE_DROPS), so "T0 가 쓰는 호스트 vmnic 상태" and "호스트 업링크 상태" stay here.
+        key="nsx_uplinks",
+        product="NSX (nsx-mcp)",
+        covers="NSX Tier-0 업링크 인터페이스 상태",
+        triggers=[],
+        patterns=[NSX_UPLINKS],
+        # The reply when no NSX server is connected: what was not read, and the uplinks this server does read.
+        reply_ko=("Tier-0 게이트웨이의 업링크는 NSX 가 답하는데 NSX 서버(nsx_query)가 연결돼 있지 않아 읽지 못했습니다. "
+                  "ESXi 호스트의 물리 업링크는 \"호스트 업링크 상태 보여줘\" 로 볼 수 있습니다."),
+    ),
+    Topic(
+        key="nsx_edge_drops",
+        product="NSX (nsx-mcp)",
+        covers="NSX Edge 노드 패킷 드롭",
+        triggers=[],
+        patterns=[NSX_EDGE_DROPS],
+        reply_ko=("Edge 노드의 패킷 드롭은 NSX 가 답하는데 NSX 서버(nsx_query)가 연결돼 있지 않아 읽지 못했습니다. "
+                  "ESXi 호스트의 물리 NIC 은 \"호스트 NIC 패킷 드롭 있어?\" 로 볼 수 있습니다."),
+    ),
+    Topic(
+        key="nsx_bgp_flap",
+        product="NSX (nsx-mcp)",
+        covers="NSX BGP 세션 flap",
+        triggers=[],
+        patterns=[NSX_BGP_FLAP],
+        reply_ko=("BGP 세션은 NSX 가 다루는데 NSX 서버(nsx_query)가 연결돼 있지 않아 찾아보지 못했습니다. 볼 곳: NSX Manager 의 "
+                  "Networking > Tier-0 Gateways > BGP."),
+    ),
+    Topic(
+        # "HCX 마이그레이션 실패 있어?" (#1170 Q-7) asks whether one failed, and the documents answered with how to import migration
+        # waves. HCX's migrations are in no vCenter task record (vmotion_tasks._OTHER_MIGRATION): said as not read, not as none.
+        # The pattern is the whole sentence, so a how-to, a cause or a second subject still goes to the documents.
+        key="hcx_state",
+        product="HCX Manager",
+        covers="HCX 마이그레이션의 실패·진행 상태",
+        triggers=[],
+        patterns=[HCX_STATE],
+        reply_ko=("확인할 곳(Where to check): HCX Manager 의 마이그레이션 화면(HCX > Migration). HCX 마이그레이션의 실패·진행 상태는 이 서버가 "
+                  "읽지 못합니다(not read) — 실패가 없다는 뜻이 아닙니다. 실패·취소된 것을 다루는 절차는 \"Managing Failed or Canceled Migrations 문서 보여줘\" 로 볼 수 있습니다."),
+    ),
     # 암호화 상태(vSAN 저장 데이터·VM·키 공급자)는 이 서버가 읽는 경로가 아직 없다 -- 읽지 못한 것이지 꺼진 것이
     # 아니다. "vSAN 암호화 켜져 있어?" 가 API 검색으로 흘러 어플라이언스 로컬 계정 목록(root, "1대를 표시합니다.")을
     # 냈다(#603, 159 11-13). Ops 도 같은 문장을 비밀번호 표로 답했고(#517) #598 에서 같은 말로 고친다 -- 두 도구가 같은
@@ -355,7 +424,7 @@ def unsupported_topic(request: str) -> Optional[Topic]:
     # A sentence that names NSX is NSX's before it is anyone else's:
     # "NSX 토폴로지 그려줘" matched the Networks topic on "토폴로지" and
     # went to ops (2026-10-20).
-    ordered = sorted(TOPICS, key=lambda t: 0 if t.key == "nsx_only" else 1)
+    ordered = sorted(TOPICS, key=lambda t: 0 if t.key in ("nsx_only", "nsx_uplinks", "nsx_edge_drops", "nsx_bgp_flap", "hcx_state") else 1)
     for topic in ordered:
         for trigger in topic.triggers:
             key = _normalise(trigger)

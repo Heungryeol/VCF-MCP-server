@@ -129,7 +129,7 @@ HOST="${IP:-${FQDN}}"
 WAIT_SECS="${WAIT_SECS:-300}"
 log "waiting for first boot and the gateway (up to ${WAIT_SECS}s): http://${HOST}:8080/healthz"
 for _ in $(seq 1 $(( WAIT_SECS / 5 ))); do
-  if curl -s --noproxy '*' --max-time 3 "http://${HOST}:8080/healthz" 2>/dev/null | grep -q '"ok"'; then
+  if grep -q '"ok"' < <(curl -s --noproxy '*' --max-time 3 "http://${HOST}:8080/healthz" 2>/dev/null); then
     ok "endpoint answers"
     cat <<EOF
 

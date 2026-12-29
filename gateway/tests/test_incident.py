@@ -23,6 +23,7 @@ import sys
 
 sys.path.insert(0, __import__("os").path.dirname(__import__("os").path.abspath(__file__)))
 import _checkout  # noqa: E402,F401 - this checkout's sources first (#659 G-33, R677-2)
+from _caches import forget_tool_caches  # noqa: E402 - fastmcp's tool caches kept every lab built (#1118)
 import unittest
 from unittest import mock
 
@@ -111,6 +112,7 @@ class Lab:
 
     def __init__(self, cap=2800, vc="ok", ops="ok", logs="ok", mounted=("vcenter", "ops", "logs")):
         from fastmcp import FastMCP
+        forget_tool_caches()  # fastmcp's tool caches kept every lab built (#1118, _caches.py)
         from vcenter_mcp.tools import slim_result as vc_slim
         from product_mcp import paging
         self.calls = []
@@ -228,6 +230,33 @@ class TestTheAdminsCase(unittest.TestCase):
         self.assertEqual(out["next"], ["ESXi 호스트가 응답 없음(Not Responding) 상태야, 해결 방법 알려줘",
                                        "ESXi 호스트 목록이랑 연결 상태 보여줘", "esx11 알림 보여줘"])
         self.assertLessEqual(incident.wire_len(out), 2800)
+
+    def test_an_alert_outside_the_period_asked_is_said_to_be_one(self):
+        """159, 2026-12-25: the night asked for was dropped without a word, an alert of weeks ago and the last hour answered."""
+        for tool in ("ops_query", "logs_incident"):
+            self.assertRegex(Lab().ask(tool, "esx11 그제 18시부터 9시까지 장애 원인 분석해줘")["reply"], r"^물은 기간 \S+ 18:00 ~ \S+ 09:00 KST 에 시작한 알림이 아님")
+        # In the merged answer the words not applied stand before the three products, whole at any size.
+        for cap in (2800, 1400):
+            with mock.patch.dict(os.environ, {"LOGS_MAX_RESPONSE_CHARS": str(cap)}):
+                reply = Lab(cap=cap).ask("ops_query", "야간 esx11 장애 원인 분석해줘")["reply"]
+            self.assertIn("\nLogs 가 고른 알림: 말한 때 중 '야간' 은(는) 거르지 않음(not applied).\n", reply.split("현재 상태(vCenter)", 1)[0], cap)
+        self.assertNotIn("Logs 가 고른 알림", Lab().ask("ops_query", THE_SENTENCE)["reply"])
+        # A period asked back: the agents' lines of the last day were put under "로그를 조회하지 않았음" as "이 기간 로그".
+        reply = Lab().ask("ops_query", "월요일과 수요일 9시부터 18시까지 esx11 장애 원인")["reply"]
+        self.assertIn("로그를 조회하지 않았음", reply)
+        self.assertNotIn("이 기간 로그", reply)
+        read = incident.read_logs({"reply": "물은 기간 12-23 18:00 ~ 12-24 09:00 KST 에 시작한 알림이 아님(started outside the period asked) -- 지금 진행 중이라 고른 것이고, 로그도 이 알림 앞뒤의 것임. "
+                                            "알림(Alert) A · 상태(Status) ACTIVE.\n\n로그(Logs) esx11 a ~ b KST (x): 전체 1줄 중 오류 후보 0줄"})
+        self.assertTrue(read["alert"].startswith("알림(Alert) A"), read["alert"])
+        self.assertTrue(read["asked"].endswith("앞뒤의 것임."), read["asked"])
+        # The alerts it did not pick: a line of their own under the logs, not "Logs 가 고른 알림".
+        beside = "그 밖에 지금 진행 중인 알림 1건(심각도 CRITICAL/IMMEDIATE, 최근 Guide (rev. 2) violated, 시작 12-01 15:31)."
+        read = incident.read_logs({"reply": f"알림(Alert) A · 상태(Status) CANCELED (조건에 맞는 알림 2건, 심각도 CRITICAL). {beside} 로그는 x.\n\n로그(Logs) esx11 a ~ b KST (x): 전체 1줄 중 오류 후보 0줄"})
+        self.assertEqual((read["asked"], read["beside"]), ("", beside))
+        self.assertNotIn("그 밖에", read["alert"])
+        said = incident.compose("esx11", "q", {"logs": True}, False, {}, {}, {}, read, None)
+        self.assertIn(f"\n- {beside}\n", said)
+        self.assertNotIn("Logs 가 고른 알림", said)
 
     def test_the_sentences_each_product_got_are_its_own_routes(self):
         lab = Lab()
@@ -839,6 +868,33 @@ class TestASampledLogRead(unittest.TestCase):
         self.assertIn("로그 패턴 'vCenter 와 연결 끊김(Not Responding)' 1건", out["reply"])
 
 
+class TestALabBuiltLetsTheLastOneGo(unittest.TestCase):
+    """CI's "Gateway tests" step runs every gateway module in one process. fastmcp's two tool caches (5,000 entries each)
+    held each lab's tool closures and with them the products' services, ~6 MB a lab, so self-hosted runners running
+    several jobs killed the step for memory (exit 137, #1118). This lab is the base of most others (test_issues,
+    test_state_fine, test_avi_lab, test_issues_password, test_colour_kind); building one must let the one before go."""
+
+    def test_the_lab_before_is_freed(self):
+        import gc
+        import weakref
+        first = Lab()
+        gone = weakref.ref(first.vc_svc)
+        first.ask("vcenter_query", "esx11 상태")
+        del first
+        Lab()
+        gc.collect()
+        self.assertIsNone(gone(), "fastmcp's tool caches still hold the first lab (gateway/tests/_caches.py)")
+
+    def test_a_fastmcp_without_the_caches_is_not_an_error(self):
+        # A fastmcp that renames or drops either cache has nothing to free; the tests must still run.
+        from unittest import mock
+        from fastmcp.server import dependencies
+        from fastmcp.utilities import types
+        with mock.patch.object(dependencies, "without_injected_parameters", None), \
+                mock.patch.object(types, "get_cached_typeadapter", None):
+            forget_tool_caches()
+
+
 class TestTheGatewayTestModulesStayTheGatewayOnes(unittest.TestCase):
     def test_every_gateway_test_module_name_finds_the_gateway_file(self):
         # This module puts servers/vcenter-mcp/tests on sys.path for vCenter's demo_dryrun. At the front, a gateway
@@ -852,6 +908,138 @@ class TestTheGatewayTestModulesStayTheGatewayOnes(unittest.TestCase):
                 spec = importlib.util.find_spec(name)
                 self.assertIsNotNone(spec)
                 self.assertEqual(os.path.realpath(spec.origin), os.path.realpath(path))
+
+
+class Unread:
+    """A vCenter every read of which fails."""
+
+    def __init__(self, exc):
+        self._exc = exc
+
+    def __getattr__(self, name):
+        async def fail(*_args, **_kw):
+            raise self._exc
+        return fail
+
+
+class OneInMaintenance(NotRespondingVim):
+    async def collect(self, kind, properties):
+        return [dict(r, **{"runtime.inMaintenanceMode": True}) if str(r.get("name")).startswith("esx09") else r
+                for r in await super().collect(kind, properties)]
+
+
+class TestVcentersAnswerFromAnOperationsTool(unittest.TestCase):
+    """158, 12-28: the model asked Operations for what only vCenter has. The answer, its chips and its next page are the ones
+    vcenter_query gives, whatever the model put in `name`, `kind` and `metric`."""
+
+    def lab(self, **kw):
+        lab = Lab(**kw)
+
+        @lab.parent.tool(name="ops_top_n")
+        async def ops_top_n(kind: str = "", metric: str = "", request: str = "", sort: str = "", top: int = 0):
+            lab.calls.append(("ops_top_n", request, metric))
+            return {"reply": "Operations 의 순위"}
+        return lab
+
+    def test_the_answer_is_the_one_vcenter_query_gives(self):
+        for q, name in (("유지보수 모드인 호스트 있어?", "호스트"), ("연결 끊긴 호스트 있어?", "호스트"), ("여유 공간이 20% 미만인 데이터스토어 있어?", "데이터스토어"),
+                        ("메모리를 가장 많이 할당받은 VM 5개는?", "VM"), ("STS 인증서 만료일", "STS"), ("실패한 vMotion 있어?", "vMotion"),
+                        ("평가판으로 도는 호스트 있어?", "호스트")):
+            want = self.lab().ask("vcenter_query", q)
+            for tool, more in (("ops_query", {}), ("ops_query", {"name": name}),
+                               ("ops_top_n", {"kind": "HostSystem", "metric": "mem|usage_average", "top": 5})):
+                with self.subTest(q=q, tool=tool, more=more):
+                    lab = self.lab()
+                    self.assertEqual(lab.ask(tool, q, **more), want)
+                    self.assertEqual(lab.calls, [("vcenter_query", q, "")])
+
+    def test_the_other_words_for_maintenance_pick_the_hosts_too(self):
+        for tool in ("ops_query", "nsx_query"):
+            for q, same in (("메인터넌스 모드인 호스트 있어?", "유지보수 모드인 호스트 있어?"), ("유지관리 모드 호스트 몇 대야?", "유지보수 모드 호스트 몇 대야?"),
+                            ("유지 관리 모드 아닌 호스트 보여줘", "유지보수 모드 아닌 호스트 보여줘")):
+                with self.subTest(q=q, tool=tool):
+                    lab = self.lab()
+
+                    @lab.parent.tool(name="nsx_query")
+                    async def nsx_query(request: str, name: str = ""):
+                        return {"reply": "NSX"}
+                    lab.vc_svc.vim = OneInMaintenance()
+                    got = lab.ask(tool, q)
+                    self.assertEqual(got["headline"], f"전체 4대 중 {3 if '아닌' in q else 1}대가 해당합니다.")
+                    other = self.lab()
+                    other.vc_svc.vim = OneInMaintenance()
+                    self.assertEqual(got, other.ask("vcenter_query", same))
+
+    def test_a_disk_ranking_is_sorted_and_goes_on(self):
+        lab = self.lab()
+        out = lab.ask("ops_top_n", "디스크를 가장 많이 할당받은 VM 5개", metric="disk usage")
+        sizes = [float(r.split("|")[4]) for r in out["data"]["table"].splitlines()[2:]]
+        self.assertEqual((len(sizes), sizes), (5, sorted(sizes, reverse=True)))
+        self.assertNotIn("적용하지 않았습니다", out["headline"])
+        self.assertIn("6~10번째", json.dumps(lab.ask("ops_query", "나머지 보여줘"), ensure_ascii=False))
+
+    def test_without_vcenter_the_chosen_tool_answers(self):
+        lab = self.lab(vc="down")
+        self.assertEqual(lab.ask("ops_top_n", "메모리를 가장 많이 할당받은 VM 5개는?")["reply"], "Operations 의 순위")
+
+    def down(self, exc=ConnectionError("vc down"), **kw):
+        lab = self.lab(**kw)
+        lab.vc_svc.vim = lab.vc_svc.client = Unread(exc)
+        return lab
+
+    def test_operations_answers_what_it_knows_when_vcenter_answers_with_a_failure(self):
+        # QA, 12-28: vCenter up for the gateway and its own reads failing came back as an error payload, not an exception.
+        for down in (ConnectionError("vc down"), RuntimeError("Cannot complete login due to an incorrect user name or password.")):
+            for q in ("연결 끊긴 호스트 있어?", "which hosts are disconnected?"):
+                with self.subTest(q=q, down=down):
+                    lab = self.down(down)
+                    said = lab.ask("ops_query", q)
+                    self.assertIn("esx11", said["reply"])
+                    self.assertIn("아직 복구 안 됨", json.dumps(said, ensure_ascii=False))
+                    self.assertEqual([c[0] for c in lab.calls], ["vcenter_query", "ops_query"])
+
+    def test_vcenters_failure_stands_where_operations_does_not_know(self):
+        # (asked, whether Operations is asked at all). Its answers there: "0건", every host by name, a usage ranking.
+        for q, asked in (("유지보수 모드인 호스트 있어?", False), ("메인터넌스 모드 호스트 있어?", False), ("평가판으로 도는 호스트 있어?", False),
+                         ("메모리를 가장 많이 할당받은 VM 5개는?", False), ("디스크를 가장 많이 할당받은 VM 5개", False),
+                         ("응답 없는 호스트 있어?", True), ("호스트 연결 상태 보여줘", True), ("꺼진 호스트 있어?", True), ("호스트 전원 상태 보여줘", True),
+                         ("여유 공간이 20% 미만인 데이터스토어 있어?", True), ("실패한 vMotion 있어?", True)):
+            for tool in ("ops_query", "ops_top_n"):
+                with self.subTest(q=q, tool=tool):
+                    lab = self.down()
+                    said = lab.ask(tool, q)
+                    self.assertRegex(said["error"], "request_failed|license_read_failed")
+                    self.assertEqual([c[0] for c in lab.calls], ["vcenter_query"] + [tool] * asked)
+        # Operations down as well: vCenter's failure, not the exception.
+        self.assertEqual(self.down(ops="down").ask("ops_query", "연결 끊긴 호스트 있어?")["error"], "request_failed")
+
+    def test_which_answers_of_vcenter_are_failures(self):
+        from brcm_mcp.handover import vcenter_unread
+        ask, free = "연결 끊긴 호스트 있어?", "여유 공간이 20% 미만인 데이터스토어 있어?"
+        for payload in ({"error": "query_failed"}, {"error": "vim_unavailable"}, {"ok": False, "status": 401}, {"ok": False, "status": 403}, {"ok": False, "status": 503}):
+            with self.subTest(payload):
+                self.assertTrue(vcenter_unread("host list", "ops_query", ask, payload))
+                self.assertTrue(vcenter_unread("datastore usage now", "ops_query", free, payload))
+                self.assertTrue(vcenter_unread("failed vmotion", "ops_query", "실패한 vMotion 있어?", payload))
+                for why, source, q in (("host list", "ops_query", "유지보수 모드인 호스트 있어?"), ("sts certificate", "ops_query", "STS 인증서 만료일"),
+                                       ("evaluation licence", "ops_query", "평가판으로 도는 호스트 있어?"), ("vm allocation ranking", "ops_top_n", "메모리를 가장 많이 할당받은 VM 5개"),
+                                       ("network count", "nsx_query", "네트워크 몇 개야?"),
+                                       # As before 12-28.
+                                       ("host list", "nsx_query", ask), ("datastore usage now", "ops_query", "데이터스토어 사용률 80% 이상"), ("cluster list", "ops_query", "클러스터 목록")):
+                    self.assertFalse(vcenter_unread(why, source, q, payload), q)
+        for payload in (None, {"ok": True, "status": 200, "data": []}, {"error": "no_match"}, {"error": "not_found", "status": 404}):
+            self.assertFalse(vcenter_unread("host list", "ops_query", ask, payload), payload)
+
+    def test_which_answers_of_operations_state_the_fact(self):
+        from brcm_mcp.handover import operations_knows
+        for why, reply, want in (("host list", "esx11 vCenter disconnect 1회입니다.", True), ("host list", "Operations 의 호스트 목록입니다", False),
+                                 ("host list", "호스트 4대 vCenter disconnect 알람 0건입니다(최근 30일).", False),
+                                 ("datastore usage now", "여유 공간 20.0% 미만 1개", True), ("datastore usage now", "여유 공간 20.0GB 미만 1개", False),
+                                 ("failed vmotion", "vMotion 실패 2건", True), ("failed vmotion", "vMotion 횟수 12", False)):
+            with self.subTest(reply):
+                self.assertIs(operations_knows(why, {"reply": reply}), want)
+                self.assertFalse(operations_knows(why, {"error": "no_match", "reply": reply}))
+        self.assertFalse(operations_knows("host list", None))
 
 
 if __name__ == "__main__":

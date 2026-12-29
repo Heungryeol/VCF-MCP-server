@@ -7,11 +7,15 @@ that the 16K agent instructions already know how to render (`_format:
 """
 from __future__ import annotations
 
+import itertools
 import json
 import re
 import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import quote
+
+from . import turn_context
 
 # What the platform measures: the indented JSON that goes on the wire.
 def wire_len(value: Any) -> int:
@@ -131,7 +135,7 @@ def table_result(columns: Sequence[str], rows: Sequence[Dict[str, Any]],
 
 
 def korean_headline(total: int, matched: Optional[int], shown: int,
-                    unit: str = "개", start: int = 0) -> str:
+                    unit: str = "개", start: int = 0, subject: str = "") -> str:
     """The totals sentence the model pastes above a table.
 
     Args:
@@ -140,24 +144,27 @@ def korean_headline(total: int, matched: Optional[int], shown: int,
         shown: Rows in this page.
         unit: Counter word ("개" for most NSX objects, "대" for nodes).
         start: Zero-based index of the first row of this page.
+        subject: What the rows are ("세그먼트"). Said on a later page only: "나머지 보여줘" may come after another
+            answer -- "esx99 … 없습니다" -- and the count alone does not tell which list goes on (#953 C-08).
 
     Returns:
         A Korean sentence; "" when there is nothing to count.
     """
     if total <= 0:
         return ""
+    goes_on = f"{subject} 이어서: " if subject else ""
     if matched is not None and matched != total:
         if matched == 0:
             return f"전체 {total}{unit} 중 0{unit}가 해당합니다."
         if start:
-            return (f"전체 {total}{unit} 중 해당 {matched}{unit}의 "
+            return (f"{goes_on}전체 {total}{unit} 중 해당 {matched}{unit}의 "
                     f"{start + 1}~{start + shown}번째를 표시합니다.")
         line = f"전체 {total}{unit} 중 {matched}{unit}가 해당합니다."
         if shown < matched:
             line += f" 그중 {shown}{unit}를 표시합니다."
         return line
     if start:
-        return f"전체 {total}{unit} 중 {start + 1}~{start + shown}번째를 표시합니다."
+        return f"{goes_on}전체 {total}{unit} 중 {start + 1}~{start + shown}번째를 표시합니다."
     if shown < total:
         return f"전체 {total}{unit} 중 {shown}{unit}를 표시합니다."
     return f"전체 {total}{unit}입니다."
@@ -194,6 +201,10 @@ def asks_for_rest(request: str) -> bool:
     return bool(_BARE_CONTINUE.match(request or "") or _BARE_NEXT.match(request or ""))
 
 
+# One number per remembered list, for the mark the conversation ledger tells two lists apart by (PageMemory._mark).
+_LIST_MARKS = itertools.count(1)
+
+
 class PageMemory:
     """The last list answer, so the next page can be served without a
     question of its own. Global on purpose: Private AI Services opens a new
@@ -209,6 +220,14 @@ class PageMemory:
         self._stamp = 0.0
         self._envelope: Dict[str, Any] = {}
         self._keep: Tuple[str, ...] = ()
+        # 대화 원장(W-779, turn_context)이 읽는 값. _mark: 지금 기억한 목록의 표식 -- 기억할 때마다 새 값이라, 같은 줄 수의
+        # 다른 목록과도 갈린다. 이 기억을 바꾸는 세 곳(remember·move_to·next_page)은 바꾼 뒤의 값을 그 맥락의 호출에
+        # 알린다(_tell) -- 프로세스 전체로 세지 않는다(#1080 QA P2-1).
+        # What the conversation ledger reads (W-779, turn_context). _mark: which list is remembered -- a new value at
+        # every remember(), so another list of the same length is another list. The three places that change this
+        # memory tell the call of their own context what it holds after the change (_tell); nothing is counted for the
+        # whole process (#1080 QA P2-1).
+        self._mark = ""
 
     def remember(self, columns: Sequence[str], rows: Sequence[Dict[str, Any]],
                  shown: int, envelope: Dict[str, Any], keep: Sequence[str] = ()) -> None:
@@ -221,6 +240,39 @@ class PageMemory:
             self._envelope = dict(envelope)
             self._keep = tuple(keep or ())
             self._stamp = time.time()
+            self._mark = f"{self._stamp:.3f}#{next(_LIST_MARKS)}"
+            self._tell()
+
+    def _held(self) -> Tuple[str, int, int]:
+        return (self._mark, self._offset, len(self._rows)) if self._rows else ("", 0, 0)
+
+    def _tell(self) -> None:
+        """Called with the lock held, after a change: the list fields as they now stand, to the call this runs in."""
+        turn_context.note_write(dict(zip(turn_context.FOLLOW_GROUPS["rest"], self._held())))
+
+    def follow(self) -> Tuple[str, int, int]:
+        """(the remembered list's mark, the rows shown, the rows it has); ("", 0, 0) when no list is remembered. Not cut
+        by the TTL: the ledger row has its own time."""
+        with self._lock:
+            return self._held()
+
+    def live(self) -> bool:
+        """Whether next_page would still serve from this memory: a list is remembered and it is not older than the TTL."""
+        with self._lock:
+            return bool(self._rows) and time.time() - self._stamp <= self.ttl
+
+    def read_from(self, mark: str, shown: int) -> None:
+        """Read (W-779, NSX step 3): the ledger says which list the user was last shown and how far (`mark`, `shown`).
+        The rows are not in the ledger -- only this process has them. If the list held here is that list, it is
+        continued from where the user stopped; if it is another one (an answer the gateway asked for and dropped
+        remembered it), or the ledger has none, there is no list to continue and the one held is let go. Not a write of
+        the call's: nothing is told, and the time the list was remembered stays (the TTL counts from it)."""
+        with self._lock:
+            if mark and mark == self._mark and self._rows:
+                self._offset = max(0, min(int(shown), len(self._rows)))
+                return
+            self._rows, self._columns, self._offset = [], [], 0
+            self._envelope, self._keep, self._mark = {}, (), ""
 
     def keep(self) -> Tuple[str, ...]:
         """The columns the remembered table sheds last (empty when none)."""
@@ -233,6 +285,7 @@ class PageMemory:
         with self._lock:
             self._offset = max(0, min(offset, len(self._rows)))
             self._stamp = time.time()
+            self._tell()
 
     def envelope(self) -> Dict[str, Any]:
         """The remembered answer's envelope (empty when nothing is remembered)."""
@@ -254,6 +307,7 @@ class PageMemory:
             page = self._rows[start:start + page_rows]
             self._offset = start + len(page)
             self._stamp = time.time()
+            self._tell()
             return self._columns, page, start, len(self._rows), dict(self._envelope)
 
 
@@ -407,10 +461,23 @@ def apply_sort_top(rows: List[Dict[str, Any]], sort: str, top: int) -> List[Dict
                 if isinstance(v, (int, float)):
                     return (0, v)
                 return (1, str(v or "").lower())
-            out.sort(key=key, reverse=reverse)
+            # A row without the value stays last when descending too (as sort_rows); in a column of numbers a word ("-",
+            # "읽지 못함") is no value either, and headed "the most rules first".
+            numbers = any(isinstance(r.get(field), (int, float)) for r in out)
+
+            def without(r):
+                v = r.get(field)
+                return v in (None, "") or (numbers and isinstance(v, str))
+            out = sorted((r for r in out if not without(r)), key=key, reverse=reverse) + [r for r in out if without(r)]
     if top and top > 0:
         out = out[:top]
     return out
+
+
+def path_id(value: Any) -> str:
+    """An object's id as one segment of a URL path. NSX's own services make ids like "NLB.VIP.[kube-dns_53_UDP]", the HTTP client
+    sends the brackets as they are, and the manager answers HTTP 400 "The URI is invalid" (159, 12-24)."""
+    return quote(str(value), safe="!$&'()*+,;=:@")
 
 
 def leaf(path: Any) -> str:

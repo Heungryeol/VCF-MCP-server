@@ -248,7 +248,7 @@ class TestRestPaging(unittest.TestCase):
         nxt = slim_result(asyncio.run(service.query(request="나머지 보여줘",
                                                     limit=15)))
         self.assertEqual(len(_cells(nxt)), 3)
-        self.assertEqual(nxt.get("headline"), "전체 20개 중 4~6번째를 표시합니다.")
+        self.assertEqual(nxt.get("headline"), "데이터스토어 이어서: 전체 20개 중 4~6번째를 표시합니다.")
         self.assertFalse(set(self._names(out)) & set(self._names(nxt)))
 
 

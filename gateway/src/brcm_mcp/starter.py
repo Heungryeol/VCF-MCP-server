@@ -26,11 +26,11 @@ from __future__ import annotations
 
 import contextvars
 import logging
-import os
 import re
 from typing import Any, Dict, List, Optional
 
-from .incident import _chars
+from . import envswitch
+from .incident import _chars, scaled
 from .plain import NEXT_TITLE
 from .vmtopo import wire_len
 
@@ -70,7 +70,7 @@ _ALL_CAPS = ("BRCM_ISSUES_CHARS", "BRCM_INCIDENT_CHARS", "BRCM_CHART_CHARS", "BR
 
 
 def enabled() -> bool:
-    return os.getenv("BRCM_STARTER_CHIPS", "").strip().lower() not in ("off", "0", "false", "no")
+    return envswitch.on("BRCM_STARTER_CHIPS")
 
 
 def _same(a: str, b: str) -> bool:
@@ -109,7 +109,9 @@ def _limit(product: str, own: bool = False) -> int:
     if not own:
         return _chars(*_CAP_ENV[product])
     set_ = [c for c in (_chars(env, default=0) for env in _ALL_CAPS) if c > 0]
-    return min(set_) if set_ else 2800
+    # 코드 기본값도 모델 길이에 비례(#990) -- 곱하지 않았더니 env 가 없는 설치에서 다른 상한만 커져 칩 자리가 어긋났다(R999 P3-a).
+    # The code default scales too: unscaled, an install with no cap env kept 2800 while every other cap grew.
+    return min(set_) if set_ else scaled(2800)
 
 
 def ensure(payload: Any, product: Optional[str], request: str = "", own: bool = False, more: bool = False) -> bool:

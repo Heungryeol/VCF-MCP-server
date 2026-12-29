@@ -498,9 +498,14 @@ class TestTheAnswer764(unittest.TestCase):
         said = json.dumps(out, ensure_ascii=False)
         for kb in NOTICES:
             self.assertNotIn(kb, said)
-        self.assertIn("VCF 의 지원 종료 공지가 없습니다", out["headline"])
+        # Since 2026-12-24 VCF has dates of its own (vcf_eos: 5.2.x is KB 456708's); a sentence it does not read still says there is no notice.
+        self.assertIn("Broadcom KB 456708", out["headline"])
+        said = self.ask("VCF 5.2 지원 종료되면 Edge 어떻게 돼?")["headline"]
+        self.assertIn("VCF 의 지원 종료 공지가 없습니다", said)
         # Another page the search opens for another product stands.
-        self.assertIn("p.504", self.ask("NSX 4.1 지원 종료일")["headline"])
+        self.assertIn("p.504", self.ask("NSX 9 지원 종료일")["headline"])
+        # NSX 4.x is a row of KB 456708 as well: its date, not the VCF 9.1 manual's page of notes.
+        self.assertIn("VMware NSX 4.x 의 지원 종료(End of Service)는 2027-10-11", self.ask("NSX 4.1 지원 종료일")["headline"])
         self.assertIn("End of Feature Support Notice", self.ask("VMware Tools 지원 종료")["headline"])
 
     def test_a_device_or_a_feature_gets_no_release_notice(self):

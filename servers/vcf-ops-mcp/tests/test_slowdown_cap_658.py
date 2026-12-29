@@ -34,6 +34,13 @@ SAID = ("db-01 어제 15시부터 느려졌어", "db-01 네트워크 문제로 �
         "db-01 지난 3개월 사이 언제부터 느려졌어", "db-01 에 문제가 있는 것 같아", "db-01 왜 느려졌어")
 
 
+
+def ordered_subset(small, big):
+    """small 의 칩이 big 에 같은 순서로 모두 있다. / Every chip of small is in big, in the same order."""
+    it = iter(big)
+    return all(any(c == b for b in it) for c in small)
+
+
 class Named(S.LabClient):
     """db-01 랩의 VM 을 실제 길이 이름으로 부른다. / The lab VM under a real-length name."""
     name = "db-01"
@@ -100,7 +107,10 @@ class TestTheSlowdownAnswerFitsTheDeployedCaps(unittest.TestCase):
                         tight = ask(lab, cap, said)
                         self.assertEqual(tight.get("used"), loose.get("used"))
                         self.assertEqual(tight.get("suggested_reply"), loose.get("suggested_reply"))
-                        self.assertEqual(tight.get("next") or [], (loose.get("next") or [])[:len(tight.get("next") or [])])
+                        # 칩은 넓은 답 칩의 순서를 지킨 부분집합(#956 O-36 -- 앞부분이 아니어도 된다: 첫 칩이 넘치면 들어가는 뒤의 칩).
+                        # The chips are an ordered subset of the loose answer's (#956 O-36): not necessarily its head.
+                        self.assertTrue(ordered_subset(tight.get("next") or [], loose.get("next") or []),
+                                        (tight.get("next"), loose.get("next")))
                         if tight.get("reply") == loose.get("reply"):
                             continue
                         shed += 1
@@ -174,6 +184,47 @@ class TestTheLastRungs(unittest.TestCase):
     def test_a_note_already_short_is_not_made_longer(self):
         out = slowdown.tighten({"ok": True, "reply": "가" * 300, "note": "as is"}, 100)
         self.assertEqual(out["note"], "as is")
+
+
+class TestAChipThatFitsStays956(unittest.TestCase):
+    """#956 O-36 (관리자 12-09 "건너뛰기 허용"): 첫 칩이 1자 차이로 넘치면 뒤의 짧은 칩까지 모두 빠졌다(#701 Q701-2).
+    #956 O-36: a first chip one character over took the shorter ones after it along."""
+
+    def _out(self, first, second):
+        return {"ok": True, "reply": "가" * 200, "next": [first, second]}
+
+    def test_a_later_chip_that_fits_alone_stays(self):
+        from product_mcp.tools import wire_len
+        out = self._out("긴 칩 " * 20, "짧은 칩")
+        cap = wire_len({"ok": True, "reply": "가" * 200, "next": ["짧은 칩"]})
+        got = slowdown.tighten(out, cap)
+        self.assertEqual(got["next"], ["짧은 칩"])
+        self.assertLessEqual(wire_len(got), cap)
+
+    def test_the_first_chip_is_kept_when_it_fits(self):
+        from product_mcp.tools import wire_len
+        out = self._out("첫 칩", "둘째 칩")
+        cap = wire_len({"ok": True, "reply": "가" * 200, "next": ["첫 칩"]})
+        self.assertEqual(slowdown.tighten(out, cap)["next"], ["첫 칩"])
+
+    def test_with_no_chip_that_fits_none_is_left_and_no_empty_list(self):
+        from product_mcp.tools import wire_len
+        out = self._out("긴 칩 " * 20, "또 긴 칩 " * 20)
+        cap = wire_len({"ok": True, "reply": "가" * 200})
+        got = slowdown.tighten(out, cap)
+        self.assertNotIn("next", got)
+
+    def test_the_first_chip_in_order_that_fits_is_the_one_kept(self):
+        # 앞 칩일수록 답 글이 가리키는 다음 걸음이다 -- 들어가는 칩이 여럿이면 순서상 첫 것(R991 P3-1: reversed 로 바꿔도 통과했다).
+        # Earlier chips are the step the text points at: of several that fit, the first in order (R991 P3-1).
+        from product_mcp.tools import wire_len
+        out = {"ok": True, "reply": "가" * 200, "next": ["긴 칩 " * 20, "둘째", "셋째"]}
+        cap = wire_len({"ok": True, "reply": "가" * 200, "next": ["둘째"]})
+        self.assertEqual(slowdown.tighten(out, cap)["next"], ["둘째"])
+
+    def test_chips_off_keeps_them_untouched(self):
+        out = self._out("긴 칩 " * 20, "짧은 칩")
+        self.assertEqual(slowdown.tighten(out, 10, chips=False)["next"], ["긴 칩 " * 20, "짧은 칩"])
 
 
 if __name__ == "__main__":

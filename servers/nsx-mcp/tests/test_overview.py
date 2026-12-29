@@ -117,7 +117,7 @@ class TestTheAnswer(unittest.TestCase):
 
     def test_the_rest_pages_the_segments_on(self):
         rest = ask(self.svc, "나머지 보여줘")
-        self.assertEqual(rest["headline"], "전체 19개 중 11~19번째를 표시합니다.")
+        self.assertEqual(rest["headline"], "세그먼트 이어서: 전체 19개 중 11~19번째를 표시합니다.")
         self.assertIn("| seg-vlan100 |  | VLAN |", rest["data"]["table"])
 
     def test_active_active_is_said_in_words(self):
@@ -249,7 +249,7 @@ class TestTheCap(unittest.TestCase):
         finally:
             self._restore(saved)
         self.assertIn(shown, (5, 3))
-        self.assertEqual(rest["headline"], f"전체 19개 중 {shown + 1}~{min(shown + 15, 19)}번째를 표시합니다.")
+        self.assertEqual(rest["headline"], f"세그먼트 이어서: 전체 19개 중 {shown + 1}~{min(shown + 15, 19)}번째를 표시합니다.")
         self.assertIn(f"| {demo_dryrun.SEGMENTS[shown]['display_name']} |", rest["data"]["table"])
 
     def test_many_edge_clusters_and_tier0s_still_fit(self):

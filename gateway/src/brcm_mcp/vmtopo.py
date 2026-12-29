@@ -32,7 +32,8 @@ log = logging.getLogger("brcm_mcp.vmtopo")
 _UNSAFE = re.compile(r"[()\"'<>\[\]{}|@`#;\\]")
 _T1_CLASS = "classDef t1 fill:#ccfbf1,stroke:#0f766e,stroke-width:2px,color:#134e4a"
 _T0_CLASS = "classDef t0 fill:#dbeafe,stroke:#1d4ed8,stroke-width:2px,color:#1e3a8a,font-weight:bold"
-_KIND_KO = {"overlay": "오버레이", "VLAN": "VLAN"}
+KIND_UNREAD = "확인 못함"                     # nsx_mcp.routes.UNSURE_SEGMENT: VLAN 0 and its transport zone not read
+_KIND_KO = {"overlay": "오버레이", "VLAN": "VLAN", KIND_UNREAD: "종류를 확인하지 못한"}
 # At most this many segments are looked up for one VM: each lookup reads
 # three NSX collections, and a VM with more NSX NICs than this is folded by
 # vCenter's chart long before.
@@ -128,11 +129,13 @@ def fullest_fitting(base: Dict[str, Any], replies: Iterable[str], chips: List[st
 
 
 def vcenter_cap() -> int:
-    """vCenter's own answer cap: the merged reply is vCenter's answer and keeps its limit."""
+    """vCenter's own answer cap: the merged reply is vCenter's answer and keeps its limit -- scaled by the model length
+    the way vCenter's own Config reads it (#990)."""
+    from .incident import scaled
     try:
-        return int(os.getenv("VC_MAX_RESPONSE_CHARS", "") or 2800)
+        return scaled(int(os.getenv("VC_MAX_RESPONSE_CHARS", "") or 2800))
     except ValueError:
-        return 2800
+        return scaled(2800)
 
 
 def segments_of(payload: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -210,7 +213,7 @@ def resolved_line(head: str, segment: str, row: Dict[str, Any]) -> str:
         return f"{start} → {tail}"
     if attached == "tier0":
         return f"{start} → Tier-0 {row.get('tier0')} (Tier-1 없이 Tier-0 에 직접 연결)"
-    if str(row.get("type")) == "VLAN":
+    if str(row.get("type")) in ("VLAN", KIND_UNREAD):
         return f"{start} — NSX 게이트웨이에 연결되지 않음"
     return f"{start} — 게이트웨이에 연결되지 않음 (격리된 세그먼트)"
 
@@ -266,7 +269,7 @@ def _seg_label(seg: Dict[str, Any], row: Optional[Dict[str, Any]]) -> str:
     extra = [x for x in (_KIND_KO.get(str(row.get("type")), ""), row.get("subnet"),
                          f"VLAN {row['vlan']}" if row.get("vlan") else "") if x]
     if row.get("attached") == "none":
-        extra.append("NSX 게이트웨이 없음" if str(row.get("type")) == "VLAN" else "게이트웨이 없음")
+        extra.append("NSX 게이트웨이 없음" if str(row.get("type")) in ("VLAN", KIND_UNREAD) else "게이트웨이 없음")
     return base + "".join(f" · {x}" for x in extra)
 
 

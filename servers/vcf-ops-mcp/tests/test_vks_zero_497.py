@@ -121,6 +121,12 @@ class Rest(V.OpsRest):
             if self.listing is not None:
                 status, body, hdr = await super().send(prepared)
                 return status, self.listing(body), hdr
+        if prepared.url.endswith("/relationships/parents") and self.up:
+            # 노드의 부모(계정): 계정이 K8S_ACCOUNTS_MAX 보다 많을 때 읽는다(#851 O-15).
+            # A node's parents (its account): read when there are more accounts than K8S_ACCOUNTS_MAX (#851 O-15).
+            self.sent.append(prepared)
+            rid = prepared.url.split("/api/resources/")[1].split("/")[0]
+            return 200, {"resourceList": self.up.get(rid, [])}, {}
         if prepared.url.endswith("/relationships/children"):
             self.sent.append(prepared)
             rid = prepared.url.split("/api/resources/")[1].split("/")[0]
@@ -135,7 +141,8 @@ class Rest(V.OpsRest):
         return [p for p in self.sent
                 if (p.query or {}).get("adapterKind") == K
                 or ids & set((p.body or {}).get("resourceId") or [])
-                or "/relationships/children" in p.url]
+                or "/relationships/children" in p.url
+                or ("/relationships/parents" in p.url and p.url.split("/api/resources/")[1].split("/")[0] in ids)]
 
 
 def lab(**kw):
@@ -226,7 +233,9 @@ class TestTheOverviewSaysWhatTheZeroIs(unittest.TestCase):
     def test_the_extra_calls_are_one_listing_and_one_read_only_when_a_cluster_reads_zero(self):
         rest = lab()
         ask(rest, OVERVIEW)
-        self.assertEqual(len(rest.k8s_calls()), 2, [p.url for p in rest.k8s_calls()])
+        # 목록, 이은 클러스터의 VM 관계 확인(GuestCluster 의 자식 1회 -- 리소스 풀이 없으면 거기서 멈춤), 값 1회(#851 O-15).
+        # The listing, the linked cluster's VM relationship check (its children once -- no pool, it stops), one stats read.
+        self.assertEqual(len(rest.k8s_calls()), 3, [p.url for p in rest.k8s_calls()])
         none = Rest()                                           # no Kubernetes integration at all: the listing only
         ask(none, OVERVIEW)
         self.assertEqual(len(none.k8s_calls()), 1)
@@ -322,7 +331,7 @@ class TestAnotherAccountsNumbersAreNeverStated(unittest.TestCase):
         reply = ask(rest, CHIP)["reply"]
         self.assertIn("| app | 0/0 | acc-a | 1 | 7 |", reply)
         self.assertIn("| web | 0/0 | acc-b | 1 | 9 |", reply)
-        self.assertEqual(len(rest.k8s_calls()), 4)             # listing, two accounts' children, one stats read
+        self.assertEqual(len(rest.k8s_calls()), 6)             # listing, two accounts' children, two VM checks, stats
         # 두 계정이 같은 클러스터를 가리키면 어느 쪽의 수도 쓰지 않는다(생존 변이 M9 의 자리).
         # Two accounts pointing at one cluster: neither one's numbers are used.
         both = site([gc("ga", "app")], [a, b, na, node("x3", "app-np-ccc")], stats,
@@ -345,13 +354,72 @@ class TestAnotherAccountsNumbersAreNeverStated(unittest.TestCase):
             return site(guests, accounts + nodes, stats, kids={f"ka{i}": [nodes[i]] for i in range(n_accounts)})
         rest = many(22, vks.K8S_ACCOUNTS_MAX)
         reply = ask(rest, CHIP)["reply"]
-        self.assertEqual(len(rest.k8s_calls()), 1 + vks.K8S_ACCOUNTS_MAX + 1)
+        # 목록, 계정마다 자식, 이은 클러스터마다 VM 관계 확인(이은 수 <= 계정 수), 값 1회.
+        # The listing, each account's children, a VM check per linked cluster (no more than the accounts), one stats read.
+        self.assertEqual(len(rest.k8s_calls()), 1 + vks.K8S_ACCOUNTS_MAX * 2 + 1)
         self.assertIn("| tkc-00 | 0/0 | acct-00 | 3 | 40 |", reply)
-        over = many(22, vks.K8S_ACCOUNTS_MAX + 1)
-        reply = ask(over, CHIP)["reply"]
-        self.assertEqual(len(over.k8s_calls()), 1)
-        self.assertIn(f"Kubernetes 통합 계정 {vks.K8S_ACCOUNTS_MAX + 1}개 -- 한 번에 {vks.K8S_ACCOUNTS_MAX}개까지만 확인", reply)
+
+    def test_beyond_the_account_cap_each_nodes_parent_says_its_account(self):
+        # #851 O-15: from 9 accounts every zero cluster read "not confirmed". Now each node's parent is read.
+        n = vks.K8S_ACCOUNTS_MAX + 1
+        guests = [gc(f"g{i}", f"tkc-{i:02d}") for i in range(n)]
+        accounts = [acc(f"ka{i}", f"acct-{i:02d}") for i in range(n)]
+        nodes = [node(f"kx{i}", f"tkc-{i:02d}-np-a") for i in range(n)]
+        stats = {f"g{i}": ZERO for i in range(n)}
+        stats.update({f"ka{i}": {"Summary|NodeCount": 3, "Summary|PodCount": 40} for i in range(n)})
+        rest = site(guests, accounts + nodes, stats, parents={f"kx{i}": [accounts[i]] for i in range(n)})
+        reply = ask(rest, CHIP)["reply"]
+        self.assertIn("| tkc-00 | 0/0 | acct-00 | 3 | 40 |", reply)
+        self.assertNotIn("확인 못 함", reply)
+        self.assertEqual(sum("/relationships/parents" in p.url for p in rest.k8s_calls()), n)
+
+    def test_exactly_at_the_node_cap_the_parents_are_read(self):
+        # R911 P3-4 M6.
+        n = vks.K8S_ACCOUNTS_MAX + 1
+        accounts = [acc(f"ka{i}", f"acct-{i:02d}") for i in range(n)]
+        nodes = [node(f"kx{i}", f"tkc-00-np-{i:03d}") for i in range(vks.K8S_NODE_PARENTS_MAX)]
+        rest = site([gc("g0", "tkc-00")], accounts + nodes,
+                    {"g0": ZERO, "ka0": {"Summary|NodeCount": 64, "Summary|PodCount": 1}},
+                    parents={f"kx{i}": [accounts[0]] for i in range(vks.K8S_NODE_PARENTS_MAX)})
+        reply = ask(rest, CHIP)["reply"]
+        self.assertIn("| tkc-00 | 0/0 | acct-00 |", reply)
+
+    def test_one_unread_node_parent_links_no_cluster(self):
+        # R911 P3-2: one node's 500 turned every cluster into "조회 실패" (a failed lookup); it is said as the parents unread.
+        n = vks.K8S_ACCOUNTS_MAX + 1
+        guests = [gc(f"g{i}", f"tkc-{i:02d}") for i in range(n)]
+        accounts = [acc(f"ka{i}", f"acct-{i:02d}") for i in range(n)]
+        nodes = [node(f"kx{i}", f"tkc-{i:02d}-np-a") for i in range(n)]
+        stats = {f"g{i}": ZERO for i in range(n)}
+        stats.update({f"ka{i}": {"Summary|NodeCount": 3, "Summary|PodCount": 40} for i in range(n)})
+        rest = site(guests, accounts + nodes, stats, parents={f"kx{i}": [accounts[i]] for i in range(1, n)})
+        real = rest.send
+
+        async def send(prepared):
+            if prepared.url.endswith("/kx0/relationships/parents"):
+                rest.sent.append(prepared)
+                return 500, {}, {}
+            return await real(prepared)
+        rest.send = send
+        reply = ask(rest, CHIP)["reply"]
+        # R911 round 2 P3-a: the unread node may be a mixed account's, so no cluster is linked -- never a sum said as one.
+        self.assertNotIn("| 3 | 40 |", reply)
+        self.assertIn("노드의 계정(부모)을 일부 읽지 못함", reply)
         self.assertNotIn("찾지 못함", reply)
+        # Every zero cluster carries that reason, not another one (R911 round 3, M22).
+        self.assertNotIn("그 계정이 다른 것도 수집", reply)
+        self.assertNotIn("어느 계정의 것인지 읽지 못함", reply)
+
+    def test_beyond_the_node_cap_it_is_not_confirmed(self):
+        n = vks.K8S_ACCOUNTS_MAX + 1
+        guests = [gc("g0", "tkc-00")]
+        accounts = [acc(f"ka{i}", f"acct-{i:02d}") for i in range(n)]
+        nodes = [node(f"kx{i}", f"tkc-00-np-{i:03d}") for i in range(vks.K8S_NODE_PARENTS_MAX + 1)]
+        rest = site(guests, accounts + nodes, {"g0": ZERO}, parents={"kx0": [accounts[0]]})
+        reply = ask(rest, CHIP)["reply"]
+        self.assertIn(f"노드 {vks.K8S_NODE_PARENTS_MAX}개까지만 확인", reply)
+        self.assertNotIn("찾지 못함", reply)
+        self.assertFalse(any("/relationships/parents" in p.url for p in rest.k8s_calls()))
 
     def test_nodes_that_no_longer_exist_are_not_counted(self):
         gone = node("kn9", "pais-c0965260-old-node", gone=True)
@@ -527,12 +595,125 @@ class TestWhichSentences(unittest.TestCase):
         for q in ("VKS 클러스터 수집" + " " * 20000 + "x", "노드 수" + " " * 20000 + "0 인 이유",
                   ("vks 수집 " * 3000), ("노드 0 " * 3000) + "왜", "0 nodes " * 3000 + "why"):
             vks._asks_zero.cache_clear()
-            began = time.time()
+            began = time.process_time()
             vks.asks(q)
             vks.view(q)
             vks.unsupported(q)
-            self.assertLess(time.time() - began, 0.5, q[:20])
+            self.assertLess(time.process_time() - began, 0.5, q[:20])
 
+
+class TestTheAccountsThemselves(unittest.TestCase):
+    """O-15b: "Kubernetes 통합 계정 목록" was answered with the Supervisor overview."""
+
+    def test_the_list_with_its_counts(self):
+        for q in ("Kubernetes 통합 계정 목록", "Kubernetes 통합 계정 목록 보여줘", "쿠버네티스 통합 계정 알려줘", "k8s 통합 계정 몇 개야?", "Kubernetes 통합 계정 있어?", "list Kubernetes integration accounts"):
+            rest = lab()
+            out = ask(rest, q)
+            self.assertTrue(out["reply"].startswith("Operations 의 Kubernetes 통합 계정(integration accounts) 1개입니다: openwebui-k8s."), (q, out["reply"][:200]))
+            self.assertRegex(table(out["reply"])[0], r"openwebui-k8s \|[^|]*\| 2 \| 34 \| 0 \|")
+            self.assertFalse([p for p in rest.sent if "alerts" in p.url])
+        many = Rest(extra=[acc(f"k{i}", f"acc-{i:03d}-{'x' * 60}") for i in range(200)])
+        out = ask(many, "Kubernetes 통합 계정 목록", cap=1500)
+        self.assertLessEqual(wire_len(out), 1500)
+        self.assertIn("200개입니다", out["reply"])
+        self.assertIn("표시(shown)", out["reply"])
+
+    def test_a_failed_read_is_not_none(self):
+        self.assertIn("계정 0개입니다", ask(Rest(), "Kubernetes 통합 계정 목록")["reply"])
+        for rest in (lab(k8s_fails=True), lab(k8s_fails="raise"), lab(listing=lambda body: {}), Rest(listing=lambda body: {"resourceList": [], "pageInfo": {"totalCount": 9}})):
+            out = ask(rest, "Kubernetes 통합 계정 목록")
+            self.assertEqual(out["error"], "query_failed")
+            self.assertNotIn("0개", out["suggested_reply"])
+        self.assertIn("더 있을 수 있음", ask(lab(listing=lambda body: dict(body, pageInfo={"totalCount": 9999})), "Kubernetes 통합 계정 목록")["reply"])
+        self.assertRegex(table(ask(lab(stats=V.STATS), "Kubernetes 통합 계정 목록")["reply"])[0], r"\| - \| - \| - \|")
+
+    def test_other_sentences_keep_their_view(self):
+        for q in ("VKS 클러스터 상태 알려줘", "Kubernetes 통합 상태", "Kubernetes 클러스터 목록", "Kubernetes 통합 계정 알림", "Kubernetes 통합 계정 openwebui-k8s 노드 수", "Kubernetes 통합 계정별 파드 수", "Kubernetes 통합 계정 노드 목록",
+                  "Kubernetes 서비스 계정 목록", "Supervisor 상태", "Kubernetes 통합 계정 말고 VKS 클러스터 목록", "쿠버네티스 네임스페이스 목록", "Kubernetes 통합 계정 추가 방법", "Kubernetes 통합 계정 삭제해줘"):
+            self.assertNotEqual(vks.view(q), "accounts", q)
+
+
+class TestTheNameMatchIsCheckedByRelationship(unittest.TestCase):
+    """#851 O-15 (159 run 47260695583): GuestCluster -> its resource pool -> VMs, each with a K8s node of the same name.
+    A name match whose nodes are those VMs is said as confirmed by relationship; one whose nodes are not is not linked."""
+
+    POOL = V.obj("rp2", "kubernetes-cluster-2zt4", "ResourcePool", adapter="VMWARE")
+    VMS = [V.obj("vm1", "kubernetes-cluster-2zt4-pqmqc-mg7m6", "VirtualMachine", adapter="VMWARE"),
+           V.obj("vm2", "kubernetes-cluster-2zt4-np-s3vq-ftjs4f9", "VirtualMachine", adapter="VMWARE")]
+
+    def test_nodes_that_are_the_clusters_vms_are_said_as_confirmed_by_relationship(self):
+        rest = lab(kids={"g2": [self.POOL], "rp2": self.VMS})
+        reply = ask(rest, CHIP)["reply"]
+        self.assertIn("| kubernetes-cluster-2zt4 | 0/0 | openwebui-k8s | 2 | 34 |", reply)
+        self.assertIn("VM 이름과 같음(VM 은 관계로 찾음), matched by VM relationship", reply)
+        self.assertNotIn("matched by node name", reply)
+
+    def test_nodes_that_are_not_the_clusters_vms_are_not_linked(self):
+        # A non-VKS account whose nodes happen to start with the cluster's name: its numbers are not stated.
+        other = [V.obj("vm9", "kubernetes-cluster-2zt4-something-else", "VirtualMachine", adapter="VMWARE")]
+        rest = lab(kids={"g2": [self.POOL], "rp2": other})
+        reply = ask(rest, CHIP)["reply"]
+        self.assertIn("| kubernetes-cluster-2zt4 | 0/0 | 확인 못 함(not confirmed) | - | - |", reply)
+        self.assertIn("리소스 풀에서 읽은 VM 과 하나도 같지 않음", reply)
+        self.assertNotIn("| 2 | 34 |", reply)
+
+    def test_an_unread_relationship_keeps_the_name_match_and_says_so(self):
+        for label, kids in (("no pool", {}), ("pool read fails", {"g2": [self.POOL], "rp2": "fail"}),
+                            ("cluster read fails", {"g2": "fail"})):
+            with self.subTest(label):
+                reply = ask(lab(kids=kids), CHIP)["reply"]
+                self.assertIn("| kubernetes-cluster-2zt4 | 0/0 | openwebui-k8s | 2 | 34 |", reply)
+                self.assertIn("matched by node name", reply)
+
+    def test_an_empty_vm_set_is_unread_not_apart(self):
+        # R911 P2-1: no VM read (relationship not collected yet, every VM removed) is not "not its VMs".
+        gone = [V.obj(v["identifier"], v["resourceKey"]["name"], "VirtualMachine", adapter="VMWARE", gone=True)
+                for v in self.VMS]
+        for label, kids in (("no VM", {"g2": [self.POOL], "rp2": []}), ("all removed", {"g2": [self.POOL], "rp2": gone})):
+            with self.subTest(label):
+                reply = ask(lab(kids=kids), CHIP)["reply"]
+                self.assertIn("| kubernetes-cluster-2zt4 | 0/0 | openwebui-k8s | 2 | 34 |", reply)
+                self.assertIn("matched by node name", reply)
+
+    def test_vms_in_a_child_pool_are_read(self):
+        sub = V.obj("rp3", "np", "ResourcePool", adapter="VMWARE")
+        reply = ask(lab(kids={"g2": [self.POOL], "rp2": [sub], "rp3": self.VMS}), CHIP)["reply"]
+        self.assertIn("matched by VM relationship", reply)
+
+    def test_some_stale_nodes_keep_the_link_and_are_counted(self):
+        # R911 P2-2: a VKS upgrade replaces every node; an old node object left behind is not another account.
+        old = node("kn3", "kubernetes-cluster-2zt4-np-s3vq-old11")
+        reply = ask(Rest(extra=[ACCOUNT] + NODES + [old], kids={"g2": [self.POOL], "rp2": self.VMS}), CHIP)["reply"]
+        self.assertIn("openwebui-k8s", reply)
+        self.assertIn("계정 노드 3개 중 1개는 이 클러스터 VM 에 없음", reply)
+        self.assertIn("matched by node name", reply)
+        self.assertNotIn("다른 계정일 수 있어", reply)
+
+    def test_a_node_name_in_capitals_is_the_same_vm(self):
+        # R911 round 2 M8: the node side's case.
+        up = [node(n["identifier"], n["resourceKey"]["name"].upper()) for n in NODES]
+        reply = ask(Rest(extra=[ACCOUNT] + up, kids={"g2": [self.POOL], "rp2": self.VMS}), CHIP)["reply"]
+        self.assertIn("matched by VM relationship", reply)
+
+    def test_a_node_name_in_another_case_is_the_same_vm(self):
+        upper = [V.obj("vm1", "KUBERNETES-CLUSTER-2ZT4-PQMQC-MG7M6", "VirtualMachine", adapter="VMWARE"), self.VMS[1]]
+        reply = ask(lab(kids={"g2": [self.POOL], "rp2": upper}), CHIP)["reply"]
+        self.assertIn("matched by VM relationship", reply)
+
+    def test_relationship_is_said_only_when_every_linked_cluster_was_confirmed(self):
+        # R911 P3-4 M5: one cluster confirmed and one by name alone -> the weaker basis.
+        a, b = acc("k8", "acc-a"), acc("k9", "acc-b")
+        na, nb = node("x1", "app-np-aaa"), node("x2", "web-np-bbb")
+        stats = {"ga": ZERO, "gb": ZERO, "k8": {"Summary|NodeCount": 1, "Summary|PodCount": 7},
+                 "k9": {"Summary|NodeCount": 1, "Summary|PodCount": 9}}
+        pool = V.obj("rpa", "app", "ResourcePool", adapter="VMWARE")
+        vm = V.obj("vma", "app-np-aaa", "VirtualMachine", adapter="VMWARE")
+        rest = site([gc("ga", "app"), gc("gb", "web")], [a, b, na, nb], stats,
+                    kids={"k8": [na], "k9": [nb], "ga": [pool], "rpa": [vm]})
+        reply = ask(rest, CHIP)["reply"]
+        self.assertIn("| app | 0/0 | acc-a | 1 | 7 |", reply)
+        self.assertIn("matched by node name", reply)
+        self.assertNotIn("matched by VM relationship", reply)
 
 if __name__ == "__main__":
     unittest.main()

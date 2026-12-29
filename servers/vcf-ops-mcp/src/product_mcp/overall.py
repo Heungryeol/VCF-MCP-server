@@ -16,8 +16,8 @@ import re
 import time
 from typing import Any, Dict, Optional, Tuple
 
-from . import trend
-from .chartfit import chart_init, lean_init, thin_labels
+from . import timeofday, trend, weekspan
+from .chartfit import chart_init, lean_init
 
 _KST = _dt.timezone(_dt.timedelta(hours=9))
 
@@ -61,7 +61,14 @@ _ELSEWHERE = re.compile(
 _STORAGE = re.compile(r"디스크|disk|스토리지|storage|데이터스토어|datastore", re.I)
 _CPU_MEM = re.compile(r"cpu|씨피유|메모리|memory|(?<![a-z])mem(?![a-z])", re.I)
 # 이름처럼 생긴 낱말(ks-mgmt-cl01, esx08.rainbow.lab, esx08) -- 대상이 있으면 그 대상의 질문이다.
-_NAMED = re.compile(r"(?<![\w.\-])[a-z][a-z0-9]*(?:[-_.][a-z0-9]+)+|(?<![\w.\-])[a-z]+\d+[a-z0-9]*(?![\w])", re.I)
+_NAMED = re.compile(r"(?<![\w.\-])[a-z][a-z0-9]*(?:[-_.][a-z0-9]+)+|(?<![\w.\-])[a-z]+\d+[a-z0-9]*(?![\w])"
+                    # "esx08의 CPU 전체 추이" 가 클러스터의 답이었다: 조사가 붙은 이름도 대상이다. "esx08이 있는 클러스터" 는 클러스터라 "의·은·는" 만,
+                    # 뒤에 클러스터가 오면("esx08의 클러스터 전체 …") 환경의 물음이라 아니다.
+                    # A name with its particle is an object too; not "esx08이 있는 클러스터", nor when a cluster is said after it.
+                    r"|(?<![\w.\-])(?!(?:vcf|vvf|vsphere|vcenter|esxi|nsx|vsan|cl|dc|rack|wld|[qh])\d)[a-z]+\d+[a-z0-9]*(?=(?:의|은|는)(?![가-힣])(?!.*(?:클러스터|cluster)))", re.I)
+# 제품 이름+버전("VCF9의", "vSphere8의")과 묶음·분기의 짧은 이름("cl01의", "dc1의", "q4의")은 한 대상이 아니다 -- 환경의 답 그대로.
+# A product with its version and the short name of a group or a quarter are no single object: the environment's answer stays.
+SCOPE_NAME = re.compile(r"(?<![\w.\-])(?:vcf|vvf|vsphere|vcenter|esxi|nsx|vsan|cl|dc|rack|wld|[qh])\d+[a-z0-9]*(?=(?:의|은|는)(?![가-힣]))", re.I)
 
 CPU_KEYS = ("cpu|capacity_usagepct_average", "cpu|usage_average")
 MEM_KEYS = ("mem|usage_average",)
@@ -79,6 +86,10 @@ def asks(svc, request: str, name: str = "") -> bool:
         # said is not this question's target.
         if given.lower() in (request or "").lower():
             return False
+        # "CPU 전체 기간 추이" + name=esx08: "전체" 는 기간이지 환경 전체가 아니다 -- 클러스터의 7일이 esx08 의 답이었다.
+        # There "전체" is the period, not the environment: the clusters' seven days were the answer about esx08.
+        if not _WHOLE.search(trend.without_whole_period(request)):
+            return False
     low = request.lower()
     if not (_WHOLE.search(low) and _TREND.search(low) and _USAGE.search(low)):
         return False
@@ -94,11 +105,12 @@ def asks(svc, request: str, name: str = "") -> bool:
     return key is None or key in CPU_KEYS + MEM_KEYS
 
 
-def _period(svc, span, assumed: bool) -> str:
+def _period(svc, span, assumed: bool, request: str = "") -> str:
     if assumed:
         return f"최근 {svc.TREND_DEFAULT_DAYS}일(기본, last {svc.TREND_DEFAULT_DAYS} days)"
     hours = round((span[1] - span[0]) / 3_600_000)
-    if time.time() * 1000 - span[1] > 3_600_000:
+    # A calendar week is its dates: "이번 주" on a Tuesday read "지난 38시간" and the reader could not see it began on Monday.
+    if time.time() * 1000 - span[1] > 3_600_000 or timeofday.ends_at_midnight(span[1]) or weekspan.kind(request) not in ("", weekspan.SEVEN):
         return f"{svc._kst(span[0])[:16]}~{svc._kst(span[1])[:16]}"
     return f"지난 {hours}시간(last {hours} hours)" if hours <= 48 else f"지난 {round(hours / 24)}일(last {round(hours / 24)} days)"
 
@@ -154,7 +166,7 @@ def _chart(step: int, cpu_rows, mem_rows, span_ms: int, name: str = "", period: 
     # The title names the subject and the period: a chart on its own must say what it measured.
     what = " · ".join(f"{label}({names[color]})" for label, color, _ in series) + " 사용률"
     title = " ".join(p for p in (name, what + " 추이", f"({period})" if period else "") if p)
-    labels = ", ".join(f'"{x}"' for x in thin_labels([trend._short(s, step, span_ms) for s in starts]))
+    labels = ", ".join(f'"{x}"' for x in trend.axis_names(starts, step, span_ms))
     lines = ["  line [" + ", ".join(f"{rows[s]['avg']:.2f}" for s in starts) + "]" for _, _, rows in series]
     lo = min(rows[s]["min"] for _, _, rows in series for s in starts)
     hi = max(rows[s]["max"] for _, _, rows in series for s in starts)
@@ -214,6 +226,32 @@ def _inside(svc, request: str, span, mask) -> bool:
     return True
 
 
+def _all_weekend(span) -> bool:
+    """True when every hour of the period read is a Saturday or a Sunday (KST)."""
+    if span is None or not 0 < span[1] - span[0] <= 3 * 86_400_000:
+        return False
+    t = span[0] - span[0] % 3_600_000
+    while t < span[1]:
+        if _dt.datetime.fromtimestamp(t / 1000, _KST).weekday() < 5:
+            return False
+        t += 3_600_000
+    return True
+
+
+def unmet_mask(svc, request: str):
+    """The day or hour condition the period read does not already hold (svc._time_mask's tuple), or None.
+
+    answer() below makes the same judgement with the turned-down days taken out first; here a weekend turned down is no weekend,
+    so the period must lie inside the days that are left."""
+    mask = svc._time_mask(request)
+    if mask is None:
+        return None
+    span = svc._parse_time_range(request)
+    if mask[1] is None and mask[2] == frozenset({5, 6}) and mask[0].startswith("주말(") and _all_weekend(span):
+        return None
+    return None if _inside(svc, request, span, mask) else mask
+
+
 async def answer(svc, request: str, budget) -> Dict[str, Any]:
     from . import scope                                # 순환 import 를 피하려고 함수 안에서
     from .tools import wire_len
@@ -227,7 +265,46 @@ async def answer(svc, request: str, budget) -> Dict[str, Any]:
     # ("지난 주말 동안") that _parse_time_range already reads; anything else is a filter this route cannot apply.
     mask = svc._time_mask(request)
     span = svc._parse_time_range(request)
-    if (mask is not None and not (mask[1] is None and mask[2] == frozenset({5, 6}))
+    # 주말 조건은 읽은 기간이 실제로 그 주말일 때만 기간이다 -- 낱말로 판정했더니 "9월 평일 말고 주말"·"지난 7일 … weekend" 처럼
+    # 기간 읽기가 주말로 읽지 않은 문장이 조건 없는 전체 기간으로 나갔다(#946 r1 P1-1, #948 r1 P1-1). "평일 빼고" 만 있으면
+    # 읽은 기간이 7일이라 그대로 거절이다.
+    # A weekend condition is the period only when the period read is that weekend: judging by the word let "9월 평일 말고
+    # 주말" and "... weekend" out as the whole period with the condition unsaid.
+    # 둘 다 봐야 한다: "평일 빼고 주말 빼고" 의 물리친 "주말" 도 기간 읽기는 지난 주말로 읽는다(#948 r2 P3-3).
+    # Both: the period reading takes the turned-down "주말" of "평일 빼고 주말 빼고" for last weekend as well.
+    # 지우는 것은 살아남은 물리침만 -- 전부 지웠더니 "평일 빼고 주말은 제외하지 마" 의 "주말은 제외" 까지 지워져, 기간 낱말이
+    # 붙은 문장("지난 7일 …")이 지난 주말 추이 대신 거절로 나갔다(#962 r1 F1).
+    # Only the turning down that still stands is taken out: taking all of it removed "주말은 제외" of "평일 빼고 주말은
+    # 제외하지 마" as well, and with a period word the weekend trend became a refusal.
+    kept = list(request.lower())
+    for m in timeofday.turned_down(request.lower()):
+        kept[m.start():m.end()] = " " * (m.end() - m.start())
+    if mask is not None and mask[2] == frozenset(range(7)):
+        # "평일 빼고 주말 빼고" -- 남는 요일이 없다. 기간 읽기는 물리친 "주말" 을 지난 주말로 읽어 그 추이를 냈다(#956 O-54).
+        # Nothing left once both are turned down; the period reader took the turned-down "주말" for last weekend.
+        # 사용자 문장에서 요일 대목만 뺀 문장을 안내한다 -- 고정 문구가 안내한 "평일 전체 CPU 추이" 는 이 경로가 거절하는 문장이었고
+        # 사용자의 기간·지표를 버렸다(R997 P2-2). 그 문장이 이 경로에서 그대로 답해질 때만 안내한다.
+        # Offer the user's own sentence minus the day pieces, and only if this route answers it as is: the fixed wording
+        # offered "평일 전체 CPU 추이", which this route refuses, and dropped the user's period and metric.
+        kept_text = request
+        downs = timeofday.turned_down(request.lower())
+        if len(request.lower()) == len(request) and downs:  # the spans index the lower-cased text
+            # 두 대목 사이의 잇는 말(그리고·또·및 …)도 함께 뗀다 -- 대목만 떼니 "지난 7일 , 그리고 전체 …" 를 안내했다(R997 2회차 P3).
+            # The joiner between the two pieces goes too: removing the pieces alone offered "지난 7일 , 그리고 전체 …".
+            first, last = min(m.start() for m in downs), max(m.end() for m in downs)
+            kept_text = kept_text[:first] + " " + kept_text[last:]
+        else:
+            kept_text = ""
+        plain = re.sub(r"\s+", " ", kept_text).strip()
+        tail = (f" 요일 조건 없이는 '{plain}' 처럼 물어봐 주세요." if plain and svc._time_mask(plain) is None
+                and asks(svc, plain) and svc._unread_time(plain) is None else "")
+        return svc._cannot_answer(
+            "both weekdays and weekend turned down: no day left",
+            "평일과 주말을 둘 다 빼라고 읽혀 남는 요일이 없습니다." + tail
+            + " 평일·주말 하나만 보려면 대상 하나의 지표로 물어봐 주세요(예: 'esx08 평일 CPU 사용률 지난 7일').", prefix=False)
+    says_weekend = mask is not None and (mask[0].startswith("주말(") or bool(
+        re.search(r"주말|(?<![\w-])weekends?(?![\w-])", "".join(kept))))
+    if (mask is not None and not (mask[1] is None and mask[2] == frozenset({5, 6}) and says_weekend and _all_weekend(span))
             and not _inside(svc, request, span, mask)):
         return svc._time_of_day_refusal(mask, request)
     cap = budget or svc.config.max_response_chars
@@ -249,7 +326,7 @@ async def answer(svc, request: str, budget) -> Dict[str, Any]:
         # (TREND_DEFAULT_DAYS). 처음에 24시간으로 두어 같은 질문의 기간이 낱말에 따라 달랐다(QA #41).
         end = int(time.time() * 1000)
         span = (end - svc.TREND_DEFAULT_DAYS * 86_400_000, end)
-    period = _period(svc, span, assumed)
+    period = _period(svc, span, assumed, request)
     asked = _asked(request)
     metrics, keys, bucket_ms = [], [], 0
     for label, cands in (("CPU", CPU_KEYS), ("메모리", MEM_KEYS)):
@@ -299,7 +376,7 @@ def _one(svc, head, rid, metrics, span, bucket_ms, cap, used, wire_len,
          cluster_name: str = "", period: str = ""):
     """클러스터 하나: 요약 표(물은 지표 한 줄씩) + 선 그래프, 자리가 남으면 구간 표."""
     span_ms = span[1] - span[0]
-    step = trend.pick_step(span)
+    step = trend.pick_step(span, bucket_ms=bucket_ms)          # the step trend.buckets cuts the rows at
     rows_of = {}
     table = []
     for label, series, _ in metrics:

@@ -45,16 +45,53 @@ CALL_TIMEOUT = _seconds("BRCM_INCIDENT_TIMEOUT", 10.0)
 TOTAL_BUDGET = _seconds("BRCM_INCIDENT_BUDGET", 30.0)
 
 
+_SCALE_WARNED = False
+
+
+def model_scale() -> float:
+    """BRCM_MAX_MODEL_LEN / BRCM_BASE_MODEL_LEN (base 16384), clipped to 1-8 (it only grows, R999 P2-1); 1.0 when unset (#990).
+
+    The products read their *_CHARS caps through the same rule (config._scaled, a copy each -- the gateway imports no
+    product code for this), so a cap the gateway reads and the product's own cap stay equal."""
+    try:
+        top = int(os.getenv("BRCM_MAX_MODEL_LEN", "") or 0)
+        base = int(os.getenv("BRCM_BASE_MODEL_LEN", "") or 16384)
+    except ValueError:
+        # "32k"·"32,768" 은 읽지 못해 배율 1 -- 말없이 넘기면 토큰을 올렸는데 상한이 그대로인 까닭을 알 수 없다(R999 P3-b).
+        # Unreadable ("32k", "32,768"): factor 1, logged once so a cap that did not grow can be traced.
+        global _SCALE_WARNED
+        if not _SCALE_WARNED:
+            _SCALE_WARNED = True
+            import logging
+            logging.getLogger("brcm_mcp").warning(
+                "BRCM_MAX_MODEL_LEN/BRCM_BASE_MODEL_LEN not an integer (%r/%r): character caps not scaled",
+                os.getenv("BRCM_MAX_MODEL_LEN"), os.getenv("BRCM_BASE_MODEL_LEN"))
+        return 1.0
+    if top <= 0 or base <= 0:
+        return 1.0
+    return min(8.0, max(1.0, top / base))
+
+
+def scaled(value: int) -> int:
+    """A character cap written for the base model length, read for the model length in use (#990, decision A):
+    unset, equal or smaller = the value as is (it only grows, R999 P2-1)."""
+    f = model_scale()
+    if value <= 0 or f == 1.0:
+        return value
+    return int(round(value * f))
+
+
 def _chars(*envs: str, default: int = 2800) -> int:
-    """The first positive integer among the env names, else the default (issues.cap reads the same way)."""
+    """The first positive integer among the env names, else the default (issues.cap reads the same way),
+    scaled by the model length (#990)."""
     for env in envs:
         try:
             value = int(os.getenv(env, "") or 0)
         except ValueError:
             value = 0
         if value > 0:
-            return value
-    return default
+            return scaled(value)
+    return scaled(default)
 
 
 def cap() -> int:
@@ -97,6 +134,16 @@ def logs_topic_request(name: str) -> str:
 NOT_MOUNTED = "이 MCP 에 연결되어 있지 않아 읽지 못함"
 SLOW = "제때 답하지 않아 읽지 못함"
 FAILED = "조회가 실패해 읽지 못함"
+# A question of the gateway's own to vCenter that the gateway did not ask (handover._vcenter_reads_ledger is false, G-1 of
+# #1104 QA r2). Short and without the why (A's review P3-2 on #1113): the reason -- asked, it would stay in vCenter's own
+# memory in place of the list the user saw -- is the gateway's, written in GATEWAY-RULES 1.22, not the user's to read; and a
+# bracket here would nest inside the "괜찮아?" line's "읽지 못한 것: …(…)".
+NOT_ASKED = "이번 답에서는 묻지 않음"
+
+
+class NotAsked(Exception):
+    """Raised by the gateway's call in place of a vCenter question it must not ask now (handover's `_caller`); Asker
+    turns it into NOT_ASKED, so each merged answer says that part was not read -- never that it failed."""
 
 
 def _rows(table: str) -> List[Dict[str, str]]:
@@ -343,6 +390,9 @@ def read_logs(payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     reply = str(payload.get("reply") or "")
     if payload.get("error") or not reply:
         return {"error": f"Logs 조회 실패({payload.get('error') or 'no answer'})"}
+    if (payload.get("used") or {}).get("query") == "period not read":
+        # Its ask-back ("매일 9시부터 18시까지"): nothing was searched, and "알려진 오류 패턴 없음" was concluded from it.
+        return {"error": re.sub(r"^로그\(Logs\)\s*", "", reply.split("\n", 1)[0]).rstrip(".")}
     if re.search(r"객체\(object\)\s*0개", reply):
         # Logs looks the name up in Operations first: not there, it reads nothing.
         return {"error": "Operations 에 그 이름의 객체가 없어 Logs 가 로그를 고르지 못함"}
@@ -377,8 +427,14 @@ def read_logs(payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             advice.append(ln[2:])
         elif not ln.strip():
             section = ""
+    # How the alert and the lines stand to the period asked goes before everything else, whole: at the end of a trimmed alert line it was cut.
+    asked = alert[:max(alert.find("알림(Alert) "), 0)] if alert.startswith(("말한 때 중 ", "물은 기간 ")) else ""
+    alert = alert[len(asked):]
+    # The ones it did not pick get a line of their own: under "Logs 가 고른 알림" they read as picked, and at the end of the alert's line they were cut.
+    others = re.search(r" 그 밖에 지금 진행 중인 알림 \d+건\(심각도 .*?, 시작 \d\d-\d\d \d\d:\d\d\)\.", alert)
+    alert = alert.replace(others[0], "", 1) if others else alert
     # "sampled": the counts below are counts within the lines analysed, so each line that shows one says so.
-    return {"alert": alert, "coverage": scoped_coverage(coverage), "sampled": read_sample(coverage) is not None,
+    return {"alert": alert, "asked": asked.strip(), "beside": others[0].strip() if others else "", "coverage": scoped_coverage(coverage), "sampled": read_sample(coverage) is not None,
             "patterns": patterns, "samples": samples, "unclassified": unclassified, "advice": advice, "reply": reply}
 
 
@@ -458,6 +514,8 @@ def verdict(name: str, connection: bool, state: Dict[str, Any], alarms: Dict[str
             conn_evidence += 1
         elif log_pats:
             seen.append(f"로그 패턴 '{log_pats[0]['pattern']}' {within}{log_pats[0]['count']}건")
+        elif "받은 로그 0줄" in str(logs.get("coverage")):
+            missing.append("로그(받은 로그 0줄 -- 오류 패턴이 없다는 뜻이 아님)")        # nothing received holds no pattern, and says nothing of the host
         elif logs.get("coverage"):
             seen.append("분석한 로그 표본에 알려진 오류 패턴 없음" if within else "로그에 알려진 오류 패턴 없음")
     elif logs.get("error"):
@@ -482,7 +540,11 @@ def verdict(name: str, connection: bool, state: Dict[str, Any], alarms: Dict[str
                      " 기간을 넣어('어제 ...') 다시 물어보거나 이름을 확인.")
     elif log_pats or (ops.get("rows")):
         worst = ops["rows"][0]["alert"] if ops.get("rows") else ""
-        if worst:
+        if worst and (logs.get("error") or "받은 로그 0줄" in str(logs.get("coverage"))) and not log_pats:
+            # Logs that were not read have no "오류 패턴 없음" to set beside the alert.
+            why = "로그는 읽지 못함" if logs.get("error") else "받은 로그 0줄"
+            cause.append(f"Operations 의 가장 심한 알림 '{worst}' 부터 볼 것({why}).")
+        elif worst:
             cause.append(f"Operations 의 가장 심한 알림 '{worst}' 과 로그의 "
                          + (f"'{log_pats[0]['pattern']}'" if log_pats else "오류 패턴 없음") + " 을 함께 볼 것.")
         if logs.get("advice"):
@@ -512,7 +574,8 @@ def _no_parens(text: str) -> str:
 
 def compose(name: str, request: str, mounted: Dict[str, bool], connection: bool, state: Dict[str, Any],
             alarms: Dict[str, Any], ops: Dict[str, Any], logs: Dict[str, Any], topic: Optional[Dict[str, Any]],
-            detail: int = 3, judged: Optional[Tuple[List[str], List[str], List[str]]] = None) -> str:
+            detail: int = 3, judged: Optional[Tuple[List[str], List[str], List[str]]] = None,
+            avi: Optional[Dict[str, Any]] = None) -> str:
     """The reply text at a level of detail: 3 everything, 2 fewer rows, 1 no sample lines and short
     lines, 0 one row per section and the verdict's first sentence.
 
@@ -520,9 +583,14 @@ def compose(name: str, request: str, mounted: Dict[str, bool], connection: bool,
     the level of detail, and build() composes up to eight levels of the same pieces."""
     rows_n = {3: 5, 2: 3, 1: 2, 0: 1}[detail]
     line_n = {3: 160, 2: 120, 1: 90, 0: 60}[detail]
-    out = [f"{name} 원인 분석 -- 질문: {_trim(request, 80)}" if detail >= 1 else f"{name} 원인 분석(vCenter·Operations·Logs)"]
+    out = [f"{name} 원인 분석 -- 질문: {_trim(request, 80)}" if detail >= 1 else
+           f"{name} 원인 분석(vCenter·Operations·Logs" + ("·Avi)" if mounted.get("avi") else ")")]
     if detail >= 1:
-        out.append("vCenter 상태·알람, Operations 알림, Logs 를 한 번에 읽고 합친 답입니다.")
+        out.append("vCenter 상태·알람, Operations 알림, Logs" + (", Avi" if mounted.get("avi") else "")
+                   + " 를 한 번에 읽고 합친 답입니다.")
+
+    if logs.get("asked"):
+        out.append(f"Logs 가 고른 알림: {logs['asked']}")
 
     out += ["", "현재 상태(vCenter)"]
     if not mounted.get("vcenter"):
@@ -570,6 +638,8 @@ def compose(name: str, request: str, mounted: Dict[str, bool], connection: bool,
     elif "patterns" in logs:
         if logs.get("alert") and detail >= 1:
             out.append(f"- {_trim(logs['alert'], line_n + 60)}")
+            if logs.get("beside"):
+                out.append(f"- {logs['beside']}")
         if logs.get("coverage"):
             out.append("- " + _trim(logs["coverage"] if detail >= 2 else "로그(Logs) " + _after_window(logs["coverage"]),
                                     line_n + 40))
@@ -586,7 +656,8 @@ def compose(name: str, request: str, mounted: Dict[str, bool], connection: bool,
             for u in (logs.get("unclassified") or [])[: rows_n - 1]:
                 out.append(f"  - 미분류 {within}{u['count']}건: {_trim(u['line'], line_n)}")
         if not logs["patterns"] and not logs.get("unclassified"):
-            out.append("  - 분석한 줄에는 알려진 오류 패턴 없음." if within else "  - 알려진 오류 패턴 없음.")
+            out.append("  - 받은 로그가 없어 오류 패턴을 판단하지 못함." if "받은 로그 0줄" in str(logs.get("coverage")) else
+                       "  - 분석한 줄에는 알려진 오류 패턴 없음." if within else "  - 알려진 오류 패턴 없음.")
     else:
         out.append(f"- {logs.get('error', FAILED)}.")
     if topic is not None and mounted.get("logs"):
@@ -613,7 +684,13 @@ def compose(name: str, request: str, mounted: Dict[str, bool], connection: bool,
         else:
             out.append(f"- hostd/vpxa 로그: {topic.get('error', FAILED)}.")
 
+    out += _avi_lines(mounted, avi, rows_n)
     seen, cause, missing = judged if judged is not None else verdict(name, connection, state, alarms, ops, logs, topic)
+    if mounted.get("avi") and (avi or {}).get("bad"):
+        # Avi's own failures are evidence read, not a guess: said beside the verdict, after the three products' causes.
+        cause = list(cause) + [f"Avi: {b.lstrip('✖ ')}" for b in avi["bad"][:2]]
+    if mounted.get("avi") and "error" in (avi or {"error": 1}):
+        missing = list(missing) + ["Avi"]
     out += ["", "종합 판단"]
     if seen and detail >= 1:
         out.append("- 확인한 것: " + "; ".join(seen[: rows_n + 1]) + ".")
@@ -622,6 +699,80 @@ def compose(name: str, request: str, mounted: Dict[str, bool], connection: bool,
     if missing:
         out.append("- 확인하지 못한 것: " + "; ".join(missing) + ".")
     return "\n".join(out)
+
+
+# Avi in a cause analysis, only where avi_query is mounted (admin 12-06 21:11). The name is first asked as a service
+# (avi_mcp.check.service_check: its engines, hosts, pool servers, alerts); a name Avi has no service of is looked for
+# among the summary's problem objects -- a VS, a pool, an engine of that name, or an engine on that host.
+AVI_CHECK_REQUEST = "{name} 점검"
+
+
+def _names(name: str, text: str) -> bool:
+    """The name as a whole token of the text ("esx1" is not in "esx10.lab"; "esx10" and "esx10.lab.local" are in
+    "esx10.lab") -- review R931-1 P1-2: a substring gave esx1 the cause of esx10's engine."""
+    # An address is no FQDN: its "10" is in every other address and in "최근 10일".
+    address = re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", name or "")
+    if address:
+        return bool(re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(name)}(?![A-Za-z0-9_-]|\.\d)", text or ""))
+    for key in dict.fromkeys([name, name.split(".")[0]]):
+        if key and re.search(rf"(?<![A-Za-z0-9_-]){re.escape(key)}(?![A-Za-z0-9_-])", text or "", re.I):
+            return True
+    return False
+
+
+def _checked_names(reply: str) -> List[str]:
+    """The services Avi's check answer lists: the first cell of the rows of its VS table only -- the table whose header is
+    "| 가상 서비스 | 상태 |" (the engine table also starts with 가상 서비스; a pool's name is no service, R931-2 P3-B)."""
+    out, inside = [], False
+    for line in (reply or "").splitlines():
+        if not line.startswith("|"):
+            inside = False
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if cells[:2] == ["가상 서비스", "상태"]:
+            inside = True
+        elif inside and cells and not cells[0].startswith("---"):
+            out.append(cells[0])
+    return out
+
+
+async def read_avi(name: str, ask: "Asker") -> Dict[str, Any]:
+    """{"lines": [...], "bad": [...]} for the section, {"none": True} when Avi has nothing about the name, or {"error"}."""
+    got, why = await ask("avi_check", "avi_query", {"request": AVI_CHECK_REQUEST.format(name=name), "name": name})
+    if why:
+        return {"error": f"Avi 가 {why}"}
+    # Avi matches the name as a part ("app" finds app-vs): its check counts only when a service of exactly that name is in
+    # it (review R931-1 P1-2).
+    if (isinstance(got, dict) and got.get("kind") == "check" and got.get("found")
+            and any(n.lower() == name.lower() for n in _checked_names(str(got.get("reply") or "")))):
+        verdict = [str(v) for v in got.get("verdict") or []]
+        head = str(got.get("reply") or "").split("\n", 1)[0]
+        return {"lines": [head] + verdict, "bad": [v for v in verdict if v.startswith("✖")]}
+    got, why = await ask("avi_summary", "avi_query", {"request": "Avi 상태 요약해줘"})
+    if why:
+        return {"error": f"Avi 가 {why}"}
+    if not isinstance(got, dict) or got.get("kind") != "summary":
+        return {"error": "Avi 가 요약을 돌려주지 않음"}
+    mine = [r for r in got.get("problems") or [] if isinstance(r, dict)
+            and (str(r.get("name", "")).lower() == name.lower() or _names(name, str(r.get("why", ""))))]
+    if not mine:
+        return {"none": True, "complete": bool(got.get("complete"))}
+    lines = [f"✖ {r.get('kind')} {r.get('name')}: {r.get('state')}" + (f" ({r.get('why')})" if r.get("why") else "") for r in mine]
+    return {"lines": lines, "bad": lines}
+
+
+def _avi_lines(mounted: Dict[str, bool], avi: Optional[Dict[str, Any]], rows_n: int) -> List[str]:
+    if not mounted.get("avi"):
+        return []
+    out = ["", "Avi 로드 밸런서"]
+    avi = avi or {"error": FAILED}
+    if "lines" in avi:
+        out += [f"- {line}" for line in avi["lines"][: rows_n + 1]]
+    elif avi.get("none"):
+        out.append("- 이 대상과 관련된 Avi 문제 객체 없음" + ("" if avi.get("complete") else "(일부 목록을 읽지 못함)") + ".")
+    else:
+        out.append(f"- {avi.get('error', FAILED)}.")
+    return out
 
 
 def followups(name: str, connection: bool) -> List[str]:
@@ -633,7 +784,7 @@ def followups(name: str, connection: bool) -> List[str]:
 
 def build(name: str, request: str, mounted: Dict[str, bool], connection: bool, state: Dict[str, Any],
           alarms: Dict[str, Any], ops: Dict[str, Any], logs: Dict[str, Any], topic: Optional[Dict[str, Any]],
-          read: Dict[str, str], limit: Optional[int] = None) -> Dict[str, Any]:
+          read: Dict[str, str], limit: Optional[int] = None, avi: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """The payload the model gets, within the cap: the fullest level of detail that fits, the
     follow-ups dropped before the verdict."""
     limit = limit or cap()
@@ -643,7 +794,7 @@ def build(name: str, request: str, mounted: Dict[str, bool], connection: bool, s
             "used": {"source": "gateway-incident", "read": read}}
     judged = verdict(name, connection, state, alarms, ops, logs, topic)
     # The fullest level of detail that fits; past every size, the smallest (its reply still answers).
-    replies = (compose(name, request, mounted, connection, state, alarms, ops, logs, topic, detail, judged=judged)
+    replies = (compose(name, request, mounted, connection, state, alarms, ops, logs, topic, detail, judged=judged, avi=avi)
                for detail in (3, 2, 1, 0))
     out = fullest_fitting(base, replies, followups(name, connection), limit)
     # The host's log patterns on a time axis (first~last) when it fits with the verdict, else as a chip
@@ -691,6 +842,10 @@ class Asker:
         except asyncio.TimeoutError:
             self.read[key] = "timeout"
             return None, SLOW
+        except NotAsked:
+            # Not a failure: the question was held back on purpose; "skipped" as vmotionsum's vCenter lane says it.
+            self.read[key] = "skipped"
+            return None, NOT_ASKED
         except Exception:  # noqa: BLE001 - said in the section, never a crash
             self.read[key] = "failed"
             return None, FAILED
@@ -744,10 +899,12 @@ async def run(name: str, request: str, mounted: Dict[str, bool], call: Call, ale
         kb_followup = got.get("kb_followup") if isinstance(got, dict) else None
         # ... or the Logs answer's own alert line, when there is one.
         connection = connection or bool(_CONN_ALERT.search(str(logs.get("alert") or "")))
-        if connection:
+        # A period asked back is not read by the agents' lines either: the last day's stood under "로그를 조회하지 않았음" as "이 기간 로그".
+        if connection and not (isinstance(got, dict) and (got.get("used") or {}).get("query") == "period not read"):
             got, why = await ask("logs_topic", "logs_query", {"request": logs_topic_request(name), "name": name})
             topic = read_logs(got) if not why else {"error": f"Logs 가 {why}"}
-    out = build(name, request, mounted, connection, state, alarms, ops, logs, topic, ask.read, limit)
+    avi = await read_avi(name, ask) if mounted.get("avi") else None
+    out = build(name, request, mounted, connection, state, alarms, ops, logs, topic, ask.read, limit, avi=avi)
     if kb_followup:
         out["kb_followup"] = kb_followup
     return out

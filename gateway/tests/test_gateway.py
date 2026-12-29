@@ -8,6 +8,7 @@ import asyncio
 import json
 import re
 import os
+import pathlib
 import socket
 import subprocess
 import sys
@@ -20,7 +21,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 SERVERS = os.path.join(ROOT, "servers")
 import _checkout  # noqa: E402,F401 - this checkout's sources first (#659 G-33)
+from _caches import forget_tool_caches  # noqa: E402 - fastmcp's tool caches kept every lab built (#1118)
 from _checkout import child_env  # noqa: E402
+from _clock import still  # noqa: E402 - the clock out of two answers compared
 
 BASE_ENV = {
     "VC_HOST": "vc.lab.test", "VC_USER": "u", "VC_PASSWORD": "p",
@@ -46,10 +49,29 @@ def _logs_installed():
         return False
 
 
+def _ni_installed():
+    # A public snapshot may carry no ni-mcp, and an appliance built from it runs this file before it serves.
+    try:
+        import ni_mcp  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def _vdefend_installed():
+    # Not in the public snapshot either (1.1 ships avi and ni).
+    try:
+        import vdefend_mcp  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
 class EnvCase(unittest.TestCase):
     """Give each test a clean environment holding only what it sets."""
 
     def setUp(self):
+        forget_tool_caches()  # these tests build_all()/compose() a whole gateway each (#1118, _caches.py)
         self._saved = {k: os.environ.get(k) for k in GATEWAY_KEYS}
         for key in GATEWAY_KEYS:
             os.environ.pop(key, None)
@@ -65,6 +87,9 @@ class EnvCase(unittest.TestCase):
 
 def tool_names(mcp):
     from fastmcp import Client
+    # Most tests here build their own small gateway inline and then ask it through these two helpers; emptying the
+    # caches here lets every gateway built before this one go (#1118, _caches.py). `mcp` keeps its own adapters.
+    forget_tool_caches()
 
     async def _list():
         async with Client(mcp) as client:
@@ -74,6 +99,10 @@ def tool_names(mcp):
 
 def call_tool(mcp, name, args):
     from fastmcp import Client
+    from brcm_mcp import language
+    # One call, no turn before it: the answer-language memory (language.py) must not carry over from another test.
+    language._last.update(lang="ko", at=0.0)
+    forget_tool_caches()  # as in tool_names: the gateways built before this one go (#1118)
 
     async def _call():
         async with Client(mcp) as client:
@@ -233,8 +262,8 @@ class TestOneHttpEndpoint(EnvCase):
         cls.proc = subprocess.Popen(
             [sys.executable, "-m", "brcm_mcp.server", "--log-level", "WARNING"],
             env=child_env(env), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        deadline = time.time() + 60
-        while time.time() < deadline:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
             try:
                 urllib.request.urlopen(f"http://127.0.0.1:{cls.port}/healthz", timeout=1)
                 return
@@ -560,12 +589,12 @@ class TestAlertLogsGoToIncident(unittest.TestCase):
         import test_issues as TIS
         plain = TIS.Lab()
         plain.ask("ops_query", "진행 중 알림 보여줘")
-        want = [plain.ask("ops_query", "나머지 보여줘")["reply"] for _ in range(2)]
+        want = [still(plain.ask("ops_query", "나머지 보여줘")["reply"]) for _ in range(2)]
         for tool in ("ops_query", "logs_query"):        # logs_query: moved to the product that answered last, as "나머지" is
             with self.subTest(tool=tool):
                 said = TIS.Lab()
                 said.ask("ops_query", "진행 중 알림 보여줘")
-                self.assertEqual([said.ask(tool, "알림 나머지 보여줘")["reply"] for _ in range(2)], want)
+                self.assertEqual([still(said.ask(tool, "알림 나머지 보여줘")["reply"]) for _ in range(2)], want)
                 self.assertEqual([c[1] for c in said.calls[-2:]], ["나머지 보여줘", "나머지 보여줘"])
         # A list shown whole has nothing to continue (R760r2-2): four hosts, a one-page alarm table -- as said, as on main.
         from brcm_mcp.handover import offers_more
@@ -599,9 +628,14 @@ class TestAlertLogsGoToIncident(unittest.TestCase):
             lab.ask("ops_query", q)
         self.assertEqual(lab.calls[-1][1], "알림 나머지 보여줘")
         # Through the products, "VM next" and "알림 continue" are the next page, not no_match (R760r3-1).
+        # The two answers are compared whole, and Operations' alert pages carry a gantt whose title and red line read
+        # the chart clock (HH:MM): a minute that turned between them failed this in CI (01:12 vs 01:13). The clock
+        # is pinned to one reading per pair rather than masked, so a page that differs in its alert times still fails.
+        from unittest import mock as _mock
+        from brcm_mcp import charts as _charts
         for tool, first, q in (("vcenter_query", "VM 목록 보여줘", "VM next"), ("vcenter_query", "VM 목록 보여줘", "VM 더"),
                                ("ops_query", "진행 중 알림 보여줘", "알림 continue")):
-            with self.subTest(q=q):
+            with self.subTest(q=q), _mock.patch.object(_charts, "now", return_value=_charts.now()):
                 answers = []
                 for said in (q, "나머지 보여줘"):          # one after the other: Operations' page memory is one per process
                     lab = TIS.Lab()
@@ -781,7 +815,10 @@ class TestVsan(EnvCase):
             with self.subTest(q=q):
                 self.assertEqual(pre_route("ops_query", q, {}, None, mounted),
                                  [("vcenter_query", "vsan pre-check")])
-        self.assertEqual(pre_route("ops_query", "유지보수 모드인 호스트 목록", {}, None, mounted), [])
+        # No pre-check: the hosts in that mode now, vCenter's list. "[]" here until 12-28 said only that (b36a3bf8, 10-15) -- and
+        # Operations' answer to it was a miss the model read out as "none" (158).
+        for q in ("유지보수 모드인 호스트 목록", "maintenance mode hosts list"):
+            self.assertEqual(pre_route("ops_query", q, {}, None, mounted), [("vcenter_query", "host list")])
         for q in ("esx08 유지보수 모드 소요 시간", "esx08 유지보수 모드로 넣으면 데이터 얼마나 옮겨?",
                   "esx08 유지보수 모드 vSAN 영향", "show esx08 maintenance mode data to move",
                   "esx08 vCenter 유지보수 사전 점검", "vCenter Data Migration Pre-check esx08 유지보수",
@@ -799,7 +836,7 @@ class TestVsan(EnvCase):
                   "유지보수 모드 소요 시간 단축 방법", "유지보수 모드 시 VM vMotion 소요 시간",
                   "esx08 유지보수 모드 해제 후 재동기화 소요 시간", "NSX Manager maintenance mode impact",
                   "how to enter maintenance mode on esx08", "vCenter 패치 유지보수 영향",
-                  "유지보수 모드에서 나오는 데 얼마나 걸려", "maintenance mode hosts list",
+                  "유지보수 모드에서 나오는 데 얼마나 걸려",
                   "esx08 유지보수 모드 resync 끝났어?", "유지보수 모드 vSAN 재동기화 진행 상황",
                   "유지보수 후 resync 남은 데이터", "유지보수 모드 호스트 재동기화 상태",
                   "esx08 유지보수 모드 끝나고 나오면 resync 얼마나 걸려?", "유지보수 모드 호스트 괜찮아?",
@@ -970,9 +1007,10 @@ class TestVsan(EnvCase):
             # Comments do not install, test or import anything.
             return "\n".join(re.sub(r"(^|\s)#.*$", "", line) for line in m.group(1).splitlines())
         install, tests, check = body("pip_install"), body("run_tests"), body("check_venv")
-        imports = re.search(r'-c "import ([^"]+)"', check)
-        self.assertIsNotNone(imports, "check_venv imports the packages")
-        imported = {m.strip() for m in imports.group(1).split(",")}
+        # check_venv builds its import list ("mods") from the core packages and the optional products the tree
+        # holds (the public release ships a subset, #916): every package name written in its body counts.
+        self.assertRegex(check, r'-c "import \$mods"', "check_venv imports the packages")
+        imported = set(re.findall(r"\b([a-z]+_mcp(?:\.[a-z]+)?)\b", check))
         for product in products:
             src = os.path.join(root, "servers", product, "src")
             modules = [d for d in os.listdir(src) if os.path.isfile(os.path.join(src, d, "__init__.py"))]
@@ -1084,11 +1122,11 @@ class TestPlainReply(unittest.TestCase):
 
         @m.tool(name="ops_query")
         async def ops_query(request: str) -> dict:
-            if request == "table":
+            if request == "표":
                 return {"ok": True, "headline": "VM 3개", "rows": [{"이름": "a"}]}
-            if request == "fail":
+            if request == "실패":
                 return {"error": "no_match", "suggested_reply": "모르는 질문입니다(no route)."}
-            if request == "redirect":
+            if request == "넘김":
                 return {"ok": True, "redirect": "other_tool", "suggested_reply": "x", "note": "call vcenter_query"}
             if request == "kb":
                 return dict(self.KB)
@@ -1100,12 +1138,12 @@ class TestPlainReply(unittest.TestCase):
     def test_a_reply_is_sent_as_its_text(self):
         text = call_tool(self.server(), "ops_query", {"request": "q"})
         self.assertEqual(text, "VCF 플릿(Fleet) 버전입니다.\n\n| 도메인 |\n|---|\n\n이어서 물어볼 만한 것:\n- 용량 예측은?")
-        self.assertEqual(call_tool(self.server(), "ops_query", {"request": "fail"}), "모르는 질문입니다(no route).")
+        self.assertEqual(call_tool(self.server(), "ops_query", {"request": "실패"}), "모르는 질문입니다(no route).")
 
     def test_tables_and_hand_over_notes_stay_json_and_no_tool_needs_structured_output(self):
         from fastmcp import Client
-        self.assertIn('"headline"', call_tool(self.server(), "ops_query", {"request": "table"}))
-        self.assertIn('"redirect"', call_tool(self.server(), "ops_query", {"request": "redirect"}))
+        self.assertIn('"headline"', call_tool(self.server(), "ops_query", {"request": "표"}))
+        self.assertIn('"redirect"', call_tool(self.server(), "ops_query", {"request": "넘김"}))
 
         async def schemas():
             async with Client(self.server()) as c:
@@ -1121,7 +1159,8 @@ class TestPlainReply(unittest.TestCase):
     def raw_result(self, request, raw=False):
         from unittest import mock
         from fastmcp import Client
-        from brcm_mcp import plain
+        from brcm_mcp import plain, language
+        language._last.update(lang="ko", at=0.0)       # no turn before this call (review round 3 on #874)
 
         async def _call():
             async with Client(self.server()) as c:
@@ -1142,7 +1181,7 @@ class TestPlainReply(unittest.TestCase):
         self.assertIn("가상 머신 스냅샷을 통합", text)
         self.assertEqual(json.loads(text), self.KB)
         # Hand-over notes stay JSON the model reads as instructions, now without structuredContent too.
-        note = self.raw_result("redirect")
+        note = self.raw_result("넘김")
         self.assertIsNone(note.structured_content)
         self.assertEqual(json.loads(note.content[0].text)["redirect"], "other_tool")
         # Test clients (X-BRCM-Raw) still get the structured result.
@@ -1155,7 +1194,7 @@ class TestPlainReply(unittest.TestCase):
         with mock.patch.object(plain, "wants_raw", lambda: True):
             self.assertIn('"reply"', call_tool(self.server(), "ops_query", {"request": "q"}))
         with self.assertLogs("brcm_mcp.plain", "WARNING") as logs:
-            call_tool(self.server(), "ops_query", {"request": "fail"})
+            call_tool(self.server(), "ops_query", {"request": "실패"})
         self.assertIn("CALL ops_query -> error: no_match", logs.output[0])
 
     def test_the_gateway_uses_it(self):
@@ -1938,6 +1977,12 @@ class TestRoutingFunctions(unittest.TestCase):
             ("ops_query", "클러스터 목록 보여줘", None, [("vcenter_query", "cluster list")]),
             ("ops_query", "클러스터 현황 알려줘", None, [("vcenter_query", "cluster list")]),
             ("ops_query", "클러스터별 용량 남은 기간은?", None, []),
+            # #953 C-06: the hosts' list and state asked of NSX are vCenter's. Operations keeps its list, not a state: it has none (158, 12-28).
+            ("nsx_query", "ESXi 호스트 목록이랑 연결 상태 보여줘", None, [("vcenter_query", "host list")]),
+            ("ops_query", "ESXi 호스트 목록이랑 연결 상태 보여줘", None, [("vcenter_query", "host list")]),
+            ("ops_query", "호스트 목록 보여줘", None, []),
+            ("vcenter_query", "ESXi 호스트 목록이랑 연결 상태 보여줘", None, []),
+            ("nsx_query", "NSX 호스트 목록 보여줘", None, []),
             # 159 (11-05): "seg-test 와 연결된 VM 보여줘" -- the VMs on a segment are vCenter's (its port group of that
             # name), whichever of NSX's or Operations' tools the model picked; not the other things VMs hang on.
             ("nsx_query", "seg-test 와 연결된 VM 보여줘", None, [("vcenter_query", "segment vms")]),
@@ -2208,8 +2253,7 @@ class TestRoutingFunctions(unittest.TestCase):
     def test_a_question_about_the_alerts_themselves_is_not_an_alert_cause(self):
         # R678-1: "VKS 알림이 왜 안 와?" went to logs_incident and was answered "조건에 맞는 알림 1건" -- the opposite of what
         # was asked. An alert that does not arrive, is missing, is mailed or set up, or comes too often is Operations' alert
-        # definitions and notifications, not a fault to analyse. The 심각 rung keeps main's hole ("심각 알림 왜 안 와"): closing it
-        # there also took mailed alerts and faults after the alert away from logs_incident (R678r3-1), so it is #657 L-04b.
+        # definitions and notifications, not a fault to analyse. The 심각 rung follows the same rule since #850 L-04b.
         # R678-2: a count, documents and a Kubernetes Warning event stay where they were too.
         from brcm_mcp.handover import pre_route
         for source in ("ops_query", "vcenter_query", "nsx_query"):
@@ -2229,14 +2273,13 @@ class TestRoutingFunctions(unittest.TestCase):
 
     @unittest.skipUnless(_logs_installed(), "logs_mcp not installed")
     def test_a_critical_alert_cause_that_main_sent_to_logs_incident_still_goes(self):
-        # R678r2-2: round 2 put the alerts-themselves words on the 심각 rung too, and three causes main sent to logs_incident
-        # stayed with ops_query, whose VKS answer is "not supported here" -- L-04's second call again. Only a delivery word
-        # takes a 심각 sentence out ("심각 알림 왜 안 와", R678-1); a setting change, a flood and "응답 없음" are causes.
+        # R678r2-2: a fault cause said with 심각 still goes to logs_incident ("응답 없음", a fault not going away, a count as the
+        # alert's condition). #850 L-04b (admin decision 11-21) moved the questions about the alerts themselves out of the 심각
+        # rung -- see test_a_question_about_the_critical_alerts_themselves_is_operations.
         from brcm_mcp.handover import pre_route
         for source in ("ops_query", "vcenter_query", "nsx_query"):
-            for q in ("알림 설정 변경 후 Supervisor 심각 알림 원인", "Supervisor 심각 알림이 많이 오는 원인",
-                      "Supervisor 심각 알림 응답 없음 원인", "Supervisor 심각 알림 해결이 안 돼 원인",
-                      "Supervisor 심각 알림 개수 많은 원인", "Supervisor 심각 알림 사라진 이유",
+            for q in ("Supervisor 심각 알림 응답 없음 원인", "Supervisor 심각 알림 해결이 안 돼 원인",
+                      "설정 변경 후 Supervisor 심각 알림 원인",
                       # 없 as an alert name that says the fault, at any severity ("응답 없음", "노드 없음").
                       "Supervisor 알림 응답 없음 원인", "VKS 노드 없음 알림 원인",
                       # R678r2-5: a count said as the alert's condition.
@@ -2244,16 +2287,63 @@ class TestRoutingFunctions(unittest.TestCase):
                 with self.subTest(source=source, q=q):
                     self.assertEqual(pre_route(source, q, {"request": q}, None, self.MOUNTED),
                                      [("logs_incident", "kubernetes alert cause")])
-            # R678r3-1: the 심각 rung is main's -- an alert that arrived, a fault after it, and (main's known limit, L-04b)
-            # an alert that does not arrive all go to logs_incident.
+            # R678r3-1: an alert that arrived and a fault after it still go to logs_incident.
             for q in ("Supervisor 심각 알림 메일 받았는데 원인이 뭐야", "Supervisor 심각 알림 webhook 으로 들어왔는데 원인",
                       "Supervisor 심각 알림 후 파드가 안 뜨는 원인", "Supervisor 심각 alert 후 pods not coming up 원인",
-                      "Supervisor 심각 알림 왜 안 와"):
+                      "Supervisor 심각 알림 왔는데 파드가 계속 안 떠 원인", "VKS 알림 뜬 뒤 노드가 안 올라오는 원인",
+                      "Supervisor 심각 알림 메일 왔어 원인 찾아줘", "VKS 심각 알림 디스크 많이 찬 원인",
+                      # R906-1: a subject or a fault after the alert word is the fault's, whatever judgement word follows.
+                      "VKS 심각 알림 메모리 많이 쓰는 원인", "VKS 심각 알림 etcd 리더 자주 바뀌는 원인",
+                      "VKS 심각 알림 네트워크 설정 오류 원인", "Supervisor 심각 알림 방화벽 규칙 차단 원인",
+                      "VKS 심각 알림 control plane 안 뜨는 원인", "Supervisor 심각 알림 harbor 안 떠 원인",
+                      "Supervisor 심각 알림 설정은 안 바꿨는데 왜 떠", "VKS 심각 알림 임계값 넘은 디스크 원인",
+                      "Supervisor 심각 알림 임계값 초과 원인", "Supervisor 심각 알림 사라진 뒤 다시 뜬 원인",
+                      # R906-2: an alert that does not clear is the fault going on.
+                      "VKS 심각 알림이 사라지지 않는 원인", "Supervisor 심각 알림이 계속 떠 있는 원인",
+                      "Supervisor critical alert, control plane not coming up why",
+                      # R906r2: a Kubernetes word after the alert word is the judgement's subject; a bare 반복.
+                      "VKS 심각 알림 tkg 안 떠 원인", "Supervisor 심각 알림 쿠버네티스 안 뜨는 원인", "Supervisor 심각 알림 계속 떠 원인",
+                      "Supervisor 심각 알림 패치 후 반복 원인", "Supervisor 심각 알림 받았는데 안 와 원인 뭐야"):
                 with self.subTest(source=source, q=q):
                     self.assertEqual(pre_route(source, q, {"request": q}, None, self.MOUNTED),
                                      [("logs_incident", "kubernetes alert cause")])
             self.assertEqual(pre_route(source, "VKS 알림 개수가 부족 원인", {"request": "VKS 알림 개수가 부족 원인"}, None,
                                        self.MOUNTED), [])
+
+    @unittest.skipUnless(_logs_installed(), "logs_mcp not installed")
+    def test_a_question_about_the_critical_alerts_themselves_is_operations(self):
+        # #850 L-04b, admin decision 11-21: a question about the alerts themselves -- a flood, an absence or a delivery
+        # failure, their settings -- is Operations' at every severity; the 심각 rung sent these to logs_incident on main while
+        # the same sentence without 심각 stayed. The 10-character window also lost an absence said further on.
+        from brcm_mcp.handover import pre_route
+        for source in ("ops_query", "vcenter_query", "nsx_query"):
+            for q in ("Supervisor 심각 알림이 많이 오는 원인", "Supervisor 심각 알림 개수 많은 원인", "Supervisor 심각 알림 사라진 이유",
+                      "알림 설정 변경 후 Supervisor 심각 알림 원인", "Supervisor 심각 알림 왜 안 와",
+                      "Supervisor 심각 알림 메일이 왜 안 와", "Supervisor 심각 알림 메일 발송 실패 원인",
+                      "Supervisor 심각 알림 임계값 원인", "Supervisor critical alerts too many why",
+                      "Supervisor 알림이 지난주부터 갑자기 계속 안 오는 이유", "VKS 심각 알림이 어제부터 하나도 안 들어오는 이유",
+                      "Supervisor 알림이 너무 자주 오는 원인", "Supervisor 알림 폭주 원인", "VKS 알림이 계속 울리는 이유",
+                      # R906 P3: other endings and words of the same questions.
+                      "Supervisor 심각 알림을 받지 못한 이유", "Supervisor 심각 알림 못 받은 이유", "Supervisor 심각 알림 누락 원인",
+                      "Supervisor 심각 알림 중복으로 와 원인", "VKS 심각 알림 급증 원인", "Supervisor 심각 알림 메일 안 감 원인",
+                      "VKS 심각 alerts not being sent why", "Supervisor critical alerts stopped why",
+                      "Supervisor 심각 알림이 패치 뒤로 안 와 원인",
+                      # R906r2-2: polite endings (form 3).
+                      "Supervisor 심각 알림이 안 와요 이유 알려주세요", "Supervisor 심각 알림이 너무 많이 와요 원인이 뭘까요",
+                      "Supervisor 심각 알림 왜 안 오나요", "VKS 심각 알림이 안 들어와요 왜", "VKS 심각 알림이 계속 울려요 원인",
+                      "Supervisor 심각 알림이 안 뜨네 왜", "Supervisor 심각 알림 안 오는 이유는", "Supervisor 심각 알림 켜놨는데 왜 안 와"):
+                with self.subTest(source=source, q=q):
+                    self.assertEqual(pre_route(source, q, {"request": q}, None, self.MOUNTED), [])
+
+    @unittest.skipUnless(_logs_installed(), "logs_mcp not installed")
+    def test_main_keeps_its_answer_for_the_other_severities(self):
+        # R906-P1b: the first try's block list sent these alert-delivery questions to logs_incident; main keeps them.
+        from brcm_mcp.handover import pre_route
+        for q in ("VKS 알림 켜놨는데 왜 안 와", "Supervisor 알림 등록했는데 안 오는 이유", "VKS 알림이 업그레이드 후 안 와 원인",
+                  "Supervisor 알림 메일이 업그레이드 뒤 안 와 원인", "Supervisor 알림이 노드 다운인데 안 와 이유",
+                  "VKS alert for pods not firing why", "Supervisor 알림 뜬금없이 계속 와 원인"):
+            with self.subTest(q=q):
+                self.assertEqual(pre_route("ops_query", q, {"request": q}, None, self.MOUNTED), [])
 
     @unittest.skipUnless(_logs_installed(), "logs_mcp not installed")
     def test_an_alert_not_arriving_said_with_경고_or_in_english_is_not_an_alert_cause(self):
@@ -2447,6 +2537,70 @@ class TestRoutingFunctions(unittest.TestCase):
         levels = [r.levelno for r in logs.records]
         self.assertEqual(levels, [logging.WARNING, logging.DEBUG, logging.DEBUG])
 
+    @staticmethod
+    def guarded_fallback_cases():
+        # (the package to block, a call of the helper(s), what comes back without the package) for every
+        # helper backends reads through a protected import. A method of its own, not a local of the test
+        # that runs the cases: test_every_guarded_product_helper_has_a_fallback_case reads the same list
+        # and compares it with the helpers it finds in the source, so a helper cannot come in with no
+        # case (BACKLOG #105 -- ten had). The helper a case covers is the backends attribute its lambda
+        # names; keep the call a plain `backends.<helper>(...)`.
+        from brcm_mcp import backends
+        return [
+            ("logs_mcp", lambda: backends.logs_object_name("esx08 장애 원인"), ""),
+            ("logs_mcp", lambda: backends.logs_kb_patterns(), ()),
+            ("logs_mcp", lambda: backends.logs_searched_phrases('"NFS datastore" 들어간 로그'), ()),
+            ("logs_mcp", lambda: backends.logs_topic_label("GPU 로그"), ""),
+            # admin re-QA on #503 (503-3): the fourteenth symbol had no case here.
+            ("logs_mcp", lambda: backends.logs_pod_states("CrashLoopBackOff 원인 로그"), ()),
+            ("logs_mcp", lambda: backends.logs_asks_export("Logs 에서 로그 export 하는 법"), False),
+            # True: with no way to read a period every sentence is a value question -- the document route is off (R782r3-1).
+            ("logs_mcp", lambda: backends.logs_reads_period("새벽 3시 로그 수집 방법"), True),
+            ("logs_mcp", lambda: backends.logs_period_how("어제 9시부터 2시간 오류 로그 보여줘"), ""),
+            ("product_mcp", lambda: (backends.ops_alert_topics(), backends.ops_detail_topics()), (((), ()), ())),
+            ("product_mcp", lambda: backends.ops_capacity_words(), ((), (), None)),
+            ("product_mcp", lambda: backends.ops_asks_packet_drop("sc-fill01 VM 에서 패킷드롭이 있는지 확인해 봐."), False),
+            ("vcenter_mcp", lambda: backends.vcenter_pnic_drop_window("esx10 NIC 패킷 드롭"), ""),
+            ("vcenter_mcp", lambda: backends.vcenter_pnic_drop_minutes("최근 7일 esx10 물리 NIC 드롭"), 0),
+            ("product_mcp", lambda: backends.ops_drop_period_minutes("최근 7일 esx10 물리 NIC 드롭"), 0),
+            ("product_mcp", lambda: backends.ops_topic("어젯밤 esx08 끊긴 원인"), ""),
+            ("product_mcp", lambda: backends.ops_words_out("어젯밤 esx08 끊긴 원인", "disconnect"), ("어젯밤 esx08 끊긴 원인", 0)),
+            ("product_mcp", lambda: backends.ops_period("어젯밤 esx08 끊긴 원인", 1766383200000), None),
+            ("product_mcp", lambda: backends.ops_uptime_named("esx08 업타임"), ""),
+            ("product_mcp", lambda: backends.ops_reads_the_words("어젯밤 esx08 끊긴 원인", ["어젯밤"], 1766383200000), False),
+            ("vcenter_mcp", lambda: backends.vcenter_asks_space_users("왜 공간이 부족해?"), False),
+            ("vcenter_mcp", lambda: backends.vcenter_order_refused("유휴 VM 다 지워줘"), ""),
+            ("vcenter_mcp", lambda: backends.vcenter_sweep_key("VMware Tools 버전 현황"), ""),
+            ("vcenter_mcp", lambda: backends.host_connection_hint("esx11 연결 끊김 해결 방법", "esx11"), ""),
+            ("vcenter_mcp", lambda: backends.vcenter_alert_symptom("TRUSTED_ROOTS 인증서 만료 alarm 이 떠"), False),
+            ("vcenter_mcp", lambda: backends.vcenter_asks_vks_certs("VKS 인증서 만료일 조회해줘"), False),
+            ("vcenter_mcp", lambda: backends.vcenter_ip_owner("192.168.201.8 업타임"), ""),
+            ("nsx_mcp", lambda: backends.nsx_sweep_key("LB 구성 보여줘"), ""),
+            # Without nsx_mcp NSX's slot of the ledger's follow column is never written (#1025, the NSX part).
+            ("nsx_mcp", lambda: backends.nsx_turn_context(), (None, "", {})),
+            # BACKLOG #105 (2026-12-19): ten guarded helpers had come in with no case here -- a green suite said
+            # nothing about what they return, or whether the operator is told, when their product is missing.
+            # The defaults are the ones backends.py passes to _guarded today, read from the source.
+            ("vcenter_mcp", lambda: backends.vcenter_support_bundle("vCenter 지원 번들 어디서 받아?"), False),
+            ("nsx_mcp", lambda: backends.nsx_asks_vm_pair("sc-fill01 VM 과 sc-mig01 VM 통신에 문제가 있는지 확인해봐"), False),
+            ("avi_mcp", lambda: backends.avi_asks_check("VIP 10.0.0.10 접속이 안 돼"), False),
+            ("vcenter_mcp", lambda: backends.asks_for_solution("해결 방법 알려줘"), False),
+            ("vcenter_mcp", lambda: backends.vcenter_reads_rest("VM 나머지 보여줘"), False),
+            # (None, None): the box is then given to neither product, and vCenter answers from its own memory.
+            ("vcenter_mcp", lambda: backends.turn_context(), (None, None)),
+            ("product_mcp", lambda: backends.ops_kind_words(), ()),
+            ("nsx_mcp", lambda: backends.nsx_asks_backup_setting("NSX 백업 설정 보여줘"), False),
+            ("nsx_mcp", lambda: backends.nsx_asks_alarm_cause("NSX 알람 원인 알려줘"), False),
+            ("vcenter_mcp", lambda: backends.vcenter_lists_failed_vmotion("실패한 vMotion 있어?"), False),
+            ("vcenter_mcp", lambda: backends.vcenter_reads_certificates("STS 인증서 만료일"), False),
+            ("vcenter_mcp", lambda: backends.vcenter_reads_licenses("평가판으로 도는 호스트 있어?"), False),
+            ("vcenter_mcp", lambda: backends.vcenter_asks_vsphere_eos("vSphere 7 지원 종료일 알려줘"), False),
+            ("vcenter_mcp", lambda: backends.vcenter_lists_all_of("ks-m01 VM 목록", "ks-m01"), False),
+            ("vcenter_mcp", lambda: backends.vcenter_dates_the_end("VCF 9 지원 종료일"), False),
+            ("vcenter_mcp", lambda: backends.vcenter_picks_hosts_by_connection("연결 안 된 호스트 있어?"), False),
+            ("vcenter_mcp", lambda: backends.vcenter_eos_part("vSphere 8 NFS 지원 종료일 알려줘"), ""),
+        ]
+
     def test_every_guarded_product_helper_falls_back_and_warns_once(self):
         # Pinned before the 2026-11-09 refactor ([5]): each helper the gateway reads through a protected
         # import (CLAUDE.md rule 1) returns its default when the product package cannot be imported, and
@@ -2461,29 +2615,7 @@ class TestRoutingFunctions(unittest.TestCase):
         from unittest import mock
         from brcm_mcp import backends
         bound = (backends.Backend, backends.BACKENDS, backends._guarded, backends.logs_object_name)
-        cases = [
-            ("logs_mcp", lambda: backends.logs_object_name("esx08 장애 원인"), ""),
-            ("logs_mcp", lambda: backends.logs_kb_patterns(), ()),
-            ("logs_mcp", lambda: backends.logs_searched_phrases('"NFS datastore" 들어간 로그'), ()),
-            ("logs_mcp", lambda: backends.logs_topic_label("GPU 로그"), ""),
-            # admin re-QA on #503 (503-3): the fourteenth symbol had no case here.
-            ("logs_mcp", lambda: backends.logs_pod_states("CrashLoopBackOff 원인 로그"), ()),
-            ("logs_mcp", lambda: backends.logs_asks_export("Logs 에서 로그 export 하는 법"), False),
-            # True: with no way to read a period every sentence is a value question -- the document route is off (R782r3-1).
-            ("logs_mcp", lambda: backends.logs_reads_period("새벽 3시 로그 수집 방법"), True),
-            ("product_mcp", lambda: (backends.ops_alert_topics(), backends.ops_detail_topics()), (((), ()), ())),
-            ("product_mcp", lambda: backends.ops_capacity_words(), ((), (), None)),
-            ("product_mcp", lambda: backends.ops_asks_packet_drop("sc-fill01 VM 에서 패킷드롭이 있는지 확인해 봐."), False),
-            ("vcenter_mcp", lambda: backends.vcenter_pnic_drop_window("esx10 NIC 패킷 드롭"), ""),
-            ("vcenter_mcp", lambda: backends.vcenter_pnic_drop_minutes("최근 7일 esx10 물리 NIC 드롭"), 0),
-            ("product_mcp", lambda: backends.ops_drop_period_minutes("최근 7일 esx10 물리 NIC 드롭"), 0),
-            ("vcenter_mcp", lambda: backends.vcenter_asks_space_users("왜 공간이 부족해?"), False),
-            ("vcenter_mcp", lambda: backends.vcenter_sweep_key("VMware Tools 버전 현황"), ""),
-            ("vcenter_mcp", lambda: backends.host_connection_hint("esx11 연결 끊김 해결 방법", "esx11"), ""),
-            ("vcenter_mcp", lambda: backends.vcenter_alert_symptom("TRUSTED_ROOTS 인증서 만료 alarm 이 떠"), False),
-            ("vcenter_mcp", lambda: backends.vcenter_asks_vks_certs("VKS 인증서 만료일 조회해줘"), False),
-            ("nsx_mcp", lambda: backends.nsx_sweep_key("LB 구성 보여줘"), ""),
-        ]
+        cases = self.guarded_fallback_cases()
         real = builtins.__import__
         for package, call, default in cases:
             with self.subTest(call=call.__code__.co_consts):
@@ -2516,10 +2648,70 @@ class TestRoutingFunctions(unittest.TestCase):
         found = set()
         for node in ast.walk(ast.parse(inspect.getsource(backends))):
             if (isinstance(node, ast.ImportFrom) and node.module
-                    and node.module.split(".")[0] in ("logs_mcp", "product_mcp", "vcenter_mcp", "nsx_mcp")):
+                    and node.module.split(".")[0] in self.GUARDED_PACKAGES):
                 found.update(f"{node.module}.{alias.name}" for alias in node.names)
         self.assertEqual(found, set(backends.GUARDED))
         self.assertEqual(len(backends.GUARDED), len(set(backends.GUARDED)))
+
+    # The product packages whose imports the two source checks here look for. One tuple for both: with
+    # two, the list check and the case check would disagree about what a guarded import is.
+    GUARDED_PACKAGES = ("logs_mcp", "product_mcp", "vcenter_mcp", "nsx_mcp", "avi_mcp")
+
+    def test_every_guarded_product_helper_has_a_fallback_case(self):
+        # BACKLOG #105: "a protected import that fails leaves the tests green -- the feature is just off"
+        # (CLAUDE.md rule 1), and the only test of what "off" returns is the list of cases above. Nothing
+        # compared that list with the code, and ten of thirty-one helpers had no case (2026-12-19).
+        # GUARDED cannot be the other side: a symbol is not a helper (match_route feeds three helpers,
+        # ops_drop_period_minutes reads two symbols). So the helpers are found in the source -- every
+        # public module-level function of backends that imports from a product package, itself or
+        # through a module-level function it calls (_alert_topic_data) -- and each must be named by a case.
+        import ast
+        import inspect
+        from brcm_mcp import backends
+        functions = {node.name: node for node in ast.parse(inspect.getsource(backends)).body
+                     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+
+        def product_symbols(node):
+            return {f"{n.module}.{alias.name}" for n in ast.walk(node)
+                    if isinstance(n, ast.ImportFrom) and n.module
+                    and n.module.split(".")[0] in self.GUARDED_PACKAGES
+                    for alias in n.names}
+
+        def reached(name, seen):
+            # `name` and the module-level functions it calls, however deep.
+            if name not in seen:
+                seen.add(name)
+                for n in ast.walk(functions[name]):
+                    if isinstance(n, ast.Name) and n.id in functions:
+                        reached(n.id, seen)
+            return seen
+
+        reads = {name: set().union(*(product_symbols(functions[f]) for f in reached(name, set())))
+                 for name in functions}
+        helpers = {name for name, symbols in reads.items() if symbols and not name.startswith("_")}
+        covered = {name for _package, call, _default in self.guarded_fallback_cases()
+                   for name in call.__code__.co_names} & helpers
+        self.assertEqual(sorted(helpers - covered), [],
+                         "guarded helpers of backends.py with no case in guarded_fallback_cases")
+        # And the other way round, against the hand-kept list: every GUARDED symbol is imported inside a
+        # helper some case runs. A product import at module level, in a class or in a function no public
+        # helper calls is in GUARDED by the check above and yet behind no case -- this is where it fails.
+        self.assertEqual(set().union(*(reads[name] for name in covered)), set(backends.GUARDED))
+
+    def test_no_guarded_product_helper_warns_while_its_product_is_there(self):
+        # The fallback cases say what "off" returns; this is the other half -- that nothing is off here.
+        # A product that renames or reshapes what a helper reads (a function, ToolService's class data,
+        # period_of's arguments) turns that route off and every other test stays green, since the
+        # fallback is a legal answer (CLAUDE.md rule 1: "it is only in the log"). So the log is read:
+        # with the products importable, as in CI, no case's call may warn. Fresh state per case -- a key
+        # an earlier test left in _warned would keep a broken helper quiet.
+        from unittest import mock
+        from brcm_mcp import backends
+        for _package, call, _default in self.guarded_fallback_cases():
+            with self.subTest(call=call.__code__.co_consts):
+                with mock.patch.multiple(backends, **{n: fresh() for n, fresh in self.BACKENDS_STATE.items()}), \
+                        self.assertNoLogs("brcm_mcp.backends", level="WARNING"):
+                    call()
 
     # The per-process state backends keeps: the helpers that have warned, logs_object_name's own flag, and
     # the one cached read. The guarded-helper check above resets exactly these per case, so a new flag or
@@ -2915,6 +3107,95 @@ class TestEnvFileMatchesSystemd(unittest.TestCase):
                 self.assertEqual(parse_env_value(written), password)
 
 
+def _plain_reply_on():
+    from brcm_mcp.server import compose
+    return any(type(m).__module__ == "brcm_mcp.plain" for m in compose([]).middleware)
+
+
+class TestTheFeatureSwitches(EnvCase):
+    """Every switch read through envswitch.on reads its value the same way, whatever an operator typed in the env file.
+
+    Not every on-by-default switch is in the table: seven still read the environment with a line of their own
+    (BRCM_ISSUES, BRCM_ISSUES_PASSWORD, BRCM_ISSUES_ASK, BRCM_ISSUES_FIRST, BRCM_FUTURE_ASK, BRCM_ROW_PICK,
+    BRCM_NIC_DROP_WINDOW -- their files were under open PRs on 2026-12-26). Add each here when it moves.
+
+    The odd ones are fixed as they are, not as they might be wished: "none" and "disabled" leave a feature on, and so
+    does a line left empty (`BRCM_CHARTS=`).
+    """
+
+    OFF = ("off", "0", "false", "no", "OFF", "False", " off ", "no\n")
+    ON = (None, "", " ", "on", "1", "true", "yes", "none", "auto", "disabled", "n", "off #")    # None: not set
+
+    @staticmethod
+    def switches():
+        from brcm_mcp import (avisehost, charts, colourkind, halfanswer, helpask, infra, infrafleet, infraline, infratopo, infratypo,
+                              logdiskother, logsdocs, notgreen, readonlyask, starter, statefine, targets, vccolour, vkspresence, vmlb,
+                              vmotionsum)
+        return {
+            "BRCM_AVI_SE_HOST": avisehost.enabled,
+            "BRCM_CHARTS": charts.enabled,
+            "BRCM_COLOUR_KIND": colourkind.enabled,
+            "BRCM_HALF_ANSWER": halfanswer.enabled,
+            "BRCM_HELP": helpask.enabled,
+            "BRCM_INFRA": infra.enabled,
+            "BRCM_INFRA_FLEET": infrafleet.enabled,
+            "BRCM_INFRA_LINE": infraline.enabled,
+            "BRCM_INFRA_TOPOLOGY": infratopo.switched_on,
+            "BRCM_INFRA_TYPO": infratypo.enabled,
+            "BRCM_INFRA_VERSIONS": infra.versions_on,
+            "BRCM_ISSUES_FINE": statefine.fine_enabled,
+            "BRCM_LEGACY_UPGRADE": targets.upgrade_enabled,
+            "BRCM_LOGS_DOCS": logsdocs.enabled,
+            "BRCM_LOG_DISK_OTHER": logdiskother.enabled,
+            "BRCM_NOT_GREEN": notgreen.enabled,
+            "BRCM_PLAIN_REPLY": _plain_reply_on,
+            "BRCM_READ_ONLY_LINE": readonlyask.enabled,
+            "BRCM_STARTER_CHIPS": starter.enabled,
+            "BRCM_STATE_ASK": statefine.ask_enabled,
+            "BRCM_TARGETS": targets.enabled,
+            "BRCM_VC_COLOUR": vccolour.enabled,
+            "BRCM_VKS_PRESENCE": vkspresence.enabled,
+            "BRCM_VMOTION_SUMMARY": vmotionsum.enabled,
+            "BRCM_VM_LB": vmlb.enabled,
+            "BRCM_VM_LB_MEMBERS": vmlb.members_enabled,
+        }
+
+    def read(self, switch, **env):
+        from unittest import mock
+        # Only the switches under test are set: BRCM_VM_LB decides BRCM_VM_LB_MEMBERS too, and a developer's shell may
+        # hold either.
+        with mock.patch.dict(os.environ):
+            for name in self.switches():
+                os.environ.pop(name, None)
+            os.environ.update(env)
+            return switch()
+
+    def test_each_switch_reads_the_same_words_as_off(self):
+        for name, switch in self.switches().items():
+            for expected, values in ((False, self.OFF), (True, self.ON)):
+                for value in values:
+                    with self.subTest(env=name, value=value):
+                        env = {} if value is None else {name: value}
+                        self.assertIs(self.read(switch, **env), expected)
+
+    def test_the_load_balancer_switch_turns_its_members_column_off_too(self):
+        members = self.switches()["BRCM_VM_LB_MEMBERS"]
+        self.assertIs(self.read(members, BRCM_VM_LB="off", BRCM_VM_LB_MEMBERS="on"), False)
+
+    def test_the_table_holds_every_switch_the_sources_read_through_envswitch(self):
+        # The table is written by hand, so it falls behind: a switch moved to envswitch.on later, or a new one, would
+        # be read by nothing here and the test would stay green (#1232 QA). A name that is not a literal fails too --
+        # it could not be listed.
+        import brcm_mcp
+        calls, named = 0, set()
+        for path in sorted(pathlib.Path(brcm_mcp.__file__).parent.glob("*.py")):
+            text = path.read_text(encoding="utf-8")
+            calls += len(re.findall(r"\benvswitch\.on\(", text))
+            named.update(re.findall(r"\benvswitch\.on\(\s*\"([A-Z0-9_]+)\"\s*\)", text))
+        self.assertEqual(sorted(named), sorted(self.switches()))
+        self.assertEqual(calls, len(named), "an envswitch.on call whose name is not a literal, or one name read twice")
+
+
 class TestProductCheck(EnvCase):
     """python -m brcm_mcp.check reports, per product, whether login worked."""
 
@@ -2937,6 +3218,283 @@ class TestProductCheck(EnvCase):
             [sys.executable, "-m", "brcm_mcp.check", "--env-file", ""],
             capture_output=True, text=True, timeout=120, env=child_env(os.environ))
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+
+
+    @unittest.skipUnless(_ni_installed(), "ni_mcp not installed")
+    def test_avi_and_ni_are_signed_in_not_asked_for_a_health_they_do_not_have(self):
+        # 159 (admin, 12-21): "LOGIN FAILED -- AttributeError: 'AviClient' object has no attribute 'health'" with "?"
+        # for the host, and the same for NiClient. Port 9 refuses at once, so this is the refused-sign-in line.
+        env = child_env(dict(os.environ, BRCM_BACKENDS="avi,ni", AVI_HOST="127.0.0.1:9", AVI_USER="u", AVI_PASSWORD="p",
+                             NI_HOST="127.0.0.1:9", NI_USER="u", NI_PASSWORD="p"))
+        result = subprocess.run([sys.executable, "-m", "brcm_mcp.check", "--env-file", ""],
+                                capture_output=True, text=True, timeout=120, env=env)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertNotIn("AttributeError", result.stdout)
+        lines = [l for l in result.stdout.splitlines() if "LOGIN FAILED" in l]
+        self.assertEqual(len(lines), 2, result.stdout)
+        self.assertIn("Avi Load Balancer", lines[0])
+        self.assertIn("LOGIN FAILED -- AviError: login: ConnectError", lines[0])
+        self.assertIn("LOGIN FAILED -- NiError: login: ConnectError", lines[1])
+        for line in lines:
+            self.assertIn("127.0.0.1:9", line)
+
+
+    def test_a_cap_too_small_for_a_table_is_said_and_fails_nothing(self):
+        # #953 C-17: vCenter's cap under 1000 works, with some answers over it: a line under vCenter's, and the check still passes.
+        from types import SimpleNamespace
+        from vcenter_mcp.config import Config
+
+        def client(cap):
+            async def health():
+                return {"authenticated": True, "host": "vc.lab.test", "verify_ssl": True}
+            return SimpleNamespace(config=Config(vc_host="vc.lab.test", max_response_chars=cap), health=health)
+        results, out = _check_run([_check_backend("vcenter", "vCenter", client(700)), _check_backend("ops", "VCF Operations", client(2000))])
+        self.assertEqual(results, [True, True])
+        lines = out.splitlines()
+        self.assertEqual(len(lines), 3, out)
+        self.assertIn("ok, logged in", lines[0])
+        self.assertTrue(lines[1].startswith("      WARNING: VC_MAX_RESPONSE_CHARS is 700, under 1000: "), out)
+        self.assertNotIn("WARNING", lines[2])
+
+
+def _check_backend(name, title, client):
+    from types import SimpleNamespace
+    return SimpleNamespace(spec=SimpleNamespace(name=name, title=title), client=client)
+
+
+def _check_run(backends):
+    import contextlib
+    import io
+    from brcm_mcp import check
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        results = asyncio.run(check._probe(backends))
+    return results, out.getvalue()
+
+
+def _avi_client(login_status=200, read_status=200, seen=None):
+    import httpx
+    from avi_mcp.api_client import AviClient
+    from avi_mcp.config import Config
+
+    def handler(request):
+        if seen is not None:
+            seen.append((request.method, request.url.path, dict(request.url.params)))
+        if request.url.path == "/login":
+            return httpx.Response(login_status, json={"version": {"Version": "31.1.1"}})
+        return httpx.Response(read_status, json={"count": 1, "results": []})
+    return AviClient(Config(host="avi.lab.test", user="u", password="p", verify_ssl=False),
+                     transport=httpx.MockTransport(handler))
+
+
+def _ni_client(login_status=200, seen=None):
+    import httpx
+    from ni_mcp.api_client import NiClient
+    from ni_mcp.config import Config
+
+    def handler(request):
+        if seen is not None:
+            seen.append((request.method, request.url.path))
+        if request.url.path == "/api/ni/auth/token":
+            return httpx.Response(login_status, json={"token": "t", "expiry": 0})
+        return httpx.Response(200, json={"total_count": 3, "results": []})
+    return NiClient(Config(host="ni.lab.test", user="u", password="p", verify_ssl=True),
+                    transport=httpx.MockTransport(handler))
+
+
+class TestProductCheckWithoutHealth(unittest.TestCase):
+    """The check for a client that has login() and no health() (Avi, NI): sign in, then one read the server makes.
+
+    The real clients run against an httpx.MockTransport, so a client that grows (or loses) a method shows up here."""
+
+    @unittest.skipUnless(_ni_installed(), "ni_mcp not installed")
+    def test_the_clients_still_have_no_health_so_the_fallback_is_what_runs(self):
+        from avi_mcp.api_client import AviClient
+        from ni_mcp.api_client import NiClient
+        self.assertFalse(hasattr(AviClient, "health"))
+        self.assertFalse(hasattr(NiClient, "health"))
+
+    def test_avi_signs_in_reads_one_row_and_names_its_host(self):
+        seen = []
+        results, out = _check_run([_check_backend("avi", "Avi Load Balancer", _avi_client(seen=seen))])
+        self.assertEqual(results, [True])
+        self.assertNotIn("LOGIN FAILED", out)
+        self.assertIn("avi.lab.test", out)
+        self.assertIn("ok, logged in", out)
+        self.assertIn("API read /api/serviceengine-inventory HTTP 200", out)
+        self.assertIn("version 31.1.1", out)
+        self.assertIn("TLS NOT verified", out)
+        self.assertEqual([p for _, p, _ in seen], ["/login", "/api/serviceengine-inventory"])
+        self.assertEqual(seen[1][2].get("page_size"), "1")
+
+    @unittest.skipUnless(_ni_installed(), "ni_mcp not installed")
+    def test_ni_signs_in_and_runs_the_count_search(self):
+        seen = []
+        results, out = _check_run([_check_backend("ni", "VCF Operations for Networks", _ni_client(seen=seen))])
+        self.assertEqual(results, [True])
+        self.assertIn("ni.lab.test", out)
+        self.assertIn("API read /api/ni/search HTTP 200", out)
+        self.assertIn("TLS verified", out)
+        self.assertEqual(seen, [("POST", "/api/ni/auth/token"), ("POST", "/api/ni/search")])
+
+    @unittest.skipUnless(_ni_installed(), "ni_mcp not installed")
+    def test_a_refused_sign_in_is_a_login_failure_with_the_products_own_reason(self):
+        results, out = _check_run([_check_backend("avi", "Avi Load Balancer", _avi_client(login_status=401)),
+                                   _check_backend("ni", "VCF Operations for Networks", _ni_client(login_status=403))])
+        self.assertEqual(results, [False, False])
+        self.assertIn("LOGIN FAILED -- AviError: login: HTTP 401", out)
+        self.assertIn("LOGIN FAILED -- NiError: login: HTTP 403", out)
+        self.assertNotIn("AttributeError", out)
+        self.assertNotIn(" ? ", out)           # the host is the config's even when sign-in fails
+        self.assertIn("avi.lab.test", out)
+        self.assertIn("ni.lab.test", out)
+
+    def test_signed_in_but_the_read_refused_is_still_a_login_and_says_the_read_failed(self):
+        results, out = _check_run([_check_backend("avi", "Avi Load Balancer", _avi_client(read_status=403))])
+        self.assertEqual(results, [True])
+        self.assertIn("API read /api/serviceengine-inventory HTTP 403", out)
+        self.assertIn("API read error: AviError: get: /api/serviceengine-inventory: HTTP 403", out)
+
+    def test_a_client_with_health_is_asked_through_it_not_login(self):
+        from types import SimpleNamespace
+
+        class WithHealth:
+            config = SimpleNamespace(host="cfg.lab.test")
+            logged_in = False
+
+            async def health(self):
+                return {"authenticated": True, "host": "nsx.lab.test", "verify_ssl": True}
+
+            async def login(self):
+                WithHealth.logged_in = True
+
+        results, out = _check_run([_check_backend("nsx", "NSX", WithHealth())])
+        self.assertEqual(results, [True])
+        self.assertIn("nsx.lab.test", out)
+        self.assertFalse(WithHealth.logged_in)
+
+    def test_a_health_that_raises_still_names_the_configured_host(self):
+        from types import SimpleNamespace
+
+        class Raises:
+            config = SimpleNamespace(host="ops.lab.test")
+
+            async def health(self):
+                raise RuntimeError("boom")
+
+        results, out = _check_run([_check_backend("ops", "VCF Operations", Raises())])
+        self.assertEqual(results, [False])
+        self.assertIn("ops.lab.test", out)
+        self.assertIn("LOGIN FAILED -- RuntimeError: boom", out)
+
+    def test_an_empty_timeout_says_what_timed_out(self):
+        # QA #1132: httpx raises ConnectTimeout("") and the line ended "AviError: login: ConnectTimeout: ".
+        import httpx
+
+        def timeout(request):
+            raise httpx.ConnectTimeout("")
+        from avi_mcp.api_client import AviClient
+        from avi_mcp.config import Config
+        client = AviClient(Config(host="avi.lab.test", user="u", password="p", verify_ssl=False),
+                           transport=httpx.MockTransport(timeout))
+        results, out = _check_run([_check_backend("avi", "Avi Load Balancer", client)])
+        self.assertEqual(results, [False])
+        self.assertIn("LOGIN FAILED -- AviError: login: ConnectTimeout (connect timed out)", out)
+        self.assertNotIn("ConnectTimeout: ", out)
+
+
+def _vdefend_client(status=200, seen=None, raise_exc=None):
+    import httpx
+    from vdefend_mcp.api_client import VdefendClient
+    from vdefend_mcp.config import Config
+
+    def handler(request):
+        if seen is not None:
+            seen.append((request.method, request.url.path, request.headers.get("authorization", "")[:6]))
+        if raise_exc is not None:
+            raise raise_exc
+        return httpx.Response(status, json={"resource_type": "IdsSettings"})
+    return VdefendClient(Config(host="vdefend.lab.test", user="u", password="p", verify_ssl=True),
+                         transport=httpx.MockTransport(handler))
+
+
+@unittest.skipUnless(_vdefend_installed(), "vdefend_mcp not installed")
+class TestProductCheckVdefend(unittest.TestCase):
+    """vDefend's client has neither health() nor login(): basic auth on every call, so one GET is the sign-in.
+
+    QA #1132 F-4: the check still printed "LOGIN FAILED -- AttributeError: 'VdefendClient' object has no attribute
+    'health'"."""
+
+    def test_the_client_still_has_neither_so_the_read_is_what_runs(self):
+        from vdefend_mcp.api_client import IDS, VdefendClient
+        from brcm_mcp import check
+        self.assertFalse(hasattr(VdefendClient, "health"))
+        self.assertFalse(hasattr(VdefendClient, "login"))
+        self.assertEqual(check._READS["vdefend"][0], IDS)      # the GET the server itself makes first
+
+    def test_a_good_account_reads_the_ids_settings_once(self):
+        seen = []
+        results, out = _check_run([_check_backend("vdefend", "vDefend", _vdefend_client(seen=seen))])
+        self.assertEqual(results, [True])
+        self.assertNotIn("AttributeError", out)
+        self.assertIn("vdefend.lab.test", out)
+        self.assertIn("ok, logged in (API read /policy/api/v1/infra/settings/firewall/security/intrusion-services "
+                      "HTTP 200), TLS verified", out)
+        self.assertEqual(seen, [("GET", "/policy/api/v1/infra/settings/firewall/security/intrusion-services", "Basic ")])
+
+    def test_a_refused_account_is_a_login_failure(self):
+        results, out = _check_run([_check_backend("vdefend", "vDefend", _vdefend_client(status=401))])
+        self.assertEqual(results, [False])
+        self.assertIn("LOGIN FAILED -- VdefendError: get: /policy/api/v1/infra/settings/firewall/security/"
+                      "intrusion-services: HTTP 401 (sign-in or role)", out)
+        self.assertIn("vdefend.lab.test", out)
+        self.assertNotIn("AttributeError", out)
+
+    def test_a_refused_role_is_a_login_failure_too(self):
+        results, out = _check_run([_check_backend("vdefend", "vDefend", _vdefend_client(status=403))])
+        self.assertEqual(results, [False])
+        self.assertIn("LOGIN FAILED -- VdefendError: get: ", out)
+        self.assertIn("HTTP 403 (sign-in or role)", out)
+
+    def test_an_answer_past_the_credentials_is_a_failed_read_not_a_failed_login(self):
+        # QA #1132 N-4: 404 (IDS not licensed), 5xx and a body that is not JSON all came back past basic auth --
+        # printed the way Avi's and NI's failed read after a good sign-in is.
+        path = "/policy/api/v1/infra/settings/firewall/security/intrusion-services"
+        for status, shown in ((404, f"API read {path} HTTP 404, API read error: VdefendError: get: {path}: HTTP 404"),
+                              (500, f"API read {path} HTTP 500, API read error: VdefendError: get: {path}: HTTP 500"),
+                              (503, f"API read {path} HTTP 503, API read error: VdefendError: get: {path}: HTTP 503")):
+            with self.subTest(status=status):
+                results, out = _check_run([_check_backend("vdefend", "vDefend", _vdefend_client(status=status))])
+                self.assertEqual(results, [True])
+                self.assertNotIn("LOGIN FAILED", out)
+                self.assertIn(f"ok, logged in ({shown}), TLS verified", out)
+        import httpx
+        from vdefend_mcp.api_client import VdefendClient
+        from vdefend_mcp.config import Config
+        html = VdefendClient(Config(host="vdefend.lab.test", user="u", password="p", verify_ssl=True),
+                             transport=httpx.MockTransport(lambda r: httpx.Response(200, text="<html>login</html>")))
+        results, out = _check_run([_check_backend("vdefend", "vDefend", html)])
+        self.assertEqual(results, [True])
+        self.assertIn(f"ok, logged in (API read error: VdefendError: get: {path}: not JSON), TLS verified", out)
+
+    def test_an_unreachable_manager_is_a_login_failure_that_says_why(self):
+        import httpx
+        results, out = _check_run([_check_backend("vdefend", "vDefend",
+                                                  _vdefend_client(raise_exc=httpx.ConnectTimeout("")))])
+        self.assertEqual(results, [False])
+        self.assertIn("ConnectTimeout (connect timed out)", out)
+
+    def test_a_client_with_no_probe_at_all_is_not_checked_not_an_attribute_error(self):
+        from types import SimpleNamespace
+
+        class Bare:
+            config = SimpleNamespace(host="new.lab.test", verify_ssl=True)
+
+        results, out = _check_run([_check_backend("newprod", "New Product", Bare())])
+        self.assertEqual(results, [False])                   # nothing was checked: not "ok"
+        self.assertIn("NOT CHECKED -- check does not support Bare yet", out)
+        self.assertIn("new.lab.test", out)
+        self.assertNotIn("AttributeError", out)
 
 
 class TestOwnerHandover(EnvCase):
@@ -4217,9 +4775,11 @@ class TestShowcaseF2DatastoreSpace(unittest.TestCase):
         # sentence, so the tool the model chose answers that sentence as before.
         # "chip of a document answer" on 2026-11-23 (#766 L-14, R782r3-4): a document chip asked of logs_query that its
         # product declines is logs_query's answer as on main.
+        # "avi service check" on 2026-12-06 (#931 review R931-1): Avi's "no such service" or "not mine" for a VIP sentence
+        # sent from another tool is no answer to it, so the tool the model chose answers (only where avi_query is mounted).
         from brcm_mcp import handover
         self.assertEqual(handover.FALL_BACK_ON_REFUSAL, ("datastore space", "capacity", "kb symptom", "alert setup how-to",
-                                                         "eos other releases", "chip of a document answer"))
+                                                         "eos other releases", "chip of a document answer", "avi service check"))
 
 class TestShowcaseF4ChangeHistory(unittest.TestCase):
     """Showcase F4 Q4 (159, 10-23 02:14): "esx08 vMotion 네트워크 설정 바뀐 기록 보여줘" is a question for
@@ -5538,9 +6098,41 @@ class TestAHostNicsDropsOperationsAnswer(unittest.TestCase):
                 with mock.patch.dict(os.environ, {"BRCM_NIC_DROP_WINDOW": "off"}):
                     main = json.loads(call_tool(self.gateway(), "vcenter_query", {"request": q}))
                 def strip(o):
-                    text = re.sub(r"\d{2}-\d{2} \d{2}:\d{2}", "T", json.dumps(o, ensure_ascii=False, sort_keys=True))
+                    text = re.sub(r"\d{2}-\d{2} \d{2}[: ]\d{2}", "T", json.dumps(o, ensure_ascii=False, sort_keys=True))
                     return re.sub(r"\b1[78]\d{11}\b", "MS", text)
                 self.assertEqual(strip(out), strip(main))
+
+
+class TestVcfEndOfSupportGoesToVCenter(unittest.TestCase):
+    """2026-12-24: "VCF 9 지원 종료일" asked of ops_query was "no route" and of logs_query the last day's log summary; the dates
+    and their sources are vCenter's (vcenter_mcp.vcf_eos)."""
+
+    MOUNTED = {"vcenter_query", "nsx_query", "ops_query", "logs_query", "logs_incident"}
+
+    def test_from_every_other_tool(self):
+        from brcm_mcp.handover import pre_route, VCF_EOS
+        for src in ("ops_query", "nsx_query", "logs_query", "logs_incident"):
+            for q in ("VCF 9 지원 종료일", "VCF 9.0 지원 종료일 알려줘", "VCF 5.2 EOS", "VCF 9 end of support", "NSX 4.2 지원 종료일", "Aria Operations 8.18 지원 종료일"):
+                with self.subTest(src=src, q=q):
+                    self.assertEqual(pre_route(src, q, {}, None, self.MOUNTED), [("vcenter_query", VCF_EOS)])
+        self.assertEqual(pre_route("vcenter_query", "VCF 9 지원 종료일", {}, None, self.MOUNTED), [])
+
+    def test_a_sentence_that_asks_more_stays_or_goes_where_it_went(self):
+        from brcm_mcp.handover import pre_route, VCF_EOS
+        for src in ("ops_query", "nsx_query", "logs_query"):
+            for q in ("VCF 9 라이선스 만료일", "VCF 9 업그레이드 방법", "VCF 9 지원 종료 알림", "VCF 9 지원 종료 로그", "VCF 9 상태", "NSX 9 지원 종료일", "NSX 4.2 상태", "VCF Operations 9 지원 종료일",
+                      "이 환경 VCF 지원 종료일", "나머지 보여줘"):
+                with self.subTest(src=src, q=q):
+                    self.assertNotIn(("vcenter_query", VCF_EOS), pre_route(src, q, {}, None, self.MOUNTED))
+
+    def test_without_vcenter_mounted_it_stays(self):
+        from brcm_mcp.handover import pre_route, VCF_EOS
+        self.assertNotIn(("vcenter_query", VCF_EOS), pre_route("ops_query", "VCF 9 지원 종료일", {}, None, self.MOUNTED - {"vcenter_query"}))
+
+    def test_the_release_lifted_into_the_name_is_not_sent(self):
+        # "VCF 9" in `name` is no object of the inventory.
+        from brcm_mcp.handover import _DROP_NAME, VCF_EOS
+        self.assertIn(VCF_EOS, _DROP_NAME)
 
 
 class TestVksCertificatesGoToVCenter(unittest.TestCase):
@@ -5638,6 +6230,42 @@ class TestTwoVmsThatCannotTalkGoToNsx(unittest.TestCase):
                              ("vcenter_query", "sc-fill01 VM 사양 알려줘", {"name": "sc-fill01"})):
             with self.subTest(q=q):
                 self.assertNotIn(("nsx_query", VM_PAIR), pre_route(src, q, args, None, self.MOUNTED))
+
+    def test_traffic_asked_of_operations_for_networks_by_name_stays_there(self):
+        # AGENT-INSTRUCTIONS (admin 12-01): NI named -> ni_query; about the rules -> nsx_query. Not named -> ni_query for a plain record (admin 12-24).
+        from brcm_mcp.handover import pre_route, VM_PAIR
+        mounted = self.MOUNTED | {"ni_query"}
+        for q in ("NI web-01 통신 db-01 빼고", "NI 에서 web-01 과 db-01 통신 지난 7일", "Operations for Networks web-01 과 db-01 트래픽 보여줘",
+                  "NI web-01 과 db-01 통신 확인해줘", "NI web-01 과 db-01 마지막 통신 언제야",
+                  "web-01 과 db-01 통신 지난 7일", "web-01 통신 db-01 빼고", "지난주 web-01 과 db-01 통신 보여줘", "web-01 과 db-01 최근 24시간 통신", "web-01 과 db-01 최근 30분 통신", "web-01 과 db-01 지난 24시간 동안 주고받은 통신", "어제부터 web-01 과 db-01 통신 기록", "web-01 과 db-01 트래픽 보여줘", "web-01 과 db-01 통신량 얼마나",
+                  "web-01 과 db-01 가장 많이 통신한 포트", "web-01 과 db-01 어느 포트로 통신했어", "web-01 VM and db-01 VM traffic last 7 days"):
+            with self.subTest(q=q):
+                self.assertEqual(pre_route("ni_query", q, {"request": q}, None, mounted), [])
+        for q in ("web-01 과 db-01 통신", "web-01 과 db-01 통신 확인해줘", "web-01 과 db-01 통신 돼?", "web-01 과 db-01 통신 가능해?", "web-01 과 db-01 통신 막혔어?", "web-01 과 db-01 통신 허용돼?",
+                  "어제부터 web-01 과 db-01 통신 안 돼", "지난주 web-01 과 db-01 통신 차단 기록", "web-01 과 db-01 통신 규칙 이력", "web-01 과 db-01 통신 ACL 기록", "오늘 web-01 과 db-01 통신 열어줘", "web-01 과 db-01 통신 보안 그룹 기록",
+                  "web-01 과 db-01 통신 정책 빼고", "NI web-01 과 db-01 통신 왜 안 돼?", "NI web-01 과 db-01 통신 차단됐어?",
+                  "NI web-01 과 db-01 통신에 문제가 있는지 확인해봐", "NI web-01 과 db-01 통신 막혔어?", "NI web-01 과 db-01 통신 막혀 있어?", "NI web-01 과 db-01 통신 막는 거 있어?",
+                  "NI web-01 과 db-01 통신 DFW 확인", "NI web-01 과 db-01 통신 룰 확인", "NI web-01 과 db-01 통신 ACL", "NI web-01 과 db-01 통신 거부된 거",
+                  "NI web-01 과 db-01 통신 거절됐어?", "NI web-01 과 db-01 통신 드롭 확인", "NI web-01 VM 과 db-01 VM 통신 blocked", "NI web-01 과 db-01 통신 denied",
+                  "NI web-01 과 db-01 통신 돼?", "NI web-01 과 db-01 통신 되는지 확인", "NI web-01 과 db-01 통신 오류", "NI web-01 과 db-01 통신 장애"):
+            with self.subTest(q=q):
+                self.assertEqual(pre_route("ni_query", q, {"request": q}, None, mounted), [("nsx_query", VM_PAIR)])
+        q = "NI web-01 과 db-01 통신 지난 7일"
+        self.assertEqual(pre_route("vcenter_query", q, {"request": q}, None, mounted), [("nsx_query", VM_PAIR)])     # only a call to ni_query
+
+    def test_whether_two_names_are_blocked_is_the_rules(self):
+        # #1196 (159, 12-24): ni_query(name=brcm-mcp01, peer=ks-ops) "사이 막혔어?" was told that there is no record of the two talking.
+        from brcm_mcp.handover import pre_route, VM_PAIR
+        mounted = self.MOUNTED | {"ni_query"}
+        for q in ("brcm-mcp01 과 ks-ops 사이 막혔어?", "brcm-mcp01 과 ks-ops 사이 막혀 있어?", "brcm-mcp01 과 ks-ops 사이 막힌 거야?", "brcm-mcp01 과 ks-ops 차단됐어?",
+                  "brcm-mcp01 과 ks-ops 방화벽에 걸려?"):
+            for src in ("ni_query", "vcenter_query"):
+                with self.subTest(q=q, src=src):
+                    self.assertEqual(pre_route(src, q, {"request": q, "name": "brcm-mcp01", "peer": "ks-ops"}, None, mounted), [("nsx_query", VM_PAIR)])
+        for q in ("어제 brcm-mcp01 과 ks-ops 사이 막혔어?", "brcm-mcp01 과 ks-ops 사이 막힌 기록", "brcm-mcp01 과 ks-ops 사이 가장 많이 막힌 포트", "brcm-mcp01 통신 ks-ops 빼고",
+                  "NI 에서 brcm-mcp01 과 ks-ops 사이 막혔어?", "brcm-mcp01 과 ks-ops 통신 지난 7일"):
+            with self.subTest(q=q):
+                self.assertEqual(pre_route("ni_query", q, {"request": q}, None, mounted), [])
 
     def test_without_nsx_mounted_it_stays(self):
         from brcm_mcp.handover import pre_route, VM_PAIR
@@ -5811,9 +6439,9 @@ class TestAFullLogPartitionIsADocumentQuestion(unittest.TestCase):
                  "log lines spaces": "log" + " " * n + "lines", "logs+spaces": "logs" + " " * n + "x", "있+repeated": "알림 있어 " * (n // 6)}
         for name, text in cases.items():
             with self.subTest(case=name):
-                began = time.perf_counter()
+                began = time.process_time()
                 log_store_space(text), asks_log_disk(text), asks_for_log_lines(text), log_disk_question(text, "vcenter_query")
-                self.assertLess(time.perf_counter() - began, 1.0)
+                self.assertLess(time.process_time() - began, 1.0)
 
     @staticmethod
     def _gateway(vcenter_answer, mounted=("vcenter_query", "logs_query", "ops_query")):
@@ -6120,7 +6748,8 @@ class TestAnotherProductsLogPartitionKeepsTheAnswer(unittest.TestCase):
     CHIP_VC = "vCenter 로그 디스크 정리 방법"
 
     def setUp(self):
-        self._env = {k: os.environ.get(k) for k in ("BRCM_LOG_DISK_OTHER", "VC_MAX_RESPONSE_CHARS")}
+        self._env = {k: os.environ.get(k) for k in ("BRCM_LOG_DISK_OTHER", "VC_MAX_RESPONSE_CHARS", "BRCM_LEDGER_FOLLOW",
+                                                    "BRCM_LEDGER_FOLLOW_GROUPS")}
         for k in self._env:
             os.environ.pop(k, None)
 
@@ -6300,9 +6929,6 @@ class TestAnotherProductsLogPartitionKeepsTheAnswer(unittest.TestCase):
             elif request == "사본 알람 보여줘":
                 # A fleet copy's answer (the router set `target`): another vCenter's memory.
                 return {"ok": True, "headline": "알람 2개", "data": {"table": "| 알람 |"}, "target": "legacy/ks-vcs7"}
-            elif request == "끝까지 나머지 보여줘" and memory["last"]:
-                # vCenter at the end of the page it keeps: no content, the page still the one remembered.
-                return {"ok": True, "status": 200, "source": "kb", "data": [], "headline": "문서의 끝입니다. 더 볼 내용이 없습니다."}
             elif self._REST.search(request) and memory["last"]:
                 page = {"ok": True, "source": "kb", "headline": memory["last"].split(" · ")[0] + " · Resolution (이어서)",
                         "data": [{"excerpt": "- the rest"}]}
@@ -6336,13 +6962,11 @@ class TestAnotherProductsLogPartitionKeepsTheAnswer(unittest.TestCase):
                 self.assertEqual([c[0] for c in calls], [answers])
                 self.assertNotIn("이어 볼 해결 방법이 없습니다", got)
                 self.assertNotIn("440685", got)
-        # With NSX mounted too, the remedy vCenter would answer is still held: right after the chip, and after Operations.
-        for between, source in ((None, "vcenter_query"), (None, "ops_query"), ("ops_query", "vcenter_query")):
-            with self.subTest(between=between, source=source):
+        # With NSX mounted too, the remedy vCenter would answer is still held right after the chip.
+        for source in ("vcenter_query", "ops_query"):
+            with self.subTest(source=source):
                 parent, calls = self._with_memory(mounted=everything)
                 call_tool(parent, "ops_query", {"request": chip})
-                if between:
-                    call_tool(parent, between, {"request": "진행 중 알림 보여줘"})
                 calls.clear()
                 got = json.loads(call_tool(parent, source, {"request": "해결 방법 알려줘"}))
                 self.assertEqual(calls, [])
@@ -6355,16 +6979,16 @@ class TestAnotherProductsLogPartitionKeepsTheAnswer(unittest.TestCase):
         call_tool(parent, "vcenter_query", {"request": "VCF Operations 로그 파티션 꽉 찼어"})
         got = json.loads(call_tool(parent, "ops_query", {"request": "VCF Operations 로그 파티션 정리 문서 찾아줘"}))
         self.assertIn("찾지 못했습니다", got["reply"])
-        # Told by the answer, not the words; and asked twice -- the user who got no answer says it again.
+        calls.clear()
+        # Told by vCenter's own rule for a rest, before it is asked; and asked twice -- the user who got no answer says it again.
         for q in ("나머지 보여줘", "VM 나머지 보여줘", "나머지 더 보여줘", "다음 페이지", "다음 페이지", "계속 보여줘", "나머지 보여줘"):
             with self.subTest(q=q):
                 got = json.loads(call_tool(parent, "vcenter_query", {"request": q}))
                 self.assertIn("이어서 보여줄 내용이 없습니다", got.get("reply", ""), got)
                 self.assertNotIn("(이어서)", json.dumps(got, ensure_ascii=False))
                 self.assertIn("KB 440685", got["reply"])
-        # vCenter's end of that page says nothing of it, and the record stays (the remedy would still be the unseen page's).
-        got = json.loads(call_tool(parent, "vcenter_query", {"request": "끝까지 나머지 보여줘"}))
-        self.assertEqual(got["headline"], "문서의 끝입니다. 더 볼 내용이 없습니다.")
+        self.assertEqual(calls, [])                                            # no product was asked
+        # The record stays through the gateway's own answers: the remedy is still held.
         self.assertIn("이어 볼 해결 방법이 없습니다", json.loads(call_tool(parent, "vcenter_query", {"request": "해결 방법 알려줘"}))["reply"])
         # vCenter answering the user anything else ends it: its rest is the rest of what the user saw.
         call_tool(parent, "vcenter_query", {"request": "VM 목록 보여줘"})
@@ -6378,6 +7002,217 @@ class TestAnotherProductsLogPartitionKeepsTheAnswer(unittest.TestCase):
         call_tool(parent, "ops_query", {"request": "VCF Operations 로그 파티션 정리 문서 찾아줘"})
         got = json.loads(call_tool(parent, "vcenter_query", {"request": "나머지 보여줘"}))
         self.assertEqual(got["headline"], "KB 999001 · Resolution (이어서)")
+
+    def test_the_rest_right_after_not_found_is_held_whichever_tool_it_comes_to(self):
+        # Admin decision of 12-11 (QA of #1026, P2-2): right after the chip's "찾지 못했습니다" a bare "나머지" continues nothing,
+        # of whichever tool it is asked -- "NSX 세그먼트 목록" -> chip -> nsx_query "나머지" went on with rows 16~19, and
+        # ops_query and logs_query sent it to their own products. No product is asked; said again, it is held again.
+        chip, everything = "VCF Operations 로그 파티션 정리 문서 찾아줘", ("vcenter_query", "logs_query", "ops_query", "nsx_query")
+        for source in everything:
+            with self.subTest(source=source):
+                parent, calls = self._with_memory(mounted=everything)
+                call_tool(parent, "nsx_query", {"request": "NSX 알람 보여줘"})
+                call_tool(parent, "ops_query", {"request": chip})
+                calls.clear()
+                got = json.loads(call_tool(parent, source, {"request": "나머지 보여줘"}))
+                self.assertIn("이어서 보여줄 내용이 없습니다 — 직전 답은", got["reply"])
+                self.assertEqual(got["next"], ["KB 440685 보여줘"])
+                again = json.loads(call_tool(parent, source, {"request": "나머지 보여줘"}))
+                self.assertIn("이어서 보여줄 내용이 없습니다 — 앞서", again["reply"])
+                self.assertEqual(calls, [])
+        # Where the search found no page there is no page to name, and the bare rest is held the same.
+        for source in everything:
+            with self.subTest(source=source, found="nothing"):
+                parent, calls = self._with_memory(chip_answer={"error": "no_match"}, mounted=everything)
+                call_tool(parent, "vcenter_query", {"request": "VM 목록 보여줘"})
+                call_tool(parent, "ops_query", {"request": chip})
+                calls.clear()
+                got = json.loads(call_tool(parent, source, {"request": "나머지 보여줘"}))
+                self.assertEqual(got["reply"], "이어서 보여줄 내용이 없습니다 — 직전 답은 VCF Operations 의 로그 파티션 정리 문서를 "
+                                               "찾지 못했다는 답이었습니다.")
+                self.assertNotIn("440685", json.dumps(got, ensure_ascii=False))
+                self.assertNotIn("나머지 보여줘", got.get("next") or [])
+                self.assertEqual(calls, [])
+        # Away from the chip each product's own paging is as it was: a question answered in between, and its rest is that
+        # product's; and a sentence that names what it wants is not the bare one.
+        parent, calls = self._with_memory(mounted=everything)
+        call_tool(parent, "ops_query", {"request": chip})
+        call_tool(parent, "nsx_query", {"request": "NSX 알람 보여줘"})
+        calls.clear()
+        call_tool(parent, "nsx_query", {"request": "나머지 보여줘"})
+        self.assertEqual([c[0] for c in calls], ["nsx_query"])
+        parent, calls = self._with_memory(mounted=everything)
+        call_tool(parent, "ops_query", {"request": chip})
+        calls.clear()
+        call_tool(parent, "nsx_query", {"request": "세그먼트 목록 보여줘"})
+        self.assertEqual([c[0] for c in calls], ["nsx_query"])
+        # What vCenter reads as a rest by its own rule ("1번 나머지 보여줘": a question number before it) is held where it
+        # would reach vCenter only: asked of NSX right after the chip it is NSX's sentence.
+        for source, held in (("nsx_query", False), ("vcenter_query", True)):
+            with self.subTest(source=source, q="1번 나머지 보여줘"):
+                parent, calls = self._with_memory(mounted=everything)
+                call_tool(parent, "ops_query", {"request": chip})
+                calls.clear()
+                got = call_tool(parent, source, {"request": "1번 나머지 보여줘"})
+                self.assertEqual("찾지 못했다는 답" in got, held, got)
+                self.assertEqual([c[0] for c in calls], [] if held else ["nsx_query"])
+
+    def test_what_the_user_read_of_the_page_before_the_chip_decides_its_rest(self):
+        # QA of #1026, P1: "seen" compared the document's number alone, so the section the search found (Resolution) passed
+        # for the one the user had read (Cause) -- the answer that held the rest offered "KB 440685 나머지 보여줘", and that
+        # sentence went on with the second part of the section the gateway had just said it did not show.
+        chip = "VCF Operations 로그 파티션 정리 문서 찾아줘"
+        # The very section the search found: the user's own page. Held right after the chip, offered by its number, theirs.
+        parent, calls = self._with_memory()
+        call_tool(parent, "vcenter_query", {"request": "VCF Operations log disk full 해결 방법"})     # KB 440685 · Resolution
+        call_tool(parent, "ops_query", {"request": chip})
+        got = json.loads(call_tool(parent, "vcenter_query", {"request": "VM 나머지 보여줘"}))
+        self.assertIn("이어서 보여줄 내용이 없습니다 — 직전 답은", got["reply"])
+        self.assertEqual(got["next"], ["KB 440685 나머지 보여줘"])
+        self.assertEqual(json.loads(call_tool(parent, "vcenter_query", {"request": "KB 440685 나머지 보여줘"}))["headline"],
+                         "KB 440685 · Resolution (이어서)")
+        # Another section of the document read (Cause), the search finding Resolution: what vCenter holds is the section not
+        # shown. Its rest is held -- asked bare or with a noun -- and the chip is the section read. Asked by the document's
+        # number it is vCenter's where vCenter reads its document from the ledger (that is the section read); where it does
+        # not -- the follow off, or the group "doc" not read -- it is held too, and said by its heading the section the
+        # search found is what the chip opens (NotFound.chosen_in; QA of #1026, P1 and P3: it went on with the section not
+        # shown, and offered Cause). The vCenter here is a script and reads nothing: read, only that it is asked is told.
+        from unittest import mock
+        from brcm_mcp import logdiskother
+
+        def after_cause(q):
+            parent, calls = self._with_memory()
+            call_tool(parent, "vcenter_query", {"request": "VCF Operations log disk full 해결 방법"})
+            call_tool(parent, "vcenter_query", {"request": "Cause 보여줘"})                          # KB 440685 · Cause
+            call_tool(parent, "ops_query", {"request": chip})
+            calls.clear()
+            return json.loads(call_tool(parent, "vcenter_query", {"request": q})), calls
+
+        by_number = ("KB 440685 나머지 보여줘", "440685 나머지")
+        by_heading = ("KB 440685 Resolution 나머지 보여줘", "440685 resolution 나머지")
+        for env, doc_from_ledger in (({}, True), ({"BRCM_LEDGER_FOLLOW": "off"}, False), ({"BRCM_LEDGER_FOLLOW_GROUPS": "rest"}, False)):
+            with mock.patch.dict(os.environ, env):
+                for q in ("나머지 보여줘", "VM 나머지 보여줘") + by_number + by_heading:
+                    with self.subTest(q=q, env=env):
+                        got, calls = after_cause(q)
+                        if doc_from_ledger and q in by_number + by_heading:
+                            self.assertEqual([c[0] for c in calls], ["vcenter_query"])
+                            continue
+                        self.assertIn("이어서 보여줄 내용이 없습니다 — 직전 답은", got.get("reply", ""), got)
+                        self.assertEqual(got["next"], ["KB 440685 Resolution 보여줘" if q in by_heading else "KB 440685 Cause 보여줘"])
+                        self.assertNotIn("(이어서)", json.dumps(got, ensure_ascii=False))
+                        self.assertEqual(calls, [])
+                # The section they read, said by its heading, is vCenter's in each: it opens that section.
+                self.assertEqual([c[0] for c in after_cause("KB 440685 Cause 나머지 보여줘")[1]], ["vcenter_query"])
+        self.assertEqual(logdiskother.names_section("KB 440685 Resolution 나머지", "KB 440685 · Resolution (이어서)"), "Resolution")
+        self.assertEqual(logdiskother.names_section("KB 440685 issue 나머지", "KB 440685 · Issue/Introduction"), "Issue/Introduction")
+        self.assertEqual(logdiskother.names_section("KB 440685 나머지 보여줘", "KB 440685 · Resolution"), "")
+        self.assertEqual(logdiskother.names_section("Resolutions 나머지", "KB 440685 · Resolution"), "")
+        self.assertEqual(logdiskother.names_section("나머지 보여줘", "VCF 9.1 문서 p.529"), "")
+        # The headlines of the wider profiles carry the article's link (tools.fold_source_url) -- 159's do. The link is no part
+        # of the section: the chip under the held rest read "KB 440685 Cause https://… 보여줘" there (run 48722173226).
+        link = " · https://knowledge.broadcom.com/external/article/440685"
+        found, cause = "KB 440685 · Resolution" + link, "KB 440685 · Cause" + link
+        self.assertEqual(logdiskother.page_head("KB 440685 · Cause (이어서)" + link), "KB 440685 · Cause")
+        self.assertEqual(logdiskother.read_of(found, cause), (False, "KB 440685 · Cause"))
+        self.assertEqual(logdiskother.read_of(found, "KB 440685 · Resolution (이어서)" + link), (True, ""))
+        self.assertEqual(logdiskother.read_of(found, "VCF 9.1 문서 p.529 · VCF Operations"), (False, ""))
+        page = logdiskother.NotFound("VCF Operations", found, *logdiskother.read_of(found, cause))
+        self.assertTrue(page.chosen_in("KB 440685 나머지 보여줘", True) and page.chosen_in("KB 440685 Cause 나머지 보여줘", False))
+        self.assertFalse(page.chosen_in("KB 440685 나머지 보여줘", False) or page.chosen_in("KB 440685 Resolution 나머지", False)
+                         or page.chosen_in("나머지 보여줘", True))
+        self.assertEqual(logdiskother.nothing_to_continue(page)["next"], ["KB 440685 Cause 보여줘"])
+        self.assertEqual(logdiskother.nothing_to_continue(page, "KB 440685 Resolution 나머지 보여줘")["next"],
+                         ["KB 440685 Resolution 보여줘"])
+        self.assertEqual(logdiskother.names_section("KB 440685 Resolution 나머지", found), "Resolution")
+        page = logdiskother.NotFound("VCF Operations", found, *logdiskother.read_of(found, found))
+        self.assertEqual(logdiskother.nothing_to_continue(page)["next"], ["KB 440685 나머지 보여줘"])
+        self.assertTrue(page.chosen_in("KB 440685 나머지 보여줘", False))                         # the very section read: theirs
+        self.assertTrue(logdiskother.NotFound("VCF Operations", found).chosen_in("440685 나머지", False))   # never shown, chosen
+        # The same through the gateway, vCenter's headlines carrying the link: the very section read is still told from
+        # another one, and the chip has no link in it.
+        linked = dict(self.UNSEEN, headline=found)
+        parent, calls = self._with_memory(chip_answer=linked)
+        call_tool(parent, "vcenter_query", {"request": "VCF Operations log disk full 해결 방법"})     # … · Resolution · https://…
+        call_tool(parent, "ops_query", {"request": chip})
+        got = json.loads(call_tool(parent, "vcenter_query", {"request": "나머지 보여줘"}))
+        self.assertEqual(got["next"], ["KB 440685 나머지 보여줘"])
+        parent, calls = self._with_memory(chip_answer=linked)
+        call_tool(parent, "vcenter_query", {"request": "VCF Operations log disk full 해결 방법"})
+        call_tool(parent, "vcenter_query", {"request": "Cause 보여줘"})
+        call_tool(parent, "ops_query", {"request": chip})
+        got = json.loads(call_tool(parent, "vcenter_query", {"request": "나머지 보여줘"}))
+        self.assertEqual(got["next"], ["KB 440685 Cause 보여줘"])
+        # Another document read before the chip (admin decision of 12-11): the way back to it is offered first, each time the
+        # rest is held, and the sentence that names it is not held.
+        parent, calls = self._with_memory()
+        call_tool(parent, "vcenter_query", {"request": "vCenter 로그 디스크 정리 방법"})                # KB 313077 · Resolution
+        call_tool(parent, "ops_query", {"request": chip})
+        for lead in ("직전 답은", "앞서"):
+            got = json.loads(call_tool(parent, "vcenter_query", {"request": "나머지 보여줘"}))
+            self.assertIn("이어서 보여줄 내용이 없습니다 — " + lead, got["reply"])
+            self.assertEqual(got["next"], ["KB 313077 나머지 보여줘", "KB 440685 보여줘"])
+        calls.clear()
+        call_tool(parent, "vcenter_query", {"request": "KB 313077 나머지 보여줘"})
+        self.assertEqual([c[0] for c in calls], ["vcenter_query"])
+        self.assertEqual(logdiskother.before_of("KB 440685 · Resolution" + link, "VCF 9.1 문서 p.529 · VCF Operations (이어서)"),
+                         "VCF 9.1 문서 p.529 · VCF Operations")
+        self.assertEqual(logdiskother.before_of(found, cause), "")                              # the same document: `read`
+        self.assertEqual(logdiskother.before_of(found, ""), "")
+        aside = logdiskother.NotFound("VCF Operations", found, before="VCF 9.1 문서 p.529 · VCF Operations")
+        self.assertTrue(aside.names_before("VCF 9.1 문서 p.529 나머지 보여줘") and aside.names_before("p.529 나머지"))
+        self.assertFalse(aside.names_before("나머지 보여줘") or aside.names_before("p.5290 나머지") or aside.names_before("KB 440685 나머지"))
+        self.assertFalse(logdiskother.NotFound("VCF Operations", found).names_before("p.529 나머지"))
+        # ... and a number the sentence sets aside does not name it (#1044 QA P3-3): "529 말고 나머지" is a bare rest.
+        for words in ("529 말고 나머지 보여줘", "p.529 말고 나머지", "529번은 빼고 나머지 보여줘", "p.529 제외하곤 나머지 보여줘",
+                      "VCF 9.1 문서 p.529 except 나머지"):
+            self.assertFalse(aside.names_before(words), words)
+        # A document read to its end (QA of #1032, P3): its rest is "문서의 끝입니다", so the way back opens it again -- and
+        # the very section the search found, read to its end, is offered without "나머지" as well.
+        ended = logdiskother.NotFound("VCF Operations", found, before="KB 322793 · Resolution", ended=True)
+        self.assertEqual(logdiskother.nothing_to_continue(ended)["next"], ["KB 322793 보여줘", "KB 440685 보여줘"])
+        going = logdiskother.NotFound("VCF Operations", found, before="KB 322793 · Resolution")
+        self.assertEqual(logdiskother.nothing_to_continue(going)["next"], ["KB 322793 나머지 보여줘", "KB 440685 보여줘"])
+        same = logdiskother.NotFound("VCF Operations", found, *logdiskother.read_of(found, found), ended=True)
+        self.assertEqual(logdiskother.nothing_to_continue(same)["next"], ["KB 440685 보여줘"])
+        # A list shown after the document: the document is not the one being read when the chip is pressed (the third flow
+        # of P1 -- the chip went on with the VM list), and the page is one never shown.
+        parent, calls = self._with_memory()
+        call_tool(parent, "vcenter_query", {"request": "VCF Operations log disk full 해결 방법"})
+        call_tool(parent, "vcenter_query", {"request": "VM 목록 보여줘"})
+        call_tool(parent, "ops_query", {"request": chip})
+        got = json.loads(call_tool(parent, "vcenter_query", {"request": "나머지 보여줘"}))
+        self.assertIn("이어서 보여줄 내용이 없습니다 — 직전 답은", got["reply"])
+        self.assertEqual(got["next"], ["KB 440685 보여줘"])
+
+    def test_the_words_that_set_a_number_aside_are_the_same_on_both_sides(self):
+        # The list is written twice by hand -- the lookahead of vCenter's _BARE_ARTICLE (tools.py) and logdiskother._SET_ASIDE
+        # (#1044 QA P3-1). A word only one of them knows makes the two read one sentence differently: vCenter a bare
+        # "나머지", the gateway a document named, and the list from before the chip goes out again (#1044 QA P2-1). Each
+        # word of either list is asked of both.
+        from brcm_mcp import logdiskother
+        from brcm_mcp.handover import asks_for_rest
+        from vcenter_mcp.tools import ToolService
+
+        def words(pattern):
+            start = pattern.index("(?:말고")
+            depth = 0
+            for end in range(start, len(pattern)):
+                depth += (pattern[end] == "(") - (pattern[end] == ")")
+                if depth == 0:
+                    break
+            body = re.sub(r"\(\?:[^()]*\)\?", "", pattern[start + 3:end])          # "제외(?:하고|…)?" -> "제외"
+            return {re.sub(r"\\s\+", " ", word).replace("\\b", "") for word in body.split("|")}
+        ours, theirs = words(logdiskother._SET_ASIDE), words(ToolService._BARE_ARTICLE.pattern)
+        self.assertEqual(ours, theirs)
+        self.assertGreater(len(ours), 10)
+        found = logdiskother.NotFound("VCF Operations", "KB 440685 · Resolution")
+        for word in sorted(ours | theirs):
+            for said in (f"440685 {word} 나머지 보여줘", f"440685번은 {word} 나머지 보여줘"):
+                with self.subTest(said=said):
+                    self.assertIsNone(ToolService._BARE_ARTICLE.search(said))                   # vCenter: no document asked for
+                    self.assertFalse(found.named_in(said))                                      # the gateway: none named
+                    self.assertTrue(asks_for_rest(logdiskother.without_set_aside(said)), logdiskother.without_set_aside(said))
 
     def test_a_remedy_of_the_answer_that_found_nothing_is_not_the_unseen_pages(self):
         # vCenter's follow-up memory is the page set aside: "해결 방법 알려줘" answered "(앞서 본 KB 440685 외)" (review R772-3).
@@ -6400,72 +7235,65 @@ class TestAnotherProductsLogPartitionKeepsTheAnswer(unittest.TestCase):
         call_tool(parent, "ops_query", {"request": "해결 방법 알려줘"})
         self.assertEqual([c[0] for c in calls], ["ops_query"])
 
-    def test_the_record_lives_as_long_as_vcenters_memory_of_the_page(self):
-        # Review R772r2-1·2·4: the "해결 방법" door only right after the answer (or after the gateway's own answers about the page);
-        # the "(이어서)" door until vCenter is called again; a page the user named or saw is theirs.
+    def test_the_record_ends_with_the_next_answer_that_is_not_the_gateways_own(self):
+        # W-779 step 5: of the device that followed vCenter's memory of the page (review R772r2-1·2·4) one record is left --
+        # the last answer was the chip's "찾지 못했습니다". The gateway's own answers about it leave it; any other answer ends
+        # it, and from there what vCenter continues or follows up is what the user was last shown, read from the ledger's
+        # follow (test_cover_discarded: both products' real code -- the vCenter here is a script and reads nothing).
+        from unittest import mock
         chip = "VCF Operations 로그 파티션 정리 문서 찾아줘"
 
-        def remedy_reaches_vcenter(parent, calls, source="vcenter_query"):
+        def asked_of_vcenter(parent, calls, q, source="vcenter_query"):
             calls.clear()
-            got = json.loads(call_tool(parent, source, {"request": "해결 방법 알려줘"}))
-            return "vcenter_query" in [c[0] for c in calls] and "이어 볼 해결 방법이 없습니다" not in str(got.get("reply"))
+            reply = str(json.loads(call_tool(parent, source, {"request": q})).get("reply"))
+            return "vcenter_query" in [c[0] for c in calls] and "이어서 보여줄 내용이 없습니다" not in reply \
+                and "이어 볼 해결 방법이 없습니다" not in reply
 
-        # An answer of another product in between: the remedy is that answer's, and the rest still is not shown -- "앞서", not "직전".
-        parent, calls = self._with_memory()
-        call_tool(parent, "ops_query", {"request": chip})
-        call_tool(parent, "ops_query", {"request": "진행 중 알림 보여줘"})
-        got = json.loads(call_tool(parent, "vcenter_query", {"request": "VM 나머지 보여줘"}))
-        self.assertIn("이어서 보여줄 내용이 없습니다 — 앞서", got["reply"])
-        self.assertNotIn("직전", got["reply"])
-        self.assertEqual(got["next"], ["KB 440685 보여줘"])
-        # vCenter was not asked anything since: its remedy memory is still the page set aside (main: "'… 해결 방법' 관련 문서" from
-        # vCenter for this sentence too) -- held, and said "앞서" (the answer right before was Operations').
-        calls.clear()
-        got = json.loads(call_tool(parent, "ops_query", {"request": "해결 방법 알려줘"}))
-        self.assertEqual(calls, [])
-        self.assertTrue(got["reply"].startswith("앞서 VCF Operations 의 로그 파티션 정리 문서를 찾지 못했다는 답에는"), got)
-        # vCenter asked and failing (not_found): its follow-up memory is that question's, its page memory is not moved.
-        parent, calls = self._with_memory()
-        call_tool(parent, "ops_query", {"request": chip})
-        call_tool(parent, "vcenter_query", {"request": "esx01 상세 정보"})
-        self.assertIn("이어서 보여줄 내용이 없습니다", json.loads(call_tool(parent, "vcenter_query", {"request": "다음 페이지"}))["reply"])
-        self.assertTrue(remedy_reaches_vcenter(parent, calls))
-        # vCenter called by the gateway for another question (a how-to forwarded from Operations): its memory moved on.
+        # The gateway's own answers keep it, worded "앞서" after the first: the rest, the remedy, the rest of another tool.
         parent, calls = self._with_memory()
         call_tool(parent, "ops_query", {"request": chip})
         calls.clear()
-        call_tool(parent, "ops_query", {"request": "vMotion 설정 방법"})
-        self.assertTrue(any(c[0] == "vcenter_query" for c in calls))
-        got = json.loads(call_tool(parent, "vcenter_query", {"request": "나머지 보여줘"}))
-        self.assertNotIn("이어서 보여줄 내용이 없습니다", json.dumps(got, ensure_ascii=False))
-        self.assertTrue(remedy_reaches_vcenter(parent, calls))
-        # The gateway's own answers about the page keep the remedy door, worded "앞서" after the first.
-        parent, calls = self._with_memory()
-        call_tool(parent, "ops_query", {"request": chip})
-        call_tool(parent, "vcenter_query", {"request": "나머지 보여줘"})
+        self.assertIn("— 직전 답은", json.loads(call_tool(parent, "vcenter_query", {"request": "나머지 보여줘"}))["reply"])
         got = json.loads(call_tool(parent, "vcenter_query", {"request": "해결 방법 알려줘"}))
         self.assertTrue(got["reply"].startswith("앞서 VCF Operations 의 로그 파티션 정리 문서를 찾지 못했다는 답에는"))
+        self.assertIn("— 앞서", json.loads(call_tool(parent, "ops_query", {"request": "나머지 보여줘"}))["reply"])
+        self.assertEqual(calls, [])
+        # Another product's answer, vCenter's own -- one that fails too --, a fleet copy's, vCenter asked by the gateway for
+        # another tool's question: each ends it, for the rest and for the remedy.
+        for source, between in (("ops_query", "진행 중 알림 보여줘"), ("vcenter_query", "VM 목록 보여줘"), ("vcenter_query", "esx01 상세 정보"),
+                                ("vcenter_query", "사본 알람 보여줘"), ("ops_query", "vMotion 설정 방법")):
+            for q in ("VM 나머지 보여줘", "해결 방법 알려줘"):
+                with self.subTest(between=between, q=q):
+                    parent, calls = self._with_memory()
+                    call_tool(parent, "ops_query", {"request": chip})
+                    call_tool(parent, source, {"request": between})
+                    self.assertTrue(asked_of_vcenter(parent, calls, q))
         # A `name` is an object's remedy, not the answer before's (N4).
         parent, calls = self._with_memory()
         call_tool(parent, "ops_query", {"request": chip})
         calls.clear()
         got = json.loads(call_tool(parent, "vcenter_query", {"request": "해결 방법 알려줘", "name": "esx11"}))
         self.assertNotIn("이어 볼 해결 방법이 없습니다", str(got.get("reply")))
-        # The same page's other section is not its rest (N1); the page asked by its number is the user's (R772r2-2).
-        for q, head in (("Cause 보여줘", "KB 440685 · Cause"), ("KB 440685 나머지 보여줘", "KB 440685 · Resolution (이어서)"),
-                        ("440685 나머지", "KB 440685 · Resolution (이어서)")):
-            with self.subTest(q=q):
-                parent, calls = self._with_memory()
-                call_tool(parent, "ops_query", {"request": chip})
-                self.assertEqual(json.loads(call_tool(parent, "vcenter_query", {"request": q}))["headline"], head)
-        # A page the user already saw from vCenter is not set aside: its rest is the rest of what they read.
+        # The same page's other section is not its rest (N1); the page asked by its number is the user's (R772r2-2) --
+        # whether the document is read from the ledger or not, where they read no other section of it.
+        for env in ({}, {"BRCM_LEDGER_FOLLOW": "off"}):
+            for q, head in (("Cause 보여줘", "KB 440685 · Cause"), ("KB 440685 나머지 보여줘", "KB 440685 · Resolution (이어서)"),
+                            ("440685 나머지", "KB 440685 · Resolution (이어서)")):
+                with self.subTest(q=q, env=env), mock.patch.dict(os.environ, env):
+                    parent, calls = self._with_memory()
+                    call_tool(parent, "ops_query", {"request": chip})
+                    self.assertEqual(json.loads(call_tool(parent, "vcenter_query", {"request": q}))["headline"], head)
+        # A page the user already saw from vCenter (G-61 (나)): a bare rest right after the "찾지 못했습니다" answer is not
+        # continued and offers the page by its number; that sentence continues it.
         parent, calls = self._with_memory(chip_answer=self.UNSEEN)
         call_tool(parent, "vcenter_query", {"request": "VCF Operations log disk full 해결 방법"})   # the user's own: KB 440685
         call_tool(parent, "ops_query", {"request": chip})
-        self.assertEqual(json.loads(call_tool(parent, "vcenter_query", {"request": "나머지 보여줘"}))["headline"],
+        got = json.loads(call_tool(parent, "vcenter_query", {"request": "나머지 보여줘"}))
+        self.assertIn("이어서 보여줄 내용이 없습니다", got["reply"])
+        self.assertIn("KB 440685 나머지 보여줘", json.dumps(got, ensure_ascii=False))
+        self.assertEqual(json.loads(call_tool(parent, "vcenter_query", {"request": "KB 440685 나머지 보여줘"}))["headline"],
                          "KB 440685 · Resolution (이어서)")
-        # vCenter called again -- as the tool chosen or by the gateway for another tool -- ends the record: the same page found by
-        # the user's own question is theirs, and its rest is shown.
+        # The same page found by the user's own question after the chip is theirs, and its rest is shown.
         for source, q in (("vcenter_query", "라이선스 서버 상태 문서"), ("ops_query", "vMotion 설정 방법")):
             with self.subTest(source=source, q=q):
                 parent, calls = self._with_memory(same_page_for=q.split()[0])
@@ -6475,11 +7303,6 @@ class TestAnotherProductsLogPartitionKeepsTheAnswer(unittest.TestCase):
                 self.assertIn("vcenter_query", [c[0] for c in calls])
                 self.assertEqual(json.loads(call_tool(parent, "vcenter_query", {"request": "나머지 보여줘"}))["headline"],
                                  "KB 440685 · Resolution (이어서)")
-        # A fleet copy's answer is another vCenter's: the mounted one still keeps the page (N2).
-        parent, calls = self._with_memory()
-        call_tool(parent, "ops_query", {"request": chip})
-        call_tool(parent, "vcenter_query", {"request": "사본 알람 보여줘"})
-        self.assertIn("이어서 보여줄 내용이 없습니다", json.loads(call_tool(parent, "vcenter_query", {"request": "나머지 보여줘"}))["reply"])
 
     def test_a_page_that_names_vcenter_is_not_vcenters_log_partition_page(self):
         # KB 326216 (a greyed-out virtual disk editor) says "a fresh backup of the vCenter Server": not vCenter's log partition
@@ -6728,9 +7551,9 @@ class TestTheLengthLimitAtTheDoor(unittest.TestCase):
                 with self.subTest(tool=name, long=long[:4]):
                     seen.clear()
                     args = {"metric": long, "top": 3} if name == "ops_top_n" else {"request": long}
-                    start = time.perf_counter()
+                    start = time.process_time()
                     out = json.loads(call_tool(m, name, args))
-                    self.assertLess(time.perf_counter() - start, 1.0)
+                    self.assertLess(time.process_time() - start, 1.0)
                     self.assertEqual(seen, [])
                     self.assertEqual(out["error"], "request_too_long")
                     self.assertNotIn(long[:100], json.dumps(out, ensure_ascii=False))
@@ -6894,8 +7717,8 @@ class TestTheLifecycleTableIsADocumentAnswer(unittest.TestCase):
         async def go():
             out = []
             async with Client(parent) as c:
-                for tool, question in questions:
-                    r = await c.call_tool(tool, {"request": question}, raise_on_error=False)
+                for tool, question, *more in questions:             # a third item: more arguments ({"name": ...})
+                    r = await c.call_tool(tool, {"request": question, **(more[0] if more else {})}, raise_on_error=False)
                     out.append("".join(getattr(x, "text", "") for x in r.content))
             return out
         return asyncio.run(go()), calls
@@ -7227,7 +8050,13 @@ class TestTheLifecycleTableIsADocumentAnswer(unittest.TestCase):
                     one, other = self.converse([("vcenter_query", first), (tool, follow)])
                     self.assertIn("| vSphere 6.0 |", one[0].replace("**", ""))
                     self.assertEqual(other[1], [])
-                    self.assertEqual(other[0].strip(), EOS_LIST_NO_MORE)
+                    said = other[0].strip()
+                    if follow.isascii():
+                        # An English follow-up is answered in English (#654): the same sentence under the gateway's line.
+                        from brcm_mcp.language import ENGLISH_LINE
+                        self.assertTrue(said.startswith(ENGLISH_LINE + "\n\n"), said)
+                        said = said[len(ENGLISH_LINE):].strip()
+                    self.assertEqual(said, EOS_LIST_NO_MORE)
         # Asked again, and after the table "다른 버전은?" gave: still that table's follow-up.
         out = self.converse([("nsx_query", "vSphere 5.5 와 7 지원 종료일"), ("vcenter_query", "다른 버전은?"),
                              ("vcenter_query", "다른 버전은?")])
@@ -7354,8 +8183,13 @@ class TestTheLifecycleTableIsADocumentAnswer(unittest.TestCase):
 
     def test_the_neighbours_keep_their_answers(self):
         # NSX's own product named: the other documents are not asked.
-        text, calls = self.ask("NSX 4.1 지원 종료일")
+        text, calls = self.ask("NSX 9 지원 종료일")
         self.assertEqual(calls, ["nsx"])
+        self.assertNotIn("EoGS²", text)
+        # But NSX 4.x's date is a sourced one of vCenter's (vcf_eos, 2026-12-24), not a page of NSX's manual, and not vSphere's table.
+        text, calls = self.ask("NSX 4.1 지원 종료일")
+        self.assertEqual(calls, ["vcenter"])
+        self.assertIn("VMware NSX 4.x 의 지원 종료(End of Service)는 2027-10-11 입니다. 출처: Broadcom KB 456708", text)
         self.assertNotIn("EoGS²", text)
         # A vCenter question NSX has no page for still goes to vCenter's article, as before.
         text, calls = self.ask("vCLS VM 이 없어졌어 왜 그래?")
@@ -7640,12 +8474,8 @@ class TestDocumentQuestionsAskedOfLogs(unittest.TestCase):
         from brcm_mcp.handover import pre_route
         return pre_route(tool, q, {}, last, mounted or self.MOUNTED)
 
-    # The clock in an answer ("11-22 17:32 ~ 11-23 17:32", a line's "~ 16:47") moves between two asks a second apart.
-    _CLOCK = re.compile(r"\d\d-\d\d(?= \d\d:\d\d)|\d\d:\d\d(?::\d\d)?|17\d{11}|직전 \d+분")
-
     def same(self, a, b):
-        return self._CLOCK.sub("<t>", json.dumps(a, ensure_ascii=False, sort_keys=True)) == \
-            self._CLOCK.sub("<t>", json.dumps(b, ensure_ascii=False, sort_keys=True))
+        return still(json.dumps(a, ensure_ascii=False, sort_keys=True)) == still(json.dumps(b, ensure_ascii=False, sort_keys=True))
 
     def main_answer(self, q, tool="logs_query", starter=True):
         """main's answer: BRCM_LOGS_DOCS=off turns every part of this off (no route, no line, no chip).
@@ -7778,7 +8608,7 @@ class TestDocumentQuestionsAskedOfLogs(unittest.TestCase):
         # logs_mcp unreadable every sentence is a value question: the route is off (main), not guessed.
         import logging
         from unittest import mock
-        from brcm_mcp import backends, logsdocs
+        from brcm_mcp import backends, handover, logsdocs
         from logs_mcp.timewin import parse_window
         for q in self.PERIOD + ("지난 1시간 로그 확인 방법", "어제 로그 수집 방법"):
             with self.subTest(q=q):
@@ -7787,6 +8617,11 @@ class TestDocumentQuestionsAskedOfLogs(unittest.TestCase):
         for q in ("로그 번들 수집 방법 알려줘", "syslog 포워딩 설정하려면", "로그 확인 방법"):
             with self.subTest(q=q):
                 self.assertFalse(backends.logs_reads_period(q))
+        # A month beside a how-to: Logs reads the month since 12-29, and the question is the documents' still.
+        for q in ("작년 vCenter 로그 번들 수집 방법", "12월 패치 후 로그 번들 수집 방법", "11월 로그 번들 수집 방법", "다음 달부터 syslog 전송 설정 방법"):
+            with self.subTest(q):
+                self.assertFalse(backends.logs_reads_period(q))
+                self.assertEqual([t for t, _ in handover.pre_route("logs_query", q, {}, None, {"vcenter_query", "logs_query"})], ["vcenter_query"])
         with mock.patch.object(backends, "_warned", set()), mock.patch.dict(sys.modules, {"logs_mcp.timewin": None}):
             logging.disable(logging.CRITICAL)
             try:
@@ -7959,7 +8794,7 @@ class TestDocumentQuestionsAskedOfLogs(unittest.TestCase):
         out = lab.ask("logs_query", "vCenter 로그 위치")
         self.assertEqual(self.asked(lab)[-1:], ["logs_query"])
         self.assertEqual((turn.last_product, turn.answers), ("logs", before + 1))       # Logs' answer, once
-        self.assertEqual((turn.vc_called, turn.where_chips, turn.dropped), (0, (), None))
+        self.assertEqual((turn.where_chips, turn.dropped), ((), None))
         self.assertNotIn(logsdocs.LOG_PLACE_MARK, json.dumps(out, ensure_ascii=False))
         # The rows: the user's answer, from vCenter -- booked as any vCenter answer is, once.
         lab = self.lab()
@@ -7968,7 +8803,7 @@ class TestDocumentQuestionsAskedOfLogs(unittest.TestCase):
         before = turn.answers
         out = lab.ask("logs_query", "vmkernel 로그 어디 있어?")
         self.assertEqual((turn.last_product, turn.answers), ("vcenter", before + 1))
-        self.assertEqual((turn.vc_called, turn.dropped), (2, None))
+        self.assertIsNone(turn.dropped)
         self.assertEqual(turn.where_chips, tuple(out["next"][:-1]))
         from brcm_mcp.handover import NEXT_TURN
         self.assertIn(NEXT_TURN, str(out.get("note")))                                  # steered as a document answer is
@@ -8044,8 +8879,7 @@ class TestDocumentQuestionsAskedOfLogs(unittest.TestCase):
                     self.assertLess(took, 10, f"{took:.1f} s")
                     self.assertEqual(lab.calls, [("vcenter_query", logsdocs.where_request(q), ""), ("logs_query", q, "")])
                     self.is_mains(out, self.main_answer(q, starter=False), logs_document_chip(q))
-                    self.assertEqual((self.turn(lab).dropped, self.turn(lab).last_product, self.turn(lab).vc_called),
-                                     (None, "logs", 0))
+                    self.assertEqual((self.turn(lab).dropped, self.turn(lab).last_product), (None, "logs"))
 
     def test_the_component_answers_chips_open_what_they_say(self):
         # The component answer's own chip has 로그 in its title ("ESXi 호스트 로그 위치 (p.1) 보여줘"): asked of logs_query --
@@ -8419,10 +9253,11 @@ class TestDocumentQuestionsAskedOfLogs(unittest.TestCase):
         out = lab.ask("logs_query", "auth 로그 수집 방법")
         self.assertEqual([c[0] for c in lab.calls], ["vcenter_query", "logs_query"])
         self.assertTrue(self.same(out, self.main_answer("auth 로그 수집 방법")), str(out)[:300])
-        # The vCenter answer was asked and dropped: the turn says so, so a "나머지" handed to vCenter next does not continue a
-        # page the user never saw (dropped_rest; M6 of R782-6).
+        # The vCenter answer was asked and dropped: the turn is put back and booked as Logs', so the bare "나머지" is Logs'
+        # (M6 of R782-6). No record of the dropped answer is kept for it since W-779 step 5 -- what vCenter would continue
+        # it reads from the ledger's follow, where an answer the user did not get is not written (test_cover_dropped_paths).
         turns = [t for m in lab.parent.middleware for t in getattr(m, "_turns", {}).values()]
-        self.assertEqual([t.dropped for t in turns], ["vcenter"])
+        self.assertEqual([t.dropped for t in turns], [None])
         self.assertEqual([t.last_product for t in turns], ["logs"])
         import test_incident as TI
         lab = TI.Lab(vc="down")
@@ -8430,6 +9265,22 @@ class TestDocumentQuestionsAskedOfLogs(unittest.TestCase):
         self.assertEqual([c[0] for c in lab.calls], ["vcenter_query", "logs_query"])
         self.assertTrue(str(out.get("reply") or "").startswith("로그(Logs)"), str(out)[:300])
         self.assertNotIn("문서에서 찾아줘", json.dumps(out, ensure_ascii=False))
+
+    def test_a_sentence_sent_to_the_documents_is_not_one_that_gets_the_chip(self):
+        # QA of #1052, P3-2. When the documents had nothing and Logs answers (the refusal test above), no chip is added.
+        # Two things say so: the route's own flag (handover's fell_back) and the shape -- only a clear procedure is sent to
+        # the documents (LOGS_DOCS), only an unclear how-to or a component's place gets the chip (_logs_document_chip).
+        # The shape alone decides today, which is why switching the flag off changes no answer and no assertion on an
+        # answer can tell. If a shape ever comes to be both, this fails and the flag needs a test of its own.
+        from brcm_mcp import handover as H, logsdocs
+        said = sorted({q for v in vars(type(self)).values() if isinstance(v, tuple) and v and all(isinstance(q, str) for q in v)
+                       for q in v})
+        mounted = {"vcenter_query", "nsx_query", "ops_query", "logs_query"}
+        sent = [q for q in said if H.LOGS_DOCS in [why for _tool, why in H.pre_route("logs_query", q, {"request": q}, None, mounted, None)]]
+        chipped = [q for q in said if H.logs_document_shape(q) in (logsdocs.AMBIGUOUS, logsdocs.COMPONENT)]
+        self.assertGreater(len(sent), 10)
+        self.assertGreater(len(chipped), 30)
+        self.assertEqual(sorted(set(sent) & set(chipped)), [])
 
     def test_switched_off_is_main(self):
         from unittest import mock
@@ -8483,6 +9334,453 @@ class TestDocumentQuestionsAskedOfLogs(unittest.TestCase):
                 # ... and from the documents' tool it is Logs' in one call.
                 self.assertEqual(self.routes(chip, tool="vcenter_query", last="vcenter"), [("logs_query", LOGS_LINES_CHIP)])
 
+
+class TestTheRungsOfPreRoute(unittest.TestCase):
+    """The shape every rung of handover._RUNGS keeps (BACKLOG #67): pre_route asks them in a loop and two rungs ask
+    the ones after themselves, so one rung of another shape breaks only on the sentence that reaches it."""
+
+    def test_each_rung_is_listed_once_and_says_why_it_exists(self):
+        from brcm_mcp import handover
+        names = [rung.__name__ for rung in handover._RUNGS]
+        # Listed twice, a rung answers at its first place and _rungs_after(rung) starts there too.
+        self.assertEqual(len(names), len(set(names)))
+        for rung in handover._RUNGS:
+            with self.subTest(rung=rung.__name__):
+                self.assertIs(getattr(handover, rung.__name__), rung)
+                # The docstring is the comment the inline code carried, with its QA date: the reason the rung is there.
+                self.assertTrue((rung.__doc__ or "").strip())
+
+    def test_the_host_list_is_the_whole_sentence(self):
+        # #953 C-06: an allow-list. What NSX answers by itself, a name, a cause, a how-to and a thing to do stay.
+        from brcm_mcp import handover
+        from nsx_mcp.routes import match_route
+        for q in ("ESXi 호스트 목록이랑 연결 상태 보여줘", "호스트 목록 보여줘", "호스트 리스트", "호스트 몇 대야?", "호스트 상태 알려줘",
+                  "연결 끊긴 호스트 보여줘", "호스트 연결이 끊긴 게 있어?", "호스트 전원 상태 확인해줘", "유지보수 모드인 호스트 있어?",
+                  "vCenter 호스트 목록 조회해줘", "모든 호스트들의 연결 상태를 보여주세요", "Show me the ESXi hosts",
+                  "list hosts and connection state", "how many hosts are there?",
+                  # QA of #1158: the condition vCenter picks its hosts by, and a state left out.
+                  "연결 안 된 호스트 있어?", "응답 없는 호스트 있어?", "연결되지 않은 호스트 목록", "연결되어 있지 않은 호스트", "hosts not connected", "연결 끊긴 호스트 빼고 보여줘", "접속 안 되는 호스트 알려줘",
+                  "not responding hosts", "which hosts are disconnected?", "유지보수 모드 아닌 호스트 보여줘", "유지보수 모드인 호스트 제외하고 목록",
+                  "유지보수 모드 호스트 빼고 보여줘"):
+            with self.subTest(q):
+                self.assertTrue(handover.asks_host_list(q))
+                self.assertIsNone(match_route(q))              # nothing NSX would have answered
+        for q in ("NSX 호스트 목록 보여줘", "호스트 트랜스포트 노드 상태 보여줘", "호스트 스위치 모드 보여줘", "TEP 있는 호스트 목록",
+                  "esx08 호스트 상태 보여줘", "ks-mgmt-cl01 호스트 목록 보여줘", "호스트 연결 끊김 원인 알려줘", "호스트 목록 확인 방법",
+                  "호스트 연결해줘", "호스트 전원 꺼줘", "호스트 유지보수 모드 해제해줘", "호스트 인증서 상태 보여줘", "호스트별 VM 목록 보여줘",
+                  "세그먼트에 연결 안 된 호스트", "NSX 에 연결 안 된 호스트 있어?", "TEP 응답 없는 호스트", "TZ 에 연결되지 않은 호스트 목록", "연결된 호스트 보여줘", "연결된 호스트 말고 보여줘",
+                  "컨트롤러 연결 안 된 호스트 있어?", "연결 안 된 트랜스포트 노드 있어?", "연결 안 된 호스트 조치 방법", "응답 없는 호스트 원인",
+                  "어제 연결 끊긴 호스트 있어?", "호스트 말고 목록 보여줘", "유지보수 모드 호스트 말고도 있어?", "이 호스트 연결 안 된 거야?",
+                  "이 호스트들 목록", "지원 종료된 ESXi 호스트 있어?", "호스트", "목록 보여줘", ""):
+            with self.subTest(q):
+                self.assertFalse(handover.asks_host_list(q))
+
+    def test_the_host_list_moves_from_nsx_query_alone(self):
+        from brcm_mcp import handover
+        everything = {"vcenter_query", "nsx_query", "ops_query", "logs_query"}
+
+        def route(source="nsx_query", mounted=everything, named=False):
+            return handover._host_list(handover._Call(source, "호스트 목록 보여줘", {}, None, mounted, None, "", named))
+        self.assertEqual(route(), [("vcenter_query", "host list")])
+        self.assertIsNone(route(source="ops_query"))
+        self.assertIsNone(route(mounted=everything - {"vcenter_query"}))
+        self.assertIsNone(route(named=True))
+
+    # What an Operations tool hands to vCenter since 158 of 12-28, and the neighbours it keeps. (request, name)
+    def _from_ops(self, why, moved, kept):
+        from brcm_mcp.handover import pre_route
+        everything = {"vcenter_query", "nsx_query", "ops_query", "logs_query", "logs_incident"}
+        for tool in ("ops_query", "ops_top_n"):
+            for q, name in moved:
+                with self.subTest(tool=tool, q=q, name=name):
+                    self.assertEqual(pre_route(tool, q, {"name": name}, None, everything), [("vcenter_query", why)])
+                    self.assertEqual(pre_route(tool, q, {"name": name}, None, everything - {"vcenter_query"}), [])
+            for q, name in kept:
+                with self.subTest(tool=tool, kept=q, name=name):
+                    self.assertNotIn(("vcenter_query", why), pre_route(tool, q, {"name": name}, None, everything))
+
+    def test_a_hosts_state_asked_of_operations_is_vcenters(self):
+        self._from_ops("host list", [(q, "") for q in (
+            "유지보수 모드인 호스트 있어?", "연결 끊긴 호스트 있어?", "응답 없는 호스트 있어?", "꺼진 호스트 있어?", "호스트 연결 상태 보여줘",
+            "which hosts are disconnected?", "hosts in maintenance mode")]
+            + [("연결 끊긴 호스트 있어?", "호스트"), ("유지보수 모드인 호스트 있어?", "HostSystem")], [(q, "") for q in (
+                # A period, a history, a cause: Operations' (#1164). Its own list, and what it measures.
+                "지난주 끊긴 호스트 있어?", "연결 끊긴 원인", "호스트 연결 끊긴 원인", "호스트 언제 끊겼어?", "연결이 끊겼던 호스트", "연결 끊긴 적 있는 호스트",
+                "호스트 연결 끊김 이력", "호스트 연결 끊김 목록", "최근 30일 연결 끊긴 호스트", "어제 유지보수 모드였던 호스트 있어?", "호스트 유지보수 모드 알림",
+                "호스트 목록 보여줘", "호스트 상태 보여줘", "호스트 현황", "호스트 전원", "호스트 전원 사용량", "유지보수 모드 호스트 CPU 사용률", "이 호스트 연결 상태")]
+            + [("연결 끊긴 호스트 있어?", "esx08.rainbow.lab")])
+
+    def test_a_free_percent_of_the_datastores_is_vcenters(self):
+        self._from_ops("datastore usage now", [(q, "") for q in (
+            "여유 공간이 20% 미만인 데이터스토어 있어?", "남은 공간이 10% 미만인 데이터스토어", "여유 공간 20퍼센트 이하 데이터스토어 목록", "데이터스토어 여유율 20% 미만",
+            "데이터스토어 중 여유 공간이 20% 미만인 것", "여유가 15% 미만인 데이터스토어 몇 개야?")]
+            + [("여유 공간이 20% 미만인 데이터스토어 있어?", "데이터스토어")], [(q, "") for q in (
+                "여유 공간이 20GB 미만인 데이터스토어 있어?", "지난주 여유 공간이 20% 미만인 데이터스토어", "여유 공간이 20% 미만이 아닌 데이터스토어",
+                "여유 공간이 20% 미만인 데이터스토어 말고", "여유 공간이 20% 미만인 데이터스토어에 할당된 VM 목록", "여유 공간이 20% 미만인 데이터스토어 알림",
+                "여유 용량이 20% 미만인 클러스터", "이 데이터스토어 여유 공간 20% 미만이야?", "sc-nfs01-ds 데이터스토어 여유 공간 20% 미만이야?",
+                "여유 공간이 20% 미만인 것 있어?", "여유 공간 20% 미만", "데이터스토어 여유 공간이 20% 미만인 데이터스토어",
+                "여유 공간이 20% 미만이었던 데이터스토어 있었어?", "데이터스토어 여유 공간 추이")])
+
+    def test_the_vms_by_what_they_were_given_are_vcenters(self):
+        from brcm_mcp.handover import vm_allocation_question
+        self._from_ops("vm allocation ranking", [(q, "") for q in (
+            "메모리를 가장 많이 할당받은 VM 5개는?", "CPU를 가장 많이 할당받은 VM 5개 보여줘", "vCPU 가장 많이 할당된 VM 5개", "메모리 할당량이 가장 큰 VM 3개",
+            "메모리 할당량 상위 5개 VM", "가장 많은 메모리를 할당받은 VM 5개", "디스크를 가장 많이 할당받은 VM 5개", "디스크를 가장 많이 할당받은 VM 5개와 그 VM들이 쓰는 데이터스토어")]
+            + [("메모리를 가장 많이 할당받은 VM 5개는?", "VM")], [(q, "") for q in (
+                "메모리 많이 쓰는 VM", "메모리를 가장 많이 쓰는 VM 5개 보여줘", "메모리 사용률 높은 VM 5개", "할당량 대비 메모리 사용률 높은 VM", "메모리를 과하게 할당받은 VM",
+                "메모리를 가장 많이 할당받은 호스트", "ks-mgmt-cl01 에서 메모리를 가장 많이 할당받은 VM 5개", "메모리를 가장 많이 할당받은 VM 5개의 사용률",
+                "메모리를 가장 많이 할당받은 VM 5개 추이", "메모리를 가장 많이 할당받은 VM 5개와 그 VM들이 쓰는 데이터스토어", "CPU를 가장 많이 할당받은 VM 3개의 데이터스토어", "CPU 를 가장 많이 할당받은 VM 말고", "vGPU를 가장 많이 할당받은 VM")])
+        # 159, 12-29: these were rankings by CPU usage.
+        self._from_ops("vm allocation ranking", [(q, "") for q in (
+            "VM 디스크 할당 용량 상위 5개", "디스크 큰 VM 5개", "디스크 할당 용량 큰 VM 상위 5개", "프로비저닝 용량 큰 VM 5개")], [(q, "") for q in (
+                "VM 디스크 사용량 상위 5개", "디스크 사용량 큰 VM 5개", "디스크 큰 데이터스토어 5개", "디스크 높은 VM", "VM 디스크 상위 5개", "디스크 상위 5개 VM", "디스크 큰 VM 5개 추이", "디스크 큰 VM 5개 이상", "디스크 여유 큰 VM 5개", "디스크 용량 상위 5개")])
+        self.assertEqual(vm_allocation_question("VM 디스크 할당 용량 상위 3개"), "디스크를 가장 많이 할당받은 VM 3개와 그 VM들이 쓰는 데이터스토어")
+        # vCenter sorts by the given disk only in the table with the datastores: a disk ranking asks for that one.
+        asked = "디스크를 가장 많이 할당받은 VM {}개와 그 VM들이 쓰는 데이터스토어"
+        self.assertEqual(vm_allocation_question("디스크를 가장 많이 할당받은 VM 7개는?"), asked.format(7))
+        self.assertEqual(vm_allocation_question("디스크 할당량이 가장 큰 VM"), asked.format(5))
+        for q in (asked.format(5) + " 보여줘", "메모리를 가장 많이 할당받은 VM 5개는?"):
+            self.assertEqual(vm_allocation_question(q), q)
+
+    def test_sts_failed_vmotion_and_evaluation_are_vcenters(self):
+        self._from_ops("sts certificate", [("STS 인증서 만료일", ""), ("STS 서명 인증서 상태", ""), ("STS 인증서 만료일", "STS")], [(q, "") for q in (
+            "30일 안에 만료되는 인증서", "인증서 만료일", "VCF 인증서 만료일", "SDDC Manager STS 인증서 만료일", "VCF STS 인증서 만료일", "NSX STS 인증서 만료일", "플릿 STS 인증서 만료일", "STS 인증서 교체 방법", "STS 인증서 알림", "vCenter 인증서 만료일")])
+        self._from_ops("failed vmotion", [("실패한 vMotion 있어?", ""), ("최근 vMotion 실패 이력 보여줘", ""), ("실패한 vMotion 있어?", "vMotion"),
+                                          ("bvx-dev vMotion 실패 이력", "bvx-dev")], [(q, "") for q in (
+            "vMotion 횟수", "지난 24시간 DRS vMotion 횟수", "vMotion 실패 알림", "vMotion 실패 원인", "vMotion 현황", "vMotion 문제 있어?", "vMotion 실패 해결 방법")]
+            + [("실패한 vMotion 있어?", "esx08")])
+        self._from_ops("evaluation licence", [("평가판으로 도는 호스트 있어?", ""), ("esx08 평가판이야?", ""), ("평가판으로 도는 호스트 있어?", "호스트")]
+            + [(q, "") for q in ("평가판 라이선스 쓰는 호스트", "어떤 호스트가 평가판이야?", "평가판 호스트 몇 대야?", "평가판으로 돌고 있는 호스트 알려줘", "평가판 vCenter 있어?",
+                                 "vSphere 평가판 남은 기간", "esx08.rainbow.lab 평가 모드야?", "hosts running on evaluation license", "is any host on evaluation mode?")], [(q, "") for q in (
+            # Anything else asked of those hosts (QA, 12-28): a metric, a period, an outcome, another product's licence.
+            "평가판 호스트 CPU 사용률", "평가판 호스트 CPU 사용률 상위 5개", "평가판 호스트 메모리 사용률 추이", "지난달 평가판이던 호스트", "평가판 만료되면 호스트 어떻게 돼?",
+            "평가판 아닌 호스트 있어?", "평가판 호스트에 있는 VM", "평가판 호스트 가동 시간", "평가판 호스트 전원 상태", "평가판 호스트가 뭐야?", "평가판 호스트 알림",
+            "VCF 평가판 호스트 있어?", "Aria 평가판 호스트", "SDDC Manager 평가판 vCenter 있어?", "NSX 평가판으로 도는 호스트 있어?", "플릿 평가판 호스트", "평가판 라이선스 있어?",
+            "라이선스 만료일", "VCF 라이선스 평가판이야?", "NSX 평가판이야?", "평가판 만료 알림", "평가판이 뭐야?", "Operations 평가판 언제 끝나?")])
+
+    def test_the_number_of_networks_asked_of_operations_is_vcenters(self):
+        self._from_ops("network count", [("네트워크 몇 개야?", ""), ("네트워크 개수 알려줘", ""), ("네트워크가 총 몇 개 있어?", ""), ("네트워크 몇 개야?", "네트워크")], [(q, "") for q in (
+            "세그먼트 몇 개야?", "네트워크 알림 몇 개야?", "네트워크 드롭 몇 개야?", "네트워크 사용량", "네트워크 목록 보여줘", "VM 네트워크 몇 개야?", "지난주 네트워크 몇 개였어?", "네트워크 문제 몇 개야?")]
+            + [("네트워크 몇 개야?", "esx08")])
+
+    def test_the_number_of_networks_asked_of_nsx_is_vcenters(self):
+        from brcm_mcp.handover import pre_route
+        everything = {"vcenter_query", "nsx_query", "ops_query", "logs_query"}
+        for q in ("네트워크 몇 개야?", "네트워크 개수 알려줘", "네트워크가 총 몇 개 있어?"):
+            with self.subTest(q):
+                self.assertEqual(pre_route("nsx_query", q, {}, None, everything), [("vcenter_query", "network count")])
+        for q in ("세그먼트 몇 개야?", "NSX 네트워크 몇 개야?", "네트워크 어댑터 몇 개야?", "네트워크 목록 보여줘", "네트워크 드롭 몇 개야?", "네트워크 상태"):
+            with self.subTest(q):
+                self.assertEqual(pre_route("nsx_query", q, {}, None, everything), [])
+
+    def test_a_continuation_is_asked_first(self):
+        # "나머지 보여줘" has none of the words the other rungs look for and must not be read by them.
+        from brcm_mcp import handover
+        self.assertIs(handover._RUNGS[0], handover._paging)
+
+    def test_no_rung_left_means_the_chosen_tool_answers(self):
+        from brcm_mcp import handover
+        last = handover._RUNGS[-1]
+        self.assertEqual(self.after(handover, last, "vcenter_query", "호스트 목록 보여줘"), [])
+
+    @staticmethod
+    def after(handover, rung, source, request):
+        call = handover._Call(source, request, {}, None, {"vcenter_query", "nsx_query", "ops_query", "logs_query"}, None, "", False)
+        return handover._rungs_after(rung, call)
+
+    def test_the_rungs_after_one_start_right_after_it(self):
+        # _packet_drop and _infra ask "what would the rest have said": starting AT the rung asks it again (it calls
+        # _rungs_after -- no end), starting one later skips the rung whose turn it was. Review R923 (P2-3): the shape
+        # tests passed with index(rung) in place of index(rung) + 1.
+        from unittest import mock
+        from brcm_mcp import handover
+        asked = []
+
+        def rung(name, answer):
+            def ask(c):
+                asked.append(name)
+                return answer
+            return ask
+        first, second, third, fourth = rung("first", [("a", "1")]), rung("second", None), rung("third", [("c", "3")]), rung("fourth", [("d", "4")])
+        with mock.patch.object(handover, "_RUNGS", (first, second, third, fourth)):
+            self.assertEqual(self.after(handover, first, "vcenter_query", "x"), [("c", "3")])
+            self.assertEqual(asked, ["second", "third"])
+            self.assertEqual(self.after(handover, third, "vcenter_query", "x"), [("d", "4")])
+            # [] is an answer ("stay"), not "nothing to say": the rungs behind it are not asked.
+            del asked[:]
+            with mock.patch.object(handover, "_RUNGS", (first, rung("stay", []), third)):
+                self.assertEqual(self.after(handover, first, "vcenter_query", "x"), [])
+            self.assertEqual(asked, ["stay"])
+
+    def test_each_rung_takes_the_call_as_one_argument(self):
+        # Eight positional arguments were followed through the rungs (46 at the merge) by hand; a rung of the old shape would raise only
+        # for the sentence that gets as far as it.
+        import inspect
+        from brcm_mcp import handover
+        for rung in handover._RUNGS:
+            with self.subTest(rung=rung.__name__):
+                self.assertEqual(list(inspect.signature(rung).parameters), ["c"])
+
+
+
+class TestGatewayCapsFollowTheModelLength990(unittest.TestCase):
+    """#990 (decision A): the gateway's own caps (_chars, vmtopo.vcenter_cap) scale like the products' Config caps."""
+
+    def _env(self, **env):
+        import os
+        from unittest import mock
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("BRCM_") and not k.endswith("_CHARS")}
+        clean.update(env)
+        return mock.patch.dict(os.environ, clean, clear=True)
+
+    def test_unset_is_the_value_as_written_and_a_longer_model_doubles_it(self):
+        from brcm_mcp import incident, vmtopo
+        with self._env():
+            self.assertEqual(incident.cap(), 2800)
+            self.assertEqual(vmtopo.vcenter_cap(), 2800)
+        with self._env(LOGS_MAX_RESPONSE_CHARS="1500", VC_MAX_RESPONSE_CHARS="1000"):
+            self.assertEqual(incident.cap(), 1500)
+            self.assertEqual(vmtopo.vcenter_cap(), 1000)
+        with self._env(BRCM_MAX_MODEL_LEN="32768", LOGS_MAX_RESPONSE_CHARS="1500", VC_MAX_RESPONSE_CHARS="1000"):
+            self.assertEqual(incident.cap(), 3000)
+            self.assertEqual(vmtopo.vcenter_cap(), 2000)
+            self.assertEqual(incident._chars("BRCM_NOT_SET_CHARS"), 5600)
+
+    def test_every_gateway_cap_function_doubles_at_twice_the_length(self):
+        # R999 P2-2·P3-a: one row per cap the gateway computes, the code defaults included (starter._limit's 2800 was not).
+        from brcm_mcp import (charts, incident, infra, infraline, issues, logdiskother, logsdocs, starter, targets,
+                              vccolour, vmtopo)
+        rows = (("incident.cap", incident.cap), ("issues.cap", issues.cap), ("infra.cap", infra.cap),
+                ("targets.cap", targets.cap), ("vccolour.cap", vccolour.cap), ("vmtopo.vcenter_cap", vmtopo.vcenter_cap),
+                ("charts.cap", lambda: charts.cap("ops_query")), ("infraline.cap", lambda: infraline.cap("ops")),
+                ("logdiskother.cap", lambda: logdiskother.cap("nsx_query")), ("logsdocs.cap", lambda: logsdocs.cap("logs_query")),
+                ("starter._limit", lambda: starter._limit("ops", own=True)))
+        for label, fn in rows:
+            with self.subTest(cap=label):
+                with self._env():
+                    off = fn()
+                with self._env(BRCM_MAX_MODEL_LEN="32768"):
+                    on = fn()
+                self.assertEqual(on, off * 2, (off, on))
+
+    def test_an_unreadable_length_is_factor_one_and_logged_once_and_a_junk_vc_cap_still_scales(self):
+        from brcm_mcp import incident, vmtopo
+        incident._SCALE_WARNED = False
+        with self._env(BRCM_MAX_MODEL_LEN="32k"), self.assertLogs("brcm_mcp", level="WARNING") as logs:
+            self.assertEqual(incident.model_scale(), 1.0)
+            self.assertEqual(incident.model_scale(), 1.0)
+        self.assertEqual(len(logs.records), 1)
+        with self._env(BRCM_MAX_MODEL_LEN="32768", VC_MAX_RESPONSE_CHARS="junk"):
+            self.assertEqual(vmtopo.vcenter_cap(), 5600)
+
+    def test_the_gateway_and_a_product_read_the_same_cap(self):
+        from brcm_mcp import incident
+        import vcenter_mcp.config as vc_config
+        for top in ("4096", "32768"):
+            with self._env(BRCM_MAX_MODEL_LEN=top, VC_MAX_RESPONSE_CHARS="1000"):
+                self.assertEqual(incident._chars("VC_MAX_RESPONSE_CHARS"), vc_config.Config.from_env().max_response_chars)
+        for top in ("0", "16384", "8192", "65536", "1048576", "junk"):
+            with self._env(BRCM_MAX_MODEL_LEN=top):
+                self.assertEqual(incident.scaled(1234), vc_config._scaled(1234), top)
+
+
+class TestTheNextTurnSentenceStaysUnderTheCap(unittest.TestCase):
+    """#1038 QA P3: the gateway put its "next question is a new call" sentence on top of a document answer the product had
+    fitted to its cap -- 103 characters past it (a page of 2,372 left as 2,475 with *_KB_RESPONSE_CHARS=2400), on the day
+    a 2,631-character answer came back from the agent as no text at all. The sentence is measured now: whole where it
+    fits, short where only that does, left out where neither does."""
+
+    setUpClass = classmethod(lambda cls: TestTheLifecycleTableIsADocumentAnswer.setUpClass.__func__(cls))
+    CAPS = {"VC_MAX_RESPONSE_CHARS": "2000", "VC_KB_RESPONSE_CHARS": "2400"}      # profile 16k since #1038
+
+    def test_the_whole_sentence_the_short_one_or_none(self):
+        from brcm_mcp.handover import NEXT_TURN, NEXT_TURN_SHORT, steer_next_turn
+        from brcm_mcp.vmtopo import wire_len
+
+        def page(chars):
+            payload = {"ok": True, "source": "kb", "headline": "KB 1 · Resolution", "data": [{"excerpt": ""}], "note": "Docs."}
+            payload["data"][0]["excerpt"] = "x" * (chars - wire_len(payload))
+            self.assertEqual(wire_len(payload), chars)
+            return payload
+        whole = wire_len(dict(page(500), note="Docs. " + NEXT_TURN)) - 500            # 103: the quotes travel escaped
+        short = wire_len(dict(page(500), note="Docs. " + NEXT_TURN_SHORT)) - 500
+        self.assertLess(short, whole)
+        for chars, said in ((2400 - whole, NEXT_TURN), (2400 - whole + 1, NEXT_TURN_SHORT), (2400 - short, NEXT_TURN_SHORT),
+                            (2400 - short + 1, None), (2400, None)):
+            with self.subTest(chars=chars):
+                payload = page(chars)
+                self.assertEqual(steer_next_turn(payload, 2400), said is not None)
+                self.assertLessEqual(wire_len(payload), 2400)
+                self.assertEqual(payload["note"], "Docs." + (f" {said}" if said else ""))
+                self.assertFalse(steer_next_turn(payload, 2400) and said)              # not twice
+        # No note of the product's: the sentence is the note. Not a document answer: untouched. No cap given: as before.
+        bare = {"ok": True, "source": "kb", "headline": "KB 1"}
+        self.assertTrue(steer_next_turn(bare, 2400))
+        self.assertEqual(bare["note"], NEXT_TURN)
+        table = {"ok": True, "headline": "VM 3대", "note": "x"}
+        self.assertFalse(steer_next_turn(table, 2400))
+        self.assertEqual(table["note"], "x")
+        full = page(2400)
+        self.assertTrue(steer_next_turn(full))
+        self.assertIn(NEXT_TURN, full["note"])
+
+    def test_the_cap_is_the_one_the_product_fitted_its_document_answer_to(self):
+        from unittest import mock
+        from brcm_mcp.handover import document_cap
+        keys = ("VC_KB_RESPONSE_CHARS", "VC_MAX_RESPONSE_CHARS", "NSX_KB_RESPONSE_CHARS", "NSX_MAX_RESPONSE_CHARS",
+                "LOGS_MAX_RESPONSE_CHARS", "BRCM_MAX_MODEL_LEN", "BRCM_BASE_MODEL_LEN")
+        with mock.patch.dict(os.environ):
+            for key in keys:
+                os.environ.pop(key, None)
+            self.assertEqual((document_cap("vcenter_query"), document_cap("nsx_query")), (2800, 2800))   # the products' default
+            os.environ.update({"VC_MAX_RESPONSE_CHARS": "2000", "NSX_MAX_RESPONSE_CHARS": "1900", "LOGS_MAX_RESPONSE_CHARS": "1800"})
+            self.assertEqual((document_cap("vcenter_query"), document_cap("nsx_query"), document_cap("logs_query")), (2000, 1900, 1800))
+            os.environ.update({"VC_KB_RESPONSE_CHARS": "2400", "NSX_KB_RESPONSE_CHARS": "2300"})
+            self.assertEqual((document_cap("vcenter_query"), document_cap("nsx_query")), (2400, 2300))
+            # ... read as the product reads it: both scale with the model length (#990).
+            import vcenter_mcp.config as vc_config
+            os.environ["BRCM_MAX_MODEL_LEN"] = "32768"
+            self.assertEqual(document_cap("vcenter_query"), vc_config.Config.from_env().kb_response_chars)
+            self.assertEqual(document_cap("vcenter_query"), 4800)
+
+    def _pages(self, question, rests=3, chips="off"):
+        """[(the product's answer's wire length, the gateway's answer)] of a document question and its "나머지" pages:
+        vCenter's real code with kb/vcenter, behind the hand-over, with the caps and the document layout of profile 16k
+        in the product and in the gateway's environment."""
+        from unittest import mock
+        from fastmcp import Client, FastMCP
+        from brcm_mcp.handover import make_middleware
+        from brcm_mcp.vmtopo import wire_len
+        from vcenter_mcp import suggest
+        from vcenter_mcp.config import Config as VcConfig
+        from vcenter_mcp.spec_index import ApiIndex as VcIndex
+        from vcenter_mcp.tools import DOC_NEXT_TURN_ROOM, ToolService as VcService, next_into_note, slim_result
+        sent = []
+
+        async def go():
+            self.vc_demo.build(2000)
+            index = VcIndex()
+            index.add_spec(self.vc_demo.SPEC, "vcenter")
+            svc = VcService(VcConfig(vc_host="vc", vc_user="u", vc_password="p", max_response_chars=2000, enable_vim=True,
+                                     lean_tools=True, turn_memory="global", kb_source=self.vc_kb, kb_response_chars=2400,
+                                     kb_translate="all"), index, self.vc_demo.Rest())
+            svc.vim = self.vc_demo.Vim()
+            vc = FastMCP("vc")
+
+            @vc.tool(name="vcenter_query")
+            async def vcenter_query(request: str, name: str = ""):
+                # As the lean server ends a result (vcenter_mcp.server).
+                out = slim_result(await svc.query(request=request, limit=15))
+                cap = (svc.config.kb_response_chars - DOC_NEXT_TURN_ROOM if out.get("source") == "kb"
+                       else svc.config.max_response_chars)
+                suggest.starter(out, request, cap, wire_len, svc.config.starter_chips)
+                out = next_into_note(out, cap, svc.config.next_in_note)
+                sent.append(wire_len(out))
+                return out
+            parent = FastMCP("brcm")
+            parent.mount(vc)
+            parent.add_middleware(make_middleware({"vcenter_query"}))
+            pages = []
+            async with Client(parent) as c:
+                for q in [question] + ["나머지 보여줘"] * rests:
+                    r = await c.call_tool("vcenter_query", {"request": q}, raise_on_error=False)
+                    out = json.loads("".join(getattr(x, "text", "") for x in r.content))
+                    if out.get("source") != "kb" or not out.get("data"):
+                        break
+                    pages.append((sent[-1], out))
+            return pages
+        # The document layout is read when the knowledge base is built: the environment first.
+        with mock.patch.dict(os.environ, dict(self.CAPS, VC_KB_TRANSLATE_CHARS="2000", VC_KB_SHAPE="prose", BRCM_STARTER_CHIPS=chips)):
+            return asyncio.run(go())
+
+    def test_no_page_of_a_document_leaves_the_gateway_over_its_cap(self):
+        from brcm_mcp.handover import NEXT_TURN, NEXT_TURN_SHORT
+        from brcm_mcp.vmtopo import wire_len
+        whole, short = (wire_len({"n": "x " + s}) - wire_len({"n": "x"}) for s in (NEXT_TURN, NEXT_TURN_SHORT))
+        added = set()
+        # Chips on is the deployed default (#1040 QA P3): the starter chips change the page sizes and so which sentence fits.
+        for chips, question in [(c, q) for c in ("off", "on") for q in (
+                "태그 만드는 방법", "vCenter 머신 어카운트 패스워드 리셋하려면?", "vSphere HA 가 동작하지 않을 때 방법",
+                "스냅샷 통합 안 됨 조치 알려줘", "호스트 유지보수 모드 들어가는 방법")]:
+            pages = self._pages(question, chips=chips)
+            self.assertGreater(len(pages), 1, question)
+            for number, (product, out) in enumerate(pages):
+                with self.subTest(question, chips=chips, page=number, product=product):
+                    self.assertLessEqual(product, 2400)                       # the product's own fit
+                    self.assertLessEqual(wire_len(out), 2400, out.get("headline"))
+                    # The gateway adds the sentence and nothing else here: whole where it fits, short where only that does.
+                    wanted = whole if product + whole <= 2400 else short if product + short <= 2400 else 0
+                    self.assertEqual(wire_len(out) - product, wanted)
+                    said = NEXT_TURN if wanted == whole else NEXT_TURN_SHORT if wanted == short else None
+                    self.assertEqual(str(out.get("note")).endswith(said) if said else NEXT_TURN_SHORT not in str(out.get("note")), True)
+                    # vCenter keeps the short sentence's room free (admin 12-12 "41자 남겨"): no page goes without one --
+                    # before, 11 of 77 middle pages did, the very pages a "나머지 보여줘" follows (#1040 QA P2).
+                    self.assertNotEqual(wanted, 0, out.get("headline"))
+                    added.add(wanted)
+        # With today's kb/vcenter these questions meet both: a first page with room for the whole sentence and pages with
+        # room for the short one only. A new bundle may move them -- the unit test above holds the cases apart.
+        self.assertIn(whole, added)
+
+    def test_the_room_vcenter_leaves_is_the_short_sentence(self):
+        # The product's reserve is a number written there by hand; this keeps it the length the gateway adds.
+        from brcm_mcp.handover import NEXT_TURN_SHORT
+        from brcm_mcp.vmtopo import wire_len
+        from vcenter_mcp.tools import DOC_NEXT_TURN_ROOM
+        self.assertEqual(wire_len({"n": "x " + NEXT_TURN_SHORT}) - wire_len({"n": "x"}), DOC_NEXT_TURN_ROOM)
+
+
+class TestMoreDetailRightAfterANotFoundAnswer(unittest.TestCase):
+    """QA of #1015 P3-3 and of #1033 P3: "더 자세히 알려줘" right after the second log chip's "찾지 못했습니다" -- the bare
+    sentence only (an allow-list), answered by the gateway as the held rest is."""
+
+    def test_only_the_bare_sentence_is_read_so(self):
+        from brcm_mcp import logdiskother
+        for said in ("더 자세히 알려줘", "자세히 설명해줘", "좀 더 자세히", "상세히 알려줘", "조금 더 자세하게 설명해 주세요",
+                     "네, 더 자세히", "구체적으로 알려줘", "자세한 내용 알려줘", "상세 내용 보여줘", "상세 정보 알려줘",
+                     "전체 절차 알려줘", "전체 내용 보여줘", "더 자세한 설명 부탁해", "자세히", "자세히 알려주세요.",
+                     "more detail please", "in more detail", "tell me more details", "Can you elaborate?", "explain it in detail"):
+            with self.subTest(said):
+                self.assertTrue(logdiskother.asks_only_for_detail(said))
+        # QA of #1050, P3-2: the same bare sentence in other endings and polite forms, with a word that only points at the
+        # answer before ("그거", "방금 거", "그 내용"), as "more" with a verb that explains, and in English.
+        for said in ("더 자세히요", "더 자세하게 알려줄 수 있어?", "자세히 설명 부탁드립니다", "자세하게 알려줘요", "디테일하게 알려줘",
+                     "좀 더 자세히 알려주시겠어요?", "상세히 설명해 주실 수 있나요?", "자세한 설명 부탁드립니다", "구체적으로 말해줄래요",
+                     "그거 자세히 알려줘", "방금 거 자세히 설명해줘", "그 내용 좀 더 자세히", "이건 더 자세히 알려줘", "위 내용을 상세히 설명해줘",
+                     "좀 더 설명해줘", "더 설명해 주세요", "더 얘기해줘", "그거 더 설명해줄래?", "더 설명 부탁드립니다",
+                     "go into more detail", "Could you go into detail?", "tell me more", "Tell me more about that, please.",
+                     "details please", "more details, please", "would you elaborate on that?"):
+            with self.subTest(said):
+                self.assertTrue(logdiskother.asks_only_for_detail(said))
+        # A subject of its own, a negation, a second clause, another follow-up: not this sentence -- they go where they went.
+        for said in ("VM 상세 정보 알려줘", "esx08 상세히 알려줘", "클러스터 상세 보여줘", "세그먼트 자세히", "로그 자세히 보여줘",
+                     "KB 440685 자세히 알려줘", "그 문서 자세히 알려줘", "자세히 알려줘 esx08", "전체 VM 내용 보여줘", "전체 목록 보여줘",
+                     "자세히 말고 요약만", "자세히는 말고 간단히 알려줘", "자세히 설명해줘 그리고 VM 목록도",
+                     "더 자세한 해결 방법 알려줘", "더 알려줘", "나머지 보여줘", "details of esx08", "more details about vSAN",
+                     "please", "tell me", "",
+                     # ... and next to the forms above: a thing pointed at by its kind is a subject ("그 문서", "그 VM"), "more"
+                     # with a verb that shows or tells is the rest's ("더 보여줘", "더 알려줘" above), a name after the verb.
+                     "그 VM 자세히 알려줘", "방금 VM 자세히 알려줘", "그 호스트 내용 자세히 알려줘", "그거 말고 자세히 알려줘",
+                     "그거 esx08 자세히 알려줘", "자세히 알려줄 수 있는 문서 있어?", "자세히 알려줘요 esx08", "더 보여줘",
+                     "더 설명해줘 esx08", "KB 440685 더 설명해줘", "설명해줘", "더", "그거", "더 설명해줘 그리고 알람도",
+                     "자세히 안 알려줘도 돼", "디테일하게 esx08 알려줘", "tell me more about vSAN", "go into detail on esx08",
+                     "details please for esx08", "tell me more about the cluster", "details", "more", "go into it",
+                     "tell me about it"):
+            with self.subTest(said):
+                self.assertFalse(logdiskother.asks_only_for_detail(said))
+
+    def test_the_answer_is_the_held_rests_said_for_that_sentence(self):
+        from brcm_mcp import logdiskother
+        found = "KB 440685 · Resolution"
+        page = logdiskother.NotFound("VCF Operations", found, before="KB 322793 · Cause")
+        rest, more = logdiskother.nothing_to_continue(page), logdiskother.nothing_to_continue(page, detail=True)
+        self.assertTrue(more["reply"].startswith("더 자세히 볼 내용이 없습니다 — 직전 답은 VCF Operations 의 로그 파티션 정리 문서를 찾지 못했다는 답이었고"))
+        self.assertEqual(more["reply"].split(" — ", 1)[1], rest["reply"].split(" — ", 1)[1])
+        self.assertEqual(more["next"], rest["next"])
+        self.assertEqual((rest["used"]["returned"], more["used"]["returned"]), ("nothing to continue", "nothing to detail"))
+        self.assertEqual(more["used"]["source"], "gateway-log-disk-other")
+        page.again = True
+        self.assertIn("그 더 자세한 내용도 보여 드리지 않습니다", logdiskother.nothing_to_continue(page, detail=True)["reply"])
+        self.assertIn("그 나머지도 보여 드리지 않습니다", logdiskother.nothing_to_continue(page)["reply"])
 
 if __name__ == "__main__":
     unittest.main()

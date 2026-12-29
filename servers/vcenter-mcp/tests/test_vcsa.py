@@ -656,5 +656,62 @@ class TestThroughTheService(unittest.TestCase):
         self.assertIn("certificate-management", pinned_route("인증서 만료 상태 확인"))
 
 
+
+class TestSomeHoursLeftIsNotZeroDays(unittest.TestCase):
+    """#1074 QA P3-3: timedelta.days floors, so 0 is some hours left; "0일 남음" read as none left."""
+
+    def test_the_status_word(self):
+        from vcenter_mcp import vcsa
+        self.assertEqual(vcsa.cert_status(0), "❗ 1일 미만 남음")
+        self.assertEqual(vcsa.cert_status(1), "❗ 1일 남음")
+        self.assertEqual(vcsa.cert_status(-1), "❗ 만료됨(1일 지남)")
+
+    def test_the_table_and_the_named_certificate_through_the_answer(self):
+        out, _ = certs("Machine SSL 인증서 만료일", tls=tls(days=0))
+        head = out["reply"].split("\n\n")[0]
+        self.assertIn("Machine SSL 인증서 만료 2026-11-21(❗ 1일 미만 남음)", head)
+        self.assertNotRegex(out["reply"], r"(?<!\d)0일")
+        self.assertIn("❗ 1일 미만 남음", " ".join(map(str, table_rows(out["reply"]))))
+        out, _ = certs("Machine SSL 인증서 만료일", tls=tls(days=12))
+        self.assertIn("(12일, ❗ 12일 남음)", out["reply"].split("\n\n")[0])
+
+    def test_the_host_summary_says_it_as_the_headline_does(self):
+        # #1075 review P3-1: the headline said "1일 미만" and the same answer's summary "(0일)".
+        from vcenter_mcp.vim_client import _host_cert_summary
+        row = {"host": "esx11.lab", "issuer": "CA", "expires": "2026-12-15", "status": "❗ 만료 임박"}
+        self.assertEqual(_host_cert_summary([dict(row, days_left=0)])["soonest"], "esx11.lab 2026-12-15 (1일 미만)")
+        self.assertEqual(_host_cert_summary([dict(row, days_left=12)])["soonest"], "esx11.lab 2026-12-15 (12일)")
+        self.assertEqual(_host_cert_summary([dict(row, days_left=-1)])["soonest"], "esx11.lab 2026-12-15 (-1일)")
+
+    def test_the_esxi_answer(self):
+        import asyncio
+        from datetime import timedelta
+        import demo_dryrun
+        from vcenter_mcp.tools import _cert_days, slim_result
+        self.assertEqual((_cert_days(0), _cert_days(341)), ("1일 미만", "341일"))
+        left = {"off": timedelta(hours=5)}
+
+        async def collect(_self):
+            now = datetime.now(timezone.utc)
+            return [{"host": h["name"], "subject": f"CN={h['name']}", "issuer": "CN=CA", "not_before": now - timedelta(days=30),
+                     "not_after": now + (left["off"] if h["name"].startswith("esx11") else timedelta(days=700)), "status": "good"}
+                    for h in demo_dryrun.HOSTS]
+        patched = [(c, c.collect_host_certs) for c in vars(demo_dryrun).values()
+                   if isinstance(c, type) and "collect_host_certs" in vars(c)]
+        for c, _old in patched:
+            c.collect_host_certs = collect
+        try:
+            for q in ("ESXi 호스트 인증서 만료일 보여줘", "esx11 인증서 만료일"):
+                raw = asyncio.run(demo_dryrun.build(2800).query(request=q, limit=20))
+                text = json.dumps(raw, ensure_ascii=False)
+                self.assertIn("(1일 미만, ❗ 만료 임박)", str(slim_result(raw).get("headline")), q)
+                self.assertNotRegex(text, r"\(0일[,)]", q)                 # the summary's soonest too (#1075 review P3-1)
+            left["off"] = timedelta(hours=-2)                              # just expired: floored to -1, as before
+            raw = asyncio.run(demo_dryrun.build(2800).query(request="esx11 인증서 만료일", limit=20))
+            self.assertIn("(-1일, ❗ 만료됨)", str(slim_result(raw).get("headline")))
+        finally:
+            for c, old in patched:
+                c.collect_host_certs = old
+
 if __name__ == "__main__":
     unittest.main()

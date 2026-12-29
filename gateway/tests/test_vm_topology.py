@@ -20,6 +20,7 @@ import sys
 
 sys.path.insert(0, __import__("os").path.dirname(__import__("os").path.abspath(__file__)))
 import _checkout  # noqa: E402,F401 - this checkout's sources first (#659 G-33, R677-2)
+from _caches import forget_tool_caches  # noqa: E402 - fastmcp's tool caches kept every lab built (#1118)
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -45,6 +46,7 @@ def _load(name, path):
 
 # Both products' test directories hold a demo_dryrun.py: vCenter's is imported
 # by name (lab_vm_topology needs it), NSX's under another name.
+from _hung import hang, waits                                                 # noqa: E402
 import lab_vm_topology as vc_lab                                          # noqa: E402
 NSX_DEMO = _load("nsx_demo_dryrun", os.path.join(NSX_TESTS, "demo_dryrun.py"))
 NSX_LAB = _load("nsx_lab_segments", os.path.join(NSX_TESTS, "lab_segments.py"))
@@ -60,6 +62,7 @@ class Lab:
 
     def __init__(self, cap=2800, nsx="lab", mode="mermaid", plain=False, vc_mode="ok", extra_segments=()):
         from fastmcp import FastMCP
+        forget_tool_caches()  # fastmcp's tool caches kept every lab built (#1118, _caches.py)
         from vcenter_mcp.tools import slim_result as vc_slim
         from nsx_mcp.tools import slim_result as nsx_slim
         self.calls = []
@@ -75,14 +78,14 @@ class Lab:
         async def vcenter_query(request: str, name: str = ""):
             calls.append(("vcenter_query", request))
             if vc_mode == "hang":
-                await asyncio.sleep(30)
+                await hang()
             return vc_slim(await vc_svc.query(request=request, name=name, limit=15))
 
         @nsx_server.tool(name="nsx_query")
         async def nsx_query(request: str, name: str = ""):
             calls.append(("nsx_query", request))
             if nsx == "hang":
-                await asyncio.sleep(30)
+                await hang()
             if nsx == "down":
                 raise RuntimeError("NSX Manager unreachable")
             return nsx_slim(await nsx_svc.query(request=request, name=name, limit=15))
@@ -423,10 +426,10 @@ class TestQaOn43(LabCase):
         handover.VM_PROBE_TIMEOUT = 0.3   # the hung fake never answers, so expiring early is the path under test
         self.addCleanup(setattr, handover, "VM_PROBE_TIMEOUT", saved)
         lab = self.lab(vc_mode="hang")
-        start = __import__("time").time()
-        text = lab.text("ops_query", "ks-translate 와 연관된 개체와 topology 보여줘")
+        with waits() as waited:
+            text = lab.text("ops_query", "ks-translate 와 연관된 개체와 topology 보여줘")
         self.assertIn("Operations 관계도", text)
-        self.assertLess(__import__("time").time() - start, 5)
+        self.assertLess(waited.span, 5)
 
     def test_med3_one_lookup_per_segment_and_the_limit_said_as_a_limit(self):
         nic, dv, disk = vc_lab.nic, vc_lab.dv, vc_lab.DISK
@@ -497,6 +500,17 @@ class TestQaOn43(LabCase):
         self.assertNotIn("NSX 에 이 세그먼트가 없", out["reply"])
 
 
+class TestTheSegmentAVmIsOn(LabCase):
+    def test_said_from_the_segment(self):
+        # 159, 12-29: the route was right and vCenter, asked in the user's words, said "not_a_vm": NSX's "no such segment" stood.
+        for q in ("sc-fill01 이 붙은 세그먼트 이름이랑 게이트웨이 IP", "sc-fill01 이 연결된 세그먼트는?", "sc-fill01이 붙은 세그먼트",
+                  "sc-fill01이 붙은 세그먼트 이름이랑 게이트웨이 IP"):
+            text = json.dumps(self.lab().ask("nsx_query", q), ensure_ascii=False)
+            self.assertIn("seg-test", text, q)
+            self.assertNotIn("세그먼트(은)는 없습니다", text, q)
+        self.assertIn("없습니다", json.dumps(self.lab().ask("nsx_query", "no-such-vm 이 붙은 세그먼트"), ensure_ascii=False))
+
+
 class TestQa2On43(LabCase):
     """Re-QA on 1ff5feb: the remaining findings."""
 
@@ -512,9 +526,9 @@ class TestQa2On43(LabCase):
         _with_vms(self, pgs, {"sc-three01": ("vm-303", "host-9", "poweredOn", ["datastore-1"],
                                              [disk] + [nic(i, dv(f"dvportgroup-{40 + i}")) for i in (1, 2, 3)])})
         lab = self.lab(nsx="hang")
-        start = __import__("time").time()
-        out = lab.ask("vcenter_query", "sc-three01 토폴로지")
-        self.assertLess(__import__("time").time() - start, 2 * LIMIT)
+        with waits() as waited:                                # the wait alone: the whole answer took 3.5 s on a busy runner with one budget kept
+            out = lab.ask("vcenter_query", "sc-three01 토폴로지")
+        self.assertLess(waited.span, 2 * LIMIT)
         self.assertEqual(len([c for c in lab.calls if c[0] == "nsx_query"]), 1)
         self.assertEqual(out["reply"].count(vmtopo.SLOW), 3)
 

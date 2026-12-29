@@ -71,9 +71,10 @@ def solution_query(last_request: str) -> str:
     return f"{text} 해결 방법 troubleshooting".strip()
 
 
-# "상위 5개", "top 5", "가장 큰 VM 3대": the count the user asked for.
+# "상위 5개", "top 5", "가장 큰 VM 3대": the count the user asked for. Not the digits of an address -- "10.0.0.0/24 대역 …
+# 상위 5개" was read as a top 24 (vcenter-mcp's copy, #1077): no digit, "." or "/" right before, and 대 not the start of 대역.
 _TOP_ASK = re.compile(
-    r"(?:상위|하위|top|bottom)\s*(\d{1,3})|(\d{1,3})\s*(?:개|대|건|곳)(?!\s*(?:이상|이하|초과|미만|넘))",
+    r"(?:상위|하위|top|bottom)\s*(\d{1,3})|(?<![0-9./])(\d{1,3})\s*(?:개|대(?!역)|건|곳)(?!\s*(?:이상|이하|초과|미만|넘))",
     re.IGNORECASE)
 _SUPERLATIVE = re.compile(r"상위|하위|top\b|bottom\b|가장|제일|최대|최소|largest|biggest|most|highest|smallest|lowest",
                           re.IGNORECASE)

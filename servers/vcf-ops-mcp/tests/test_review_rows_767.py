@@ -609,14 +609,26 @@ class TestTheSlowdownVerdictLineAndItsChips(unittest.TestCase):
                     self.assertNotIn("그래프는 이 층이", line)                # main: "아래 표와 그래프는 이 층이 먼저." at 880 … 1,500
                     self.assertTrue(line.endswith("아래 표는 이 층이 먼저."), line)
 
-    def test_chips_still_go_from_the_end(self):
-        # 칩은 뒤에서부터 빠진다는 약속(test_slowdown_cap_658: 좁은 상한의 칩은 넓은 상한 칩의 앞부분)은 그대로다 -- O-36 의 "들어가는 칩
-        # 하나 남기기" 는 그 약속과 부딪혀 넣지 않았다(결정 필요). / The chips still go from the end (pinned by test_slowdown_cap_658).
+    def test_chips_are_an_ordered_subset_and_one_that_fits_stays(self):
+        # 관리자 결정 12-09(#956 O-36 "건너뛰기 허용"): 좁은 상한의 칩은 넓은 상한 칩의 앞부분이 아니라 순서를 지킨 부분집합이다 --
+        # 첫 칩이 넘쳐도 들어가는 뒤의 칩 하나는 남는다(전에는 칩이 모두 빠졌다, #701 Q701-2).
+        # Admin 12-09 (#956 O-36 "allow the skip"): the narrow cap's chips are an ordered subset of the wide cap's, not its
+        # head -- with the first chip over, a later one that fits stays (all chips used to go, #701 Q701-2).
         wide = self.ask(1_500)["next"]
         for cap in (884, 904, 1_000):
             with self.subTest(cap=cap):
-                got = self.ask(cap).get("next") or []
-                self.assertEqual(got, wide[:len(got)])
+                out = self.ask(cap)
+                got = out.get("next") or []
+                self.assertLessEqual(wire_len(out), cap)
+                it = iter(wide)
+                self.assertTrue(all(any(c == w for w in it) for c in got), (got, wide))
+                self.assertTrue(got, "a chip that fits on its own stays")
+
+    def test_the_kept_chip_is_the_first_in_order_that_fits(self):
+        # R991 P3-1: 들어가는 칩이 여럿이면 순서상 첫 것 -- 904 에서 "알림 보여줘" 가 아니라 "느려진 원인 분석".
+        # R991 P3-1: of the chips that fit, the first in order -- at 904 "원인 분석", not "알림 보여줘".
+        self.assertEqual(self.ask(904)["next"], ["db-01 느려진 원인 분석"])
+        self.assertEqual(self.ask(884)["next"], ["db-01 알림 보여줘"])
 
     def test_the_first_chip_is_still_the_one_kept_when_it_fits(self):
         self.assertEqual(self.ask(1_000)["next"], ["db-01 10월 26일 15시부터 변화 시점 그래프 보여줘"])

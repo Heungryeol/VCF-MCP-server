@@ -19,6 +19,7 @@ import sys
 
 sys.path.insert(0, __import__("os").path.dirname(__import__("os").path.abspath(__file__)))
 import _checkout  # noqa: E402,F401 - this checkout's sources first (#659 G-33, R677-2)
+from _caches import forget_tool_caches  # noqa: E402 - fastmcp's tool caches kept every lab built (#1118)
 import unittest
 from unittest import mock
 
@@ -112,6 +113,7 @@ class Gateway:
 
     def __init__(self, targets=(), mounted_vc=True, version="9.0.1.0", down=False):
         from fastmcp import FastMCP
+        forget_tool_caches()  # fastmcp's tool caches kept every gateway built (#1118, _caches.py)
         self.parent = FastMCP("brcm")
         self.ops_calls = []
         ops = FastMCP("ops")
@@ -3574,8 +3576,10 @@ class TestLegacyTopology(unittest.TestCase):
             gw = Gateway([fleet.Target(dom, servers={"vcenter": m}),
                           primary_target("ks-vcs9-mgmt.rainbow.lab", instance=SDDC)], version="9.1.1.0")
             # 3 s, not 1: the calls that must answer (the overview, the alarms, the version) took over a second on a
-            # loaded runner and the tables then read "읽지 못함" -- this test failed on main for that alone.
-            with mock.patch.object(infra, "CALL_TIMEOUT", 3.0):
+            # loaded runner and the tables then read "읽지 못함" -- this test failed on main for that alone. 6 s since
+            # 12-01: two CI runs of #874 (1,465 tests in one process) still timed the failing call out at 3 s; the slow
+            # case sleeps 8 s, so it still times out.
+            with mock.patch.object(infra, "CALL_TIMEOUT", 6.0):
                 out = gw.ask("ops_query", self.ASK)
             topo, below = section(out["reply"])
             self.assertEqual(below, before["reply"], why)
@@ -3583,7 +3587,7 @@ class TestLegacyTopology(unittest.TestCase):
             self.assertEqual(out["used"]["topology"], "failed")
             self.assertEqual(out["used"]["calls"], before["used"]["calls"], why)
             self.assertNotIn("mermaid", out["note"])
-            with mock.patch.object(infra, "CALL_TIMEOUT", 3.0):
+            with mock.patch.object(infra, "CALL_TIMEOUT", 6.0):
                 alone = gw.ask("ops_query", self.CHIP)
             self.assertIn(f"토폴로지를 읽지 못함: {line}.", alone["reply"], why)
 
@@ -4033,6 +4037,7 @@ class FleetGateway:
 
     def __init__(self, targets=(), version="9.1.1.0", ops="ok", ops_cap=2800, vc_down=False, hang_on="", **ops_kw):
         from fastmcp import FastMCP
+        forget_tool_caches()  # fastmcp's tool caches kept every gateway built (#1118, _caches.py)
         from product_mcp import paging
         self.parent = FastMCP("brcm")
         self.vc = vc_server("primary", version=version, down=vc_down)

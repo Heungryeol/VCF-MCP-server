@@ -240,7 +240,8 @@ class TestByName(unittest.TestCase):
         out = asyncio.run(svc.query(
             request="bvx-testvm01의 VMware Tools 상태 확인해줘", name="bvx-testvm01"))
         self.assertNotEqual(out.get("used", {}).get("source"), "vsphere-sdk")
-        self.assertEqual(svc.vim.collected, [])
+        # Names only: this REST has no such VM, and what is there by that name is looked for before it is said that nothing is.
+        self.assertEqual([c for c in svc.vim.collected if c != ("map", ["name"])], [])
 
 
 class TestRoadmapPrecedence(unittest.TestCase):

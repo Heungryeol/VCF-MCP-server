@@ -2,7 +2,7 @@
 
 O-20  달라지지 않은 지표의 평소·이후 값이 둘 다 단위 바닥 아래면 배수를 쓰지 않는다 -- "0.00 % → 0.04 %" 옆의 "25배".
 O-21  대체 이름(ALT_KEYS)으로 읽은 흔적을 로그에 남긴다(used 에는 넣지 않는다 -- 23자가 상한 바로 밑의 답을 넘겼다, QA M-1).
-O-22  히트맵 모드 낱말의 경계에 밑줄·점 -- "kr_html_01", "web.html.lab" 은 이름이다.
+O-22  히트맵 모드 낱말의 경계에 밑줄·점 -- "ks_html_01", "web.html.lab" 은 이름이다.
 O-23  변화점 없음 답에서 의심한 층의 줄("읽지 못한 지표는 아래")이 읽지 못함 목록보다 먼저 온다.
 
 Run with:  cd tests && PYTHONPATH=../src:. python3 -m unittest test_slowdown_rows_658
@@ -290,7 +290,7 @@ class TestTheModeWordIsNotInsideAName(unittest.TestCase):
             os.environ["API_HEATMAP"] = self._env
 
     def test_a_name_with_an_underscore_or_a_dot_is_not_a_mode(self):
-        for said in ("kr_html_01 CPU 히트맵", "html_web01 CPU 히트맵", "web01_html CPU 히트맵", "web.html.lab CPU 히트맵",
+        for said in ("ks_html_01 CPU 히트맵", "html_web01 CPU 히트맵", "web01_html CPU 히트맵", "web.html.lab CPU 히트맵",
                      "html.lab.local CPU 히트맵", "index.html CPU 히트맵", "mermaid_db CPU 히트맵", "db.mermaid.lab CPU 히트맵",
                      "html-web01 CPU 히트맵"):
             with self.subTest(said=said):
@@ -299,7 +299,7 @@ class TestTheModeWordIsNotInsideAName(unittest.TestCase):
     def test_the_mode_word_by_itself_still_switches(self):
         for said, mode in (("db-01 CPU 히트맵 html 로", "html"), ("db-01 CPU 히트맵 html로 보여줘", "html"), ("db-01 CPU 히트맵 html.", "html"),
                            ("db-01 CPU 히트맵을 HTML 로.", "html"), ("db-01 CPU 히트맵 mermaid 로", "mermaid"), ("db-01 CPU 히트맵 머메이드로", "mermaid"),
-                           ("db-01 CPU 히트맵(html)", "html"), ("kr_html_01 CPU 히트맵 mermaid 로", "mermaid"), ("html 로 db-01 CPU 히트맵", "html")):
+                           ("db-01 CPU 히트맵(html)", "html"), ("ks_html_01 CPU 히트맵 mermaid 로", "mermaid"), ("html 로 db-01 CPU 히트맵", "html")):
             with self.subTest(said=said):
                 self.assertEqual(heatmap.mode_of(said), mode)
 

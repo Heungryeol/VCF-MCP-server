@@ -23,6 +23,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from . import leftout, uplinks
 from .shape import _NAME_TOKEN, _NOT_A_NAME, epoch_ms, leaf, markdown_table
 
 log = logging.getLogger(__name__)
@@ -101,12 +102,24 @@ def _tags(record: Dict[str, Any]) -> str:
     return ", ".join(out)
 
 
+UNSURE_SEGMENT = "확인 못함"
+
+
+def untagged(r: Dict[str, Any]) -> bool:
+    """A segment whose only VLAN id is 0: an untagged VLAN segment and an overlay one can both say so."""
+    vlans = r.get("vlan_ids") or []
+    return bool(vlans) and all(str(v).strip() == "0" for v in vlans)
+
+
 def segment_row(r: Dict[str, Any]) -> Row:
     subnets = r.get("subnets") or []
     gateways = [s.get("gateway_address") for s in subnets if s.get("gateway_address")]
     networks = [s.get("network") for s in subnets if s.get("network")]
     vlans = r.get("vlan_ids") or []
-    kind = "VLAN" if vlans else ("overlay" if r.get("connectivity_path") or r.get("transport_zone_path") else "")
+    if untagged(r):                                        # `_zone_kind`: NsxQuery._mark_segments, from the transport zone
+        kind = r.get("_zone_kind") or UNSURE_SEGMENT
+    else:
+        kind = "VLAN" if vlans else ("overlay" if r.get("connectivity_path") or r.get("transport_zone_path") else "")
     return {
         "name": r.get("display_name") or r.get("id"),
         "gateway": leaf(r.get("connectivity_path")),
@@ -254,27 +267,67 @@ def transport_node_row(r: Dict[str, Any]) -> Row:
     }
 
 
+def tep_row(node: Dict[str, Any], state: Dict[str, Any]) -> Row:
+    """One transport node with the TEP addresses its host switches have realized (HostSwitchState.endpoints)."""
+    ips: List[str] = []
+    switches: List[str] = []
+    for sw in state.get("host_switch_states") or []:
+        ends = [e for e in (sw.get("endpoints") or []) if isinstance(e, dict)] if isinstance(sw, dict) else []
+        got = [str(ip) for e in ends for ip in (e.get("ip"), _get(e, "ipv6", "ipv6")) if ip]
+        if got:
+            ips += got
+            switches.append(str(sw.get("host_switch_name") or "-"))
+    row = transport_node_row(node)
+    return {"name": row["name"], "type": row["type"], "tep_ip": ", ".join(ips) or "-", "switch": ", ".join(switches) or "-"}
+
+
+_POOL_USAGE = (("available", "available_ips"), ("allocated", "allocated_ip_allocations"), ("total", "total_ips"))
+
+
 def ip_pool_row(r: Dict[str, Any]) -> Row:
+    usage = r.get("pool_usage") if isinstance(r.get("pool_usage"), dict) else {}      # PolicyPoolUsage, spec 9.1.1; unseen on a lab
     return {
         "name": r.get("display_name") or r.get("id"),
+        **{column: usage[key] for column, key in _POOL_USAGE if isinstance(usage.get(key), int)},
         "description": r.get("description", ""),
         "tags": _tags(r),
         "path": r.get("path", ""),
     }
 
 
+# Without it NSX leaves rule_count out of the policy lists (ListSecurityPoliciesForDomain, ListGatewayPoliciesForDomain).
+RULE_COUNT = {"include_rule_count": "true"}
+
+
 def security_policy_row(r: Dict[str, Any]) -> Row:
     scope = r.get("scope") or []
+    # NSX fills rule_count only when the list is read with include_rule_count, and a list never carries the rules: a
+    # missing count said "0" for every policy of a manager whose policies all had rules (158, 12-28). Not told is "-".
+    count = r.get("rule_count")
+    if count is None and isinstance(r.get("rules"), list):
+        count = len(r["rules"])
     return {
         "name": r.get("display_name") or r.get("id"),
         "category": r.get("category", ""),
-        "rules": r.get("rule_count", len(r.get("rules") or [])),
+        "rules": "-" if count is None else count,
         "sequence": r.get("sequence_number", ""),
         "applied_to": ", ".join(leaf(s) for s in scope) or "DFW",
         "locked": bool(r.get("locked")),
         "stateful": r.get("stateful", ""),
         "path": r.get("path", ""),
     }
+
+
+def gateway_policy_row(r: Dict[str, Any]) -> Row:
+    """A gateway policy is never on the DFW: with no scope of its own its gateway is on its rules (the 9.1.1 spec keeps a
+    policy's own scope to security and redirection policies), which NsxQuery._gateways_of_policies reads."""
+    row = security_policy_row(r)
+    if not r.get("scope"):
+        row["applied_to"] = "-"
+    # What NsxQuery._gateways_of_policies fills `applied_to` from, for the rows an answer shows. No rule, no gateway: nothing to read.
+    row["_scope"] = list(r.get("scope") or [])
+    row["_rules_of"] = "" if r.get("scope") or row["rules"] == 0 else str(r.get("id") or "")
+    return row
 
 
 def rule_row(r: Dict[str, Any]) -> Row:
@@ -381,6 +434,41 @@ def alarm_row(r: Dict[str, Any]) -> Row:
     }
 
 
+_THRESHOLD_UNITS = {"PERCENT": "%", "DAYS": "일", "SECONDS": "초", "MILLISECONDS": "ms"}
+
+
+def alarm_definition_row(r: Dict[str, Any]) -> Row:
+    """One event NSX can raise an alarm for (MonitoringEvent of GET /api/v1/events)."""
+    limit = r.get("threshold_floating_point") if r.get("is_threshold_floating_point") else r.get("threshold")
+    unit = str(r.get("threshold_unit_type") or "")
+    off = r.get("is_disabled")
+    return {
+        "severity": r.get("severity", ""),
+        "feature": r.get("feature_display_name") or r.get("feature_name", ""),
+        "event": r.get("event_type_display_name") or r.get("event_type", ""),
+        "threshold": "" if limit is None else f"{limit}{_THRESHOLD_UNITS.get(unit, ' ' + unit if unit else '')}",
+        # Watched and told to raise no alarm is not simply "yes".
+        "enabled": "" if off is None else "아니오" if off else "예(알람 억제)" if r.get("suppress_alarm") else "예",
+        "nodes": ", ".join(str(n).lower().replace("nsx_", "") for n in (r.get("node_types") or [])),
+        "id": r.get("id", ""),
+    }
+
+
+# "NSX 알람 정의 보여줘" listed the three open alarms (158, 12-28). An allow-list over the whole sentence: only the bare
+# list of definitions is new here -- how to change one, what one means, a severity or a subject in it stay where they were.
+_ALARM_DEFINITIONS = re.compile(
+    r"(?:(?:show|list|get)(?:me)?(?:all)?(?:the)?)?"
+    r"(?:nsx(?:manager|매니저)?(?:의|에서|에)?)?(?:전체|모든)?"
+    r"(?:(?:알람|알림|경보|이벤트)(?:의)?정의(?:들)?|(?:alarm|alert|event)definitions?)"
+    r"(?:전체)?(?:목록|리스트|list)?(?:을|를|은|는|이|가)?(?:전체|모두|다)?"
+    r"(?:(?:좀)?(?:보여|알려|조회해|확인해|출력해|뽑아)(?:줘|줘요|주세요|줄래|봐)?(?:요)?|조회|확인|몇개(?:야|있어|인가요|예요)?|있어)?")
+
+
+def alarm_definitions_asked(request: str) -> bool:
+    """Is the sentence only "show the NSX alarm definitions"?"""
+    return bool(_ALARM_DEFINITIONS.fullmatch(re.sub(r"[\s?.!,~]+", "", (request or "").lower())))
+
+
 # Zones with no daylight saving, usable without tzdata.
 _FIXED_ZONES = {"Asia/Seoul": timezone(timedelta(hours=9), "KST"), "Asia/Tokyo": timezone(timedelta(hours=9), "JST"),
                 "UTC": timezone.utc}
@@ -472,6 +560,9 @@ def license_row(r: Dict[str, Any]) -> Row:
         expires = f"{day} (만료됨, {-left}일 지남)"
     elif r.get("is_expired"):
         expires = f"{day} (만료됨)" if day else "만료됨"
+    elif left == 0:
+        # The day itself: "0일 남음" read as a rounding; the operator needs "today" (lab evaluation, 2026-12-15).
+        expires = f"{day} (오늘 만료)"
     elif left is not None:
         expires = f"{day} ({left}일 남음)"
     elif evaluation:
@@ -1012,6 +1103,7 @@ _TUNNEL_KINDS = (
     ("tail", r"상태|현황|status"),
     ("down", r"다운된|다운|down|끊긴|끊어진"),
     ("thing", r"거|것|게"),
+    ("node", r"호스트|노드|hosts|host|nodes|node"),
     ("exist", r"있어요|있나요|있는지|있어|있나|있니"),
     ("ask", r"보여주세요|보여줘요|보여줘|알려주세요|알려줘요|알려줄래|알려줘|확인해주세요|확인해줘|조회해주세요|조회해줘"
             r"|점검해줘|어떤가요|어때요|어떤가|어떤지|어때"),
@@ -1093,8 +1185,14 @@ def tunnel_status_lookup(request: str) -> bool:
     kinds = [k for k, _ in got]
     if kinds.count("tunnel") != 1 or kinds.count("subject") > 1 or kinds.count("kind") > 2:
         return False
-    if any(kinds.count(k) > 1 for k in ("lead", "tail", "down", "thing", "exist", "ask")):
+    if any(kinds.count(k) > 1 for k in ("lead", "tail", "down", "thing", "node", "exist", "ask")):
         return False
+    if "node" in kinds:
+        # "터널 다운된 호스트 있어?" (159, 12-29: a page of the manual): the same table, which is one row a node. Only as what
+        # the down word describes, right after it.
+        i = kinds.index("node")
+        return ("down" in kinds and kinds.index("down") == i - 1 and kinds.index("tunnel") < i and "tail" not in kinds
+                and "thing" not in kinds and kinds[i + 1:] in ([], ["exist"], ["ask"]))
     if "lead" in kinds and kinds.index("lead") != 0:
         return False
     at = kinds.index("tunnel")
@@ -1130,6 +1228,11 @@ def tunnel_status_lookup(request: str) -> bool:
 _NODE_FIRST = re.compile(r"^\s*['\"`]?([a-z0-9][a-z0-9._-]*)['\"`]?(?:\s*(?:의|은|는|에서|에)(?=\s))?\s+(.+)$", re.I)
 
 
+# "esx08 터널 몇 개 올라와 있어?" (159, 12-29: no_match): the up count of that node's row.
+_TUNNELS_UP = re.compile(r"\s*(?:tep|bfd|geneve)?\s*터널\s*(?:이|은|는)?\s*(?:몇\s*개(?:나|가)?\s*(?:올라와|떠|살아|연결돼|연결되어)?\s*있(?:어(?:요)?|나(?:요)?|니|는지)"
+                         r"|(?:개수|갯수|수)(?:는|가|를)?\s*(?:(?:알려|보여)\s*(?:줘(?:요)?|주세요))?)\s*[?.!]*\s*", re.I)
+
+
 def tunnel_node_lookup(request: str, name: str = "") -> str:
     """The node a bare tunnel question names, or "": "esx10.rainbow.lab 터널 상태", "esx10 의 TEP 터널 상태 보여줘", or the
     bare question with `name` ("터널 상태" + name esx10)."""
@@ -1144,7 +1247,7 @@ def tunnel_node_lookup(request: str, name: str = "") -> str:
     node, rest = m.group(1), m.group(2)
     if not re.search(r"[0-9.]", node) or node.lower() in ("nsx", "bfd", "tep", "geneve"):
         return ""
-    return node if tunnel_status_lookup(rest) else ""
+    return node if tunnel_status_lookup(rest) or _TUNNELS_UP.fullmatch(rest) else ""
 
 
 def read_failure(answer: Any) -> str:
@@ -1193,8 +1296,11 @@ def health_cluster_row(status: Any, version: Any) -> Tuple[Row, Optional[bool], 
         # Which read failed, not a silent gap (R818-4): the version is information, not health.
         bits.append(f"버전 읽기 실패 — {read_failure(version)}")
     # An empty overall or control status is not STABLE: said as unknown, and never part of "정상".
-    fine = (overall.upper() == "STABLE" and all(v.upper() == "STABLE" for v in (detailed, top, managed) if v)
-            and control.upper() == "STABLE" and not offline)
+    rest = (overall.upper() == "STABLE" and all(v.upper() == "STABLE" for v in (detailed, top, managed) if v)
+            and not offline)
+    # A missing control cluster status is unread, not abnormal (#849 N-30): with the rest STABLE the part is "확인 못 함"
+    # (None), so the headline says it could not tell instead of counting it among the abnormal parts.
+    fine: Optional[bool] = None if (rest and not control) else (rest and control.upper() == "STABLE")
     said = f"NSX Manager 클러스터 {overall or '상태 미상'}"
     extra = [f"{label} {v}" for label, v in others]
     if control.upper() != "STABLE":
@@ -1315,6 +1421,8 @@ TUNNEL_SHED = ("type", "node_status")
 TUNNEL_KEEP = ("node", "tunnel", "up", "down", "bfd")
 _NODE_TYPE = {"HostNode": "host", "EdgeNode": "edge", "VirtualNetworkAppliance": "appliance"}
 TUNNEL_BAD, TUNNEL_UNREAD, TUNNEL_UP = "bad", "unread", "up"
+# The column guide cut to what a reader cannot do without, for the narrowest caps (#849 N-30).
+TUNNEL_SHORT_NOTE = "'-' means NSX gave no tunnel data for that node: unknown, not zero. Which tunnel is down is not in this read."
 
 
 def tunnel_row(st: Dict[str, Any]) -> Row:
@@ -1462,8 +1570,15 @@ def fit_tunnels(columns: List[str], rows: List[Row], envelope: Dict[str, Any], c
             out["data"] = []
             out["note"] = str(out.get("note") or "") + " Every node is counted in `headline`; there is no table. Reply with `headline` only."
         out.pop("more", None)
+        if short:
+            # Kept on every build after the rung that set it (the rows dropped after it rebuild the answer).
+            out["note"] = (TUNNEL_SHORT_NOTE + " Paste `headline`, then `table`." if shown
+                           else "Every node is counted in `headline`; there is no table. Reply with `headline` only.")
+            if isinstance(out.get("data"), dict):
+                out["data"] = dict(out["data"], _note="Paste `table` as-is.")
         return out
 
+    short = False
     cols = list(columns)
     shown, folded, named = list(rows), [], 0
     out = build(cols, shown, folded, named)
@@ -1510,6 +1625,12 @@ def fit_tunnels(columns: List[str], rows: List[Row], envelope: Dict[str, Any], c
     headline(why=False, source=False)
     drop_rows(TUNNEL_UNREAD)
     headline(named=2, why=False, source=False)
+    if over() and not lead:
+        short = True
+        # Still over with abnormal rows about to go (#849 N-30: 1,097 of 1,000 at 80 nodes, 40 down, one row left): the
+        # long column guide goes before an abnormal node does; the two facts the reader needs stay. One node's answer has its
+        # own last rung below.
+        out = build(cols, shown, folded, named)
     drop_rows(TUNNEL_BAD)
     headline(named=0, why=False, source=False)
     if over() and lead and out.get("data") and len(rows) == 1 and len(shown) == 1:
@@ -1750,7 +1871,25 @@ def refine_nodes(rows: List[Row], request: str) -> List[Row]:
 
 
 def refine_segments(rows: List[Row], request: str) -> List[Row]:
-    text = (request or "").lower()
+    text = leftout.one_blank(request).lower()
+    if leftout.NO_GATEWAY.search(text):
+        rows, text = [r for r in rows if not r.get("gateway")], leftout.NO_GATEWAY.sub(" ", text)
+    vlan_out, overlay_out = leftout.VLAN_OUT.search(text), leftout.OVERLAY_OUT.search(text)
+    if vlan_out or overlay_out:
+        # "VLAN 세그먼트 빼고" was the VLAN segments alone.
+        gone = {t for t, out in (("VLAN", vlan_out), ("overlay", overlay_out)) if out}
+        return [r for r in rows if r.get("type") not in gone]
+    out = leftout.VLAN_ID_OUT.search(text) if leftout.one_vlan(text) else None
+    if out:
+        rows = [r for r in rows if not leftout.has_vlan(r, int(out["id"]))]
+        text = text[:out.start()] + " " + text[out.end():]     # "VLAN 100 빼고 세그먼트 목록" asks for the overlay ones too
+        return [r for r in rows if r.get("type") == "VLAN"] if "vlan" in text and "overlay" not in text else rows
+    ids = leftout.VLAN_ID.findall(text)
+    if len(ids) == 1 and leftout.one_vlan(text) and not leftout.TURNED.search(text):
+        # "VLAN 200 세그먼트 있어?" was every VLAN segment, VLAN 100's as the one that is asked for.
+        return [r for r in rows if leftout.has_vlan(r, int(ids[0]))]
+    if leftout.both_kinds(text):
+        return rows                                        # "VLAN 세그먼트랑 오버레이 세그먼트 개수 비교" was the VLAN ones alone
     if "vlan" in text and "overlay" not in text:
         return [r for r in rows if r.get("type") == "VLAN"]
     if "overlay" in text or "오버레이" in text:
@@ -1758,10 +1897,33 @@ def refine_segments(rows: List[Row], request: str) -> List[Row]:
     return rows
 
 
+# What may stand beside a service's name when the sentence asks for that service: an allow-list, since "HTTP 말고", "HTTP 를 제외한"
+# and "직접 만든 HTTP 서비스" name it too and want the others (QA of #1189).
+_SERVICE_ASKED = re.compile(
+    r"서비스|정의|목록|리스트|상세|정보|내용|포트|프로토콜|번호|(?<![a-z])(?:nsx|services?|definitions?|entries|list|show|me|the|and|or|of|details?|ports?|please)(?![a-z])"
+    r"|(?:보여|알려|찾아)\s*(?:줘|주세요|줄래)?요?|(?:확인|조회)\s*(?:해)?\s*(?:줘|주세요|줄래)?요?|표로|어떤|있어|있나|있는지|좀|뭐야|뭐|몇|번|이야|(?:와|과|이랑|랑|하고|및|의|은|는|이|가|을|를|에서|에|도|요)(?![가-힣])|[\s,·/?.!'\"]")
+_SERVICE_TURNED_DOWN = re.compile(r"말고|빼|뺀|제외|(?<![가-힣])외(?:에|의)?(?![가-힣])|이외|아닌|아니|직접|내가|제가|우리가|사용자\s*정의|커스텀|(?<![a-z])(?:custom|except|excluding|without|not|non|other\s+than)(?![a-z])")
+
+
+def service_turned_down(request: str) -> bool:
+    """Whether a service named in the sentence is one to leave out, or only one of the user's own is asked for."""
+    return bool(_SERVICE_TURNED_DOWN.search((request or "").lower()))
+
+
 def refine_services(rows: List[Row], request: str) -> List[Row]:
     text = (request or "").lower()
     if any(w in text for w in ("기본", "default", "전체", "모든")):
         return rows
+    # "HTTPS 서비스 정의": the one that was named, built in or not (#1135).
+    left, named = text, []
+    for r in sorted(rows, key=lambda r: -len(str(r.get("name") or ""))):             # "HTTP-ALT" before "HTTP"
+        name = str(r.get("name") or "").lower()
+        whole = re.compile(r"(?<![a-z0-9_.-])" + re.escape(name) + r"(?![a-z0-9_-])")
+        if len(name) >= 3 and whole.search(left):
+            left = whole.sub(" ", left)
+            named.append(name)
+    if named and not _SERVICE_ASKED.sub("", left):
+        return [r for r in rows if str(r.get("name") or "").lower() in named]
     custom = [r for r in rows if not r.get("default")]
     return custom or rows
 
@@ -2135,11 +2297,24 @@ ROUTES: List[Route] = [
               "node's NSX configuration is applied."),
     ),
     Route(
+        # Decided in NsxQuery.answer, for a sentence no other route takes: match_routes passes it over.
+        key="tep_ips",
+        words=[["tep"]],
+        path=f"{MANAGER}/transport-nodes/state",
+        shape=lambda r: r,
+        columns=["name", "type", "tep_ip", "switch"],
+        subject="트랜스포트 노드",
+        unit="대",
+        refine=refine_nodes,
+        note=("The tunnel endpoint (TEP) addresses of each transport node, read from its realized state. \"-\" is a node whose "
+              "state carries no TEP address, not an address of 0."),
+    ),
+    Route(
         key="ip_pools",
         words=[["ip풀", "아이피풀", "ippool", "ippools", "ip주소풀", "주소풀"]],
         path=f"{POLICY}/infra/ip-pools",
         shape=ip_pool_row,
-        columns=["name", "description", "tags"],
+        columns=["name", "available", "allocated", "total", "description", "tags"],
         subject="IP 풀",
         note="IP address pools (policy). Subnets and allocations are per-pool sub-resources.",
     ),
@@ -2150,6 +2325,7 @@ ROUTES: List[Route] = [
         exclude=["규칙", "rule", "게이트웨이", "gateway", "그룹", "group"],
         path=f"{POLICY}/infra/domains/default/security-policies",
         shape=security_policy_row,
+        params=RULE_COUNT,
         columns=["name", "category", "rules", "sequence", "applied_to", "stateful"],
         subject="분산 방화벽 정책",
         refine=refine_policies,
@@ -2167,6 +2343,7 @@ ROUTES: List[Route] = [
         exclude=["규칙", "rule", "게이트웨이", "gateway", "그룹", "group"],
         path=f"{POLICY}/infra/domains/default/security-policies",
         shape=security_policy_row,
+        params=RULE_COUNT,
         columns=["name", "category", "rules", "sequence", "applied_to", "stateful"],
         subject="분산 방화벽 정책",
         refine=refine_policies,
@@ -2179,7 +2356,8 @@ ROUTES: List[Route] = [
         exclude=["게이트웨이", "gateway"],
         path=f"{POLICY}/infra/domains/default/security-policies/{{id}}/rules",
         shape=rule_row,
-        columns=["seq", "name", "source", "destination", "services", "action", "disabled"],
+        # policy, logging and modified are only on the rows of a question over every policy (rulesweep.py).
+        columns=["policy", "seq", "name", "modified", "source", "destination", "services", "action", "logging", "disabled"],
         subject="규칙",
         note=("The rules of one distributed firewall policy, in evaluation order "
               "(`seq`). Keep that order when you show them."),
@@ -2189,7 +2367,8 @@ ROUTES: List[Route] = [
         words=[["게이트웨이방화벽", "gatewayfirewall", "게이트웨이정책", "gatewaypolicy",
                 "gatewaypolicies", "엣지방화벽"]],
         path=f"{POLICY}/infra/domains/default/gateway-policies",
-        shape=security_policy_row,
+        shape=gateway_policy_row,
+        params=RULE_COUNT,
         columns=["name", "category", "rules", "sequence", "applied_to"],
         subject="게이트웨이 방화벽 정책",
         note="Gateway firewall policies in the default domain; `applied_to` names the gateway.",
@@ -2255,6 +2434,21 @@ ROUTES: List[Route] = [
         params={"page_size": 1000},
         note=("NSX alarms from the manager. Open and acknowledged ones unless "
               "the question asks for resolved or all."),
+        sort_default="severity",
+    ),
+    Route(
+        # Decided by alarm_definitions_asked, not the word lists.
+        key="alarm_definitions",
+        rank=1,
+        words=[["정의", "definition"]],
+        path=f"{MANAGER}/events",
+        shape=alarm_definition_row,
+        # The threshold and the switch are what a definition is: they stay longer than the feature at a narrow cap.
+        columns=["severity", "event", "threshold", "enabled", "feature", "nodes"],
+        subject="알람 정의",
+        name_field="severity",
+        note=("The alarm definitions of NSX (GET /api/v1/events): what it can raise an alarm for, NOT alarms that are open. "
+              "`threshold` is the value set now, `enabled` whether it is watched. Paste `headline`, then `table`."),
         sort_default="severity",
     ),
     Route(
@@ -2390,6 +2584,32 @@ ROUTES: List[Route] = [
               "read. Paste `headline`, then `table`."),
     ),
     Route(
+        # Issue #1170 Q-2: "T0 업링크 상태 보여줘" was the Tier-0 list. Taken only on tier0_uplinks_asked (an allow-list).
+        key="tier0_uplinks",
+        rank=10,
+        words=[["업링크", "uplink", "up-link"]],
+        path=f"{POLICY}/infra/tier-0s",
+        shape=passthrough_row,
+        columns=uplinks.UPLINK_COLUMNS,
+        subject="Tier-0 업링크 인터페이스",
+        note=("Tier-0 uplink (EXTERNAL) interfaces: `admin` is the configured admin state, `realized` whether NSX put the "
+              "interface in place. Neither is a link or a peer check: do not say the uplink carries traffic. Paste "
+              "`headline`, then `table`."),
+    ),
+    Route(
+        # Issue #1170 Q-3: "엣지 노드 패킷 드롭 있어?" was the transport node list. Taken only on edge_drops_asked.
+        key="edge_drops",
+        rank=10,
+        words=[["드롭", "드랍", "drop", "손실", "유실", "loss"]],
+        path=f"{MANAGER}/transport-nodes",
+        shape=passthrough_row,
+        columns=uplinks.DROP_COLUMNS,
+        subject="Edge 인터페이스",
+        note=("Drop counters of each Edge node interface, cumulative since the Edge or its data path last started; '-' is "
+              "a counter NSX did not give, not zero. `no_match` counts packets no port of the Edge was looking for. Do "
+              "not call a non-zero count a current fault. Paste `headline`, then `table`."),
+    ),
+    Route(
         key="cluster_status",
         words=[["매니저", "manager", "클러스터상태", "clusterstatus", "nsx상태", "nsx버전",
                 "매니저상태", "컨트롤러", "controller"]],
@@ -2469,28 +2689,32 @@ ROUTES: List[Route] = [
                 "가상서버", "virtualserver", "virtualservers", "풀멤버", "poolmember", "풀목록", "lb의",
                 "lb상태", "lb현황", "lb추출",
                 # "LB API 설정 정보 추출" (the customer table's title line) matched nothing (sweep QA).
-                "lbapi", "api설정", "설정정보추출", "lb설정정보", "lb정보추출"]],
+                "lbapi", "api설정", "설정정보추출", "lb설정정보", "lb정보추출",
+                # "LB 세션테이블 보여줘", "ip가 10.1.0.11인 LB 서버 세션테이블 보여줘" (the LB session table,
+                # _lb_sessions). Only with LB: a bare "세션테이블" is IPsec's, BFD's, NAT's or SSH's too (QA #883 P2).
+                "lb세션", "lbsession", "lb서버세션"]],
         # Avi is another product (topics.py); a symptom, a how-to and the
         # customer-side terms are not this table.
         exclude=["avi", "=alb", "방법", "절차", "how", "하려면", "설정하", "구성하", "configure", "문서", "매뉴얼",
                  "안빠", "빠져", "장애", "오류", "에러", "error", "실패", "fail", "왜", "원인",
-                 "scp", "ingress", "bypass", "리다이렉", "redirect", "인증서", "certificate"],
+                 "scp", "ingress", "bypass", "리다이렉", "redirect", "인증서", "certificate",
+                 # "LB 세션 유지(persistence) 설정" is the persistence profile, "LB 세션테이블 보는 법" a how-to (QA #883 P2).
+                 "세션유지", "persistence", "보는법", "는법",
+                 # "어떻게 보나요" asks how; "상태 어떻게 보여?" asks the state (QA #883 r2), so not "어떻게보".
+                 "어떻게보나", "어떻게봐야"],
         path=f"{POLICY}/infra/lb-virtual-servers",
         shape=passthrough_row,
         # The last four are the member table ("멤버" asked: one row a pool member, _lb_members); the virtual-server
         # rows have none of them, so they never show there.
-        columns=["name", "vip", "enabled(설정)", "status", "pool", "monitor", "profile", "lb_service",
-                 "member", "member_admin(설정)", "member_state", "used_by"],
+        columns=["name", "vip", "enabled(설정)", "status", "virtual_server", "pool", "monitor", "profile", "lb_service",
+                 "member", "member_admin(설정)", "member_state", "used_by",
+                 # The session table (_lb_sessions): one row a pool member, from /infra/lb-services/{id}/statistics.
+                 "member_name", "sessions(현재)", "max_sessions", "total_sessions", "session_rate"],
         subject="LB 가상 서버",
-        note=("NSX load balancer configuration: each virtual server (GET /policy/api/v1/infra/lb-virtual-servers) "
-              "with its VIP:ports, `enabled(설정)` (the admin flag, not the runtime state), `status` "
-              "(runtime UP/DOWN from /infra/lb-services/{id}/detailed-status, read only when the sentence "
-              "asks for status), pool (member count and algorithm from "
-              "/infra/lb-pools), the pool's active monitors, application profile and LB service. "
-              "The same objects the Manager API of 3.1.2 served under /api/v1/loadbalancer/..., read "
-              "through the Policy API. A sentence that asks for pool members gets one row per member instead "
-              "(pool, ip:port, `member_admin(설정)`, `member_state` = runtime UP/DOWN from the LB service's "
-              "detailed-status when the sentence asks for status, `used_by` = virtual servers). Paste `headline`, then `table`."),
+        # Short: every page carries it, and at 795 characters it left room for three rows of a 166-row table (158, 12-28).
+        note=("NSX load balancer virtual servers (Policy API; the same objects as the 3.1.2 Manager API's "
+              "/api/v1/loadbalancer). `enabled(설정)` is the admin flag, not the runtime state; `status` is the runtime UP/DOWN, read "
+              "only when asked; `monitor` is the pool's. Paste `headline`, then `table`."),
     ),
     Route(
         # I. "admin 계정 비밀번호 정책", "NSX 비밀번호 복잡성 정책", "audit 계정 비밀번호
@@ -2845,6 +3069,29 @@ def _without_any_gateway(request: str) -> str:
     return _GW_ANY.sub(" ", _drop_gateway_names(request))
 
 
+# "brcm-mcp01 과 ks-ops 사이 막혔어?" (159, 12-24, #1196): the talk words above hold "막혀" and "막히", so "막혔어"·"막힌 거야"·"차단됐어"·
+# "방화벽에 걸려?" of two names was nobody's question here, and no other tool handed it over -- Operations for Networks said that it has
+# no record of the two talking, which is no answer to whether a rule stops them. An allow-list of the whole sentence
+# (docs/KOREAN-PHRASING-CHECKLIST.md): a time, a record, a why, a port, an order ("막아줘") or any other word leaves it where it went.
+_ASKED_IF = r"(?:어요?|나요?|는지|는가요?|지요?|죠|니|네요?|습니까|을까요?)?"
+_THAT_IT_IS = r"(?:\s*(?:거|건|것)?(?:야|예요|에요|가요?|지|지요|죠|인가요?|인지|입니까)?)"
+_IS_BLOCKED = re.compile(
+    rf"막(?:혔{_ASKED_IF}|혀(?:요|\s*있{_ASKED_IF}|\s*있는{_THAT_IT_IS})?|힌{_THAT_IT_IS}|히(?:나요?|는지|고\s*있{_ASKED_IF}|는{_THAT_IT_IS}))"
+    rf"|차단(?:됐{_ASKED_IF}|되(?:었{_ASKED_IF}|나요?|는지|고\s*있{_ASKED_IF}|어\s*있{_ASKED_IF}|는{_THAT_IT_IS})|돼(?:요|\s*있{_ASKED_IF})?|된{_THAT_IT_IS})"
+    rf"|(?:방화벽|dfw)(?:\s*(?:규칙|룰|정책))?\s*(?:에|에서|으로|로)?\s*(?:안\s*)?걸(?:려(?:요|\s*있{_ASKED_IF})?|렸{_ASKED_IF}|린{_THAT_IT_IS}|리(?:나요?|는지|는{_THAT_IT_IS}))", re.I)
+_BLOCKED_REST = re.compile(
+    r"(?:과|와|이랑|랑|하고|에서|으로|로|의|은|는|이|가|을|를|도|사이|간|끼리|서로|둘|두|대|에|에서는|에는|vms?|가상|머신|가상머신"
+    r"|통신|연결|가는|오는|게|것|길|쪽|지금|현재|혹시|좀|안|분산|방화벽|dfw|상태|상태야|상태예요|상태인가요|상태인지|확인|확인해|확인해줘|확인해주세요|확인해봐|봐|봐줘|알려|알려줘|알려주세요|줘|주세요|해줘|요){1,6}", re.I)
+
+
+def _asks_if_blocked(text: str) -> bool:
+    """Two names and whether something stops the traffic between them, and no other word."""
+    bare = _NAME_LIKE.sub(" ", text)
+    if not _IS_BLOCKED.search(bare):
+        return False
+    return all(_BLOCKED_REST.fullmatch(w) for w in re.findall(r"[^\s?!.,~·/↔→<>-]+", _IS_BLOCKED.sub(" ", bare, count=1)))
+
+
 def two_vms_talk(request: str) -> bool:
     """Two VMs named, said to talk (or not to), without a word for the firewall: the distributed firewall rules between them."""
     blamed = gateway_blamed(request)
@@ -2867,7 +3114,7 @@ def two_vms_talk(request: str) -> bool:
     # the firewall say the same -- the rules between the two. Without the word "VM" the names must not look like hosts.
     rules_between = (not with_word and bool(_PAIR_RULES.search(text))
                      and (bool(_VM_WORD.search(text)) or not _INFRA_WORD.search(text)))
-    if not with_word and not rules_between and not (_TALK_STRICT.search(text) and not _INFRA_WORD.search(text)
+    if not with_word and not rules_between and not (_asks_if_blocked(text) and len(found) == 2) and not (_TALK_STRICT.search(text) and not _INFRA_WORD.search(text)
                                                     and not _VM_WORD.search(text)):
         return False
     names = {m.group(0).lower() for m in found}
@@ -2941,8 +3188,53 @@ def edge_ha_asked(request: str) -> bool:
     return True
 
 
+# "t0-mgmt BGP 상태", "Tier-0 BGP 이웃": the Tier-0 table took them for the tier in the sentence and says nothing of BGP. An
+# allow-list over the whole sentence: how to set BGP up, its AS number, a cause, a second subject keep the route they had.
+_T0_BGP_NAME = re.compile(r"(?<![\w.-])(?=[\w.-]*(?<![a-z0-9])(?:t0|tier-?0)(?![0-9]))(?![\w.-]*(?:edge|(?<![a-z0-9])(?:t1|tier-?1)(?![0-9])))"
+                          r"(?!(?:t0|tier-?0)s?(?![\w.-]))[a-z0-9][\w.-]*(?<![.-])", re.I | re.A)
+_T0_BGP_WORD = re.compile(
+    r"(?:nsx|bgp|이웃|피어|네이버|세션|상태|현황|목록|리스트|정보|연결|게이트웨이|라우터|티어-?0|tier-?0s?|t0|neighbou?rs?|peers?|peering|sessions?|status|state|gateways?"
+    r"|show|list|get|me|the|of|for|and|좀|지금|현재|전체|모두|다)*(?:들)?(?:의|은|는|이|가|을|를|에|에서|과|와|랑|이랑)?"
+    r"|(?:보여|알려)(?:줘|주세요|줄래)?(?:요)?|(?:확인|조회)(?:해)?(?:줘|주세요|줄래|봐)?(?:요)?|줘|주세요|어때(?:요)?|어떄|어떤가(?:요)?|있어(?:요)?|있나(?:요)?|뭐야|요", re.I)
+_BGP_PEER_WORD = re.compile(r"이웃|피어|네이버|세션|상태|현황|(?<![a-z])(?:neighbou?rs?|peers?|sessions?|status|state)(?![a-z])", re.I)
+
+
+_SHOW = (r"(?:\s*(?:좀\s*)?(?:(?:보여|알려)\s*(?:줘|주세요|줄래)(?:요)?|(?:확인|조회)\s*(?:해\s*(?:줘|주세요|줄래|봐))?(?:요)?|어때(?:요)?|어떄|어떤가(?:요)?"
+         r"|어떻게\s*(?:돼|되나|되어\s*있어)(?:요)?|뭐야|뭐예요|있어(?:요)?))?\s*[.?!~]*\s*")
+_ONE_NAME = r"(?P<name>[A-Za-z][A-Za-z0-9._-]*[A-Za-z0-9])"
+_EDGE_STATE = re.compile(rf"\s*(?:nsx\s+)?{_ONE_NAME}\s*(?:엣지|에지|edge)?\s*(?:노드|node)?\s*(?:의|은|는)?\s*(?:현재\s*|지금\s*)?(?:상태|status|state){_SHOW}", re.I)
+_TEP_IP = re.compile(rf"\s*(?:(?:nsx|전체|모든)\s*(?:의\s*)?)*(?:(?!(?:nsx|v?tep)(?![A-Za-z0-9._-])){_ONE_NAME}\s*(?:의\s*)?)?"
+                     rf"(?:(?:엣지|에지|호스트|트랜스포트|전송)\s*)?(?:노드\s*)?(?:들)?(?:별|의)?\s*(?<![A-Za-z0-9._-])v?tep\s*(?:의\s*)?"
+                     rf"(?:ip\s*주소|ip|주소|address(?:es)?)\s*(?:들)?\s*(?:목록|리스트|현황|정보|list)?\s*(?:을|를|은|는|이|가)?{_SHOW}", re.I)
+
+
+def edge_state_asked(request: str) -> str:
+    """The name of "edge-01 상태 보여줘", "" for any other sentence: only a name that says it is an Edge, as each costs a read."""
+    m = _EDGE_STATE.fullmatch(leftout.one_blank(request)) if len(request or "") <= 200 else None
+    return m["name"] if m and re.search(r"edge.*[\d_-]|[_-]edge", m["name"], re.I) else ""
+
+
+def tep_ip_asked(request: str) -> bool:
+    """"TEP IP", "esx10 TEP IP 알려줘", "호스트 TEP 주소 목록" -- the pool they come from and how to change them are not this."""
+    return len(request or "") <= 200 and _TEP_IP.fullmatch(leftout.one_blank(request)) is not None
+
+
+def tier0_bgp_asked(request: str) -> bool:
+    """The BGP neighbours of the Tier-0s, or of the one the sentence names, and nothing else."""
+    text = request or ""
+    if len(text) > 200 or not re.search(r"(?<![a-z0-9_.-])bgp(?![a-z0-9_.-])", text, re.I) or not _BGP_PEER_WORD.search(text):
+        return False
+    names = list(_T0_BGP_NAME.finditer(text))
+    if len(names) > 1 or not (names or re.search(r"(?<![\w.-])(?:t0|tier-?\s?0)s?(?![a-z0-9_.-])|티어\s*-?\s*0", text, re.I)):
+        return False
+    rest = re.sub(r"(tier|티어)\s+0", r"\1-0", _T0_BGP_NAME.sub(" ", text), flags=re.I)
+    return all(_T0_BGP_WORD.fullmatch(w) for w in re.split(r"[\s,?!.~·\"'()]+", rest) if w)
+
+
 def match_routes(request: str) -> List[Route]:
     """Every route the sentence selects, in table order."""
+    if tier0_bgp_asked(request):
+        return [r for r in ROUTES if r.key == "bgp_neighbors"]
     # "VCF 인프라 전체 네트워크 토폴로지 보여줘" (show, 2026-10-27; issue #94 item 3): "vcf"/"인프라" keep
     # the fleet picture at Operations, but with "네트워크" in the sentence the picture asked for is
     # NSX's. Those scope words are dropped before the exclude check, for the topology route only.
@@ -2968,6 +3260,14 @@ def match_routes(request: str) -> List[Route]:
             continue
         if route.key == "edge_ha" and not edge_ha_asked(request):
             continue
+        if route.key == "tep_ips":
+            continue
+        if route.key == "gateways_segments" and leftout.no_gateway_only(request):
+            continue
+        if route.key == "alarm_definitions":
+            if alarm_definitions_asked(request):
+                out.append(route)
+            continue
         if route.key == "edge_ntp":
             # An allow-list, not words and vetoes (#765 N-08, R811): a new answer costs nothing against main only where
             # every word of the sentence is known to ask for it.
@@ -2977,6 +3277,13 @@ def match_routes(request: str) -> List[Route]:
         if route.key in ("nsx_health", "nsx_tunnels"):
             # Allow-lists as edge_ntp's (#765 N-24): every word of the sentence is known to ask for this answer.
             if (nsx_health_lookup if route.key == "nsx_health" else tunnel_status_lookup)(request):
+                out.append(route)
+            continue
+        if route.key in ("tier0_uplinks", "edge_drops"):
+            # Allow-lists too (#1170). Only where the sentence says the tier / the Edge: a name alone is settled by
+            # answer(), which can look whether a Tier-0 or an Edge has it.
+            asked = (uplinks.tier0_uplinks_asked if route.key == "tier0_uplinks" else uplinks.edge_drops_asked)(request)
+            if asked is not None and asked.kind:
                 out.append(route)
             continue
         if route.key == "nsx_overview" and any(m.group(1).lower() not in _NOT_A_NAME

@@ -21,8 +21,8 @@ from .asgi import AcceptNormalizer, JsonResponseAdapter, ShutdownHook
 from .auth import HealthMiddleware, StaticTokenMiddleware
 from .config import Config
 from .spec_index import ApiIndex, parse_spec
-from . import alert_checks, door, namepick, paging, slowchart, suggest
-from .tools import ToolService, wire_len
+from . import alert_checks, asked_answers, asked_shapes, door, listask, namepick, overall, paging, scope, slowchart, suggest, uptime, vm_space, weekspan
+from .tools import CARRY_SEEN as carry_seen, METRIC_FIELD as metric_field, METRIC_REQUEST as metric_request, ToolService, wire_len
 from .api_client import ApiClient
 
 log = logging.getLogger("product_mcp")
@@ -652,6 +652,7 @@ def build_server(config: Config, index: ApiIndex, client: ApiClient):
     )
     @traced
     @guard                # door.py: blank runs made one blank, an over-long input answered unread, an error answer kept under the cap (#640, #658)
+    @service.says_the_cut
     async def ops_get_metric(
         # 비어도 받는다 -- 모델이 request 만 보내면 pydantic 영문 오류("1 validation error … Missing required
         # argument")가 그대로 답이 되었고 모델은 그것을 옮기거나 다시 불렀다(#352, 158).
@@ -686,6 +687,59 @@ def build_server(config: Config, index: ApiIndex, client: ApiClient):
             The summarised metric response, or an error dict such as
             {"error": "not_found"} when the named object is not found.
         """
+        # metric 칸에 지표 이름이 낱말 하나뿐이면("memory"·"RAM"·"메모리") 그 지표의 사용률로 읽는다 -- 낱말 표에 영어 맨 "memory" 가
+        # 없어 종류 기본값 CPU 로 답했다(12-12 159 run 48902729234 12번: metric="memory" → "esx09-holodeck-911b CPU 사용률").
+        # 표에 맨 "memory" 를 넣으면 "memory contention"·"memory balloon" 같은 다른 지표가 말없이 사용률이 되어 칸 전체가 그 낱말이고
+        # 문장이 지표를 말하지 않을 때만(문장의 "CPU ready" 를 칸의 memory 가 이겼다, #1043 QA r5 P2-C).
+        # A metric field that is one bare word for memory reads as memory usage: the bare English "memory" was answered as
+        # CPU (159, 12-12). Only the whole field -- in the word table it would turn "memory contention" into usage silently.
+        if name and (not metric or uptime.asked(metric)):
+            out = await service.uptime_trend(request, name)          # "업타임 추이" + name=esx08: the value now, and the words that say so (#1179)
+            if out is not None:
+                return out
+            if not metric and uptime.trend_alone(request, name) is not None:          # a metric field that says uptime is no question about CPU
+                # 하나로 좁혀지지 않은 이름(호스트와 VM 이 같은 이름)은 ops_query 처럼 전의 길로: 아래로 내려가면 카탈로그가 말없이 VM 을 골랐다(#1249 QA).
+                # A name not narrowed to one object (a host and a VM of the same name) takes the way before, as in ops_query: further down the catalog picked the VM unsaid.
+                token = uptime.AS_MAIN.set(True)
+                try:
+                    return await service.query(request=request, name=name)
+                finally:
+                    uptime.AS_MAIN.reset(token)
+        request = service._time_said(service._without_own_name(request, name))
+        request = await service._rank_canonical(request, name)       # a bare-CPU ranking sent here, with or without `name`
+        # 아는 statKey("mem|usage_average")는 두 길 모두 낱말로 바꿔 읽는다 -- 이름 있는 길은 키를 그대로 문장에 합쳐 표에 맞지 않았고,
+        # main 은 조용히 CPU 사용률, #1056 은 no_metric 이었다(A 리뷰 #1056 5번). 모르는 키는 그대로 두어 아래에서 멈춘다.
+        # A known statKey reads as its word on both paths: the named path merged the key into the sentence, where no table
+        # word matched -- main answered CPU usage silently, #1056 stopped (A's review of #1056, item 5). Unknown keys stay.
+        # 이름 있는 길은 아는 키를 **그 키 그대로** 읽는다 -- 낱말로 바꿨다가 `_detect_stat_key` 로 되읽는 왕복에서 28개 중 12개가 다른 키가
+        # 됐다(#1068 Codex P2: mem|consumed_average(KB) → "메모리 사용량(호스트 점유)" → mem|usage_average(%), capacity|usedSpacePct → None,
+        # vgpu → gpu). 낱말은 문장에 합쳐 전용 경로·이어 묻기를 보는 데만 쓴다.
+        # The named path reads a known key as that key: the word round trip (key → word → `_detect_stat_key`) changed 12 of the 28
+        # keys (Codex P2: consumed KB became usage %, usedSpacePct became None, vgpu became gpu). The word only joins the sentence
+        # for the shared routes and the carried metric.
+        metric = service.bare_memory_metric(request, metric)
+        known_key = ""
+        if name and service._other_metric_said((request or "").lower()):
+            metric = ""                         # "esx08 스왑 추이": the sentence has its metric, whatever the field says ("VM swap", mem|usage_average)
+        elif metric.strip() in suggest._METRIC_WORD:
+            if service.field_key(request, metric.strip()):
+                known_key = metric.strip()
+                metric = suggest._METRIC_WORD[known_key]
+        elif service._COUNTER_WORD.fullmatch(metric.strip().lower()) and service._METRIC_SUBJECT.search(request or ""):
+            metric = ""                         # "esx08 CPU 추이" + mem_usage: the sentence has its metric, as on main
+        elif name and (request or "").strip() and service._other_metric_matches(metric.lower()):
+            # 종류는 문장에서 읽는다: "추이" + "VM swap" + name=esx08 은 esx08 이다. / The kind is the sentence's, not the field's.
+            metric = re.sub(r"(?<![a-z])(?:vms?|hosts?|clusters?)(?![a-z])|가상\s*머신|호스트|클러스터", " ", metric, flags=re.I).strip()
+        if not (name or "").strip() and service.follows_the_field(request, metric) and not service._other_metric_said((request or "").lower()):
+            # "esx08 메모리, 스왑 추이" + swap: 이름을 준 것과 같은 길. 종류면 그 종류의 표. / The same path as with the name given; a kind gets its table.
+            kind = service._catalog_kind(request)
+            named = list(dict.fromkeys(sum(scope.candidates(service._OTHER_METRIC.sub(" ", request)), [])))
+            if kind is None and len(named) == 1:
+                name = named[0]
+            elif kind is not None and service._METRIC_SUBJECT.search(request):
+                out = await service._other_metric_answer(f"{request} {metric}", "", kind, None, field=True)
+                if not out.get("error"):
+                    return out
         # name 이 없으면 ops_query 와 같은 길 -- 문장 속 대상·지표·기간은 거기서 읽는다(#352, #348).
         # No name: the ops_query path, which reads the object, metric and period from the sentence (#352, #348).
         if not (name or "").strip():
@@ -693,16 +747,28 @@ def build_server(config: Config, index: ApiIndex, client: ApiClient):
             # 한국어 낱말로 바꿔 붙이고, 기간이 없으면 이 도구의 약속(기본 24시간)대로 붙인다.
             # `metric` may be a statKey string and would read as a name in the sentence (QA 11-07 F4): resolve it apart and add
             # the default period this tool promises.
+            whole = service.asks_new_metric(request, metric)
+            if whole is not None and not service._other_metric_said(whole.lower()):
+                request, metric, whole = whole, "", None           # said aside ("… 90% 넘은 적 있어? 스왑도"): the sentence's own metric, below
+            if whole is not None:
+                out = await service.query(request=whole)
+                named = list(dict.fromkeys(sum(scope.candidates(service._OTHER_METRIC.sub(" ", whole)), [])))
+                if out.get("error") in ("no_match", "request_failed") and "부분을" not in str(out.get("suggested_reply")) and len(named) == 1 \
+                        and service._other_metric_said(whole.lower()) and service._catalog_kind(whole) is None:
+                    # "esx08 swap since monday": 길이 없으면 그 이름의 카탈로그 값(main 의 답). / With no route, that name's catalog value, as on main.
+                    found = await service._catalog_for_name(whole, named[0], None)
+                    out = found if found is not None and not found.get("error") else out
+                return out
             raw = (metric or "").strip()
             if "|" in raw:
                 # 사전 밖의 statKey 를 버리면 문장의 "CPU 사용률" 로 답한다 -- disk|… 를 묻고 CPU 값을 받았다(QA 11-07 F-3).
-                # 아는 키만 낱말로 바꾸고, 모르는 키는 name 을 달라고 한다(name 경로는 statKey 를 그대로 쓴다).
-                # Dropping an unknown statKey answered CPU for disk|… (QA 11-07 F-3): known keys become words, unknown
-                # ones ask for `name` (the named path takes the statKey as is).
+                # 아는 키는 위에서 낱말이 됐으니 여기 남은 것은 모르는 키다 -- 지표를 말로 적어 달라고 한다(name 을 줘도 읽지 못한다,
+                # A 리뷰 #1056 5번). / Dropping an unknown statKey answered CPU for disk|… (QA 11-07 F-3). Known keys became words
+                # above; what reaches here is unknown and asks for the metric in words (name does not help either, A's review).
                 metric_word = suggest._METRIC_WORD.get(raw, "")
                 if not metric_word:
                     return {"error": "not_available_yet",
-                            "detail": f"statKey '{raw}' 은 name 없이 읽지 못합니다 -- 대상 이름(name)을 함께 주거나, "
+                            "detail": f"statKey '{raw}' 은 지표 표에 없어 읽지 못합니다 -- "
                                       "지표를 말로 적어 주세요(예: '디스크 사용률').",
                             "used": {"metric": raw}}
             else:
@@ -725,61 +791,129 @@ def build_server(config: Config, index: ApiIndex, client: ApiClient):
                 with_period = sentence + " 지난 24시간 추이"
                 if service._sentence_object(with_period):
                     sentence = with_period
-            return await service.query(request=sentence, name="")
-        # metric 인자를 request 에 합쳐, statKey 감지가 둘 다 보게 한다.
-        combined = service.gpu_alias(f"{request} {metric}".strip())
-        # "나머지 보여줘" 를 이 tool 로 보내도 앞 목록을 잇고, 다른 질문이면 맡긴 목록을 지운다(QA 7c5bad6 M5).
-        # The pending slowdown chart first, as in ops_query (slowchart.py, QA F6); then the list page.
-        # `request`, not `combined`: the metric word the model adds ("performance") sits after the anchor.
-        if slowchart.asks_next(request) and (not name or slowchart.pending_for(name)):
-            return await slowchart.next_point(service, request, None)
-        if paging.asks_for_rest(combined):
-            return service._next_page(None)
-        paging.clear()
-        slowchart.clear()
-        # 연결 끊김 원인·알림 조치·용량 예측·인증서·GPU 운영 질문은 세 tool 이 같은 전용
-        # 경로로(service._shared_routes). gemma 가 고른 tool 에 따라 답이 달랐다(2026-10-14).
-        out = await service._shared_routes(combined, name, None)
-        if out is not None:
-            return out
-        stat_key = service._detect_stat_key(combined)
-        if stat_key is None:
-            # 지표 목록에 없는 말이면 카탈로그(속성 포함)에서 찾는다:
-            # "esx08 BIOS 버전" 을 모델이 이 tool 로 보낼 수 있다.
-            out = await service._catalog_for_name(combined, name, None)
+            # 이름 없는 길에도 모르는 metric 칸은 멈춘다(#1056 QA r1 P2-3: name 없이 metric="memory contention" 이 그대로 CPU 였다).
+            # 검사는 query() 안의 지표 갈래가 한다(METRIC_FIELD) -- 여기서 먼저 막았더니 알림·느려짐·vMotion 문장이 전용 경로에
+            # 닿기 전에 no_metric 으로 끝났다(QA r2 P1-B). request 가 비면 칸이 곧 문장(모델이 칩 문장을 칸에 넣는다)이라 넘기지 않는다.
+            # The name-less path stops on an unknown metric field too (QA r1 P2-3), but inside query()'s metric branch
+            # (METRIC_FIELD): stopping here first ended alert/slowdown/vMotion sentences in no_metric before their routes
+            # (QA r2 P1-B). With no request the field is the sentence itself and is not handed over.
+            token = metric_field.set(metric_word if (request or "").strip() else "")
+            # 검사는 칸이 붙기 전의 원문으로(#1059, A 리뷰 3) -- 붙인 문장에는 칸이 늘 "있다".
+            # The check reads the request before the field was appended (#1059, A's item 3): the appended sentence always "has" it.
+            token_req = metric_request.set((request or "").strip())
+            try:
+                return await service.query(request=sentence, name="")
+            finally:
+                metric_request.reset(token_req)
+                metric_field.reset(token)
+        # 지표 낱말 없이 이어 묻는 추이는 이 이름 경로에서도 앞 답의 지표를 잇는다 -- 12-11 159 의 실제 호출이
+        # `ops_get_metric name=esx09-holodeck-911b request="… 사용 추세 지난 24시간동안"` 이었고 query() 만 잇던 #1036 뒤에도
+        # CPU 사용률로 답했다(#1037 QA r3 P1). 판정은 query() 와 같은 `_carried_metric`(metric 칸까지 합친 글로).
+        # A trend asked with no metric word carries the last metric on this named path too: the 12-11 call came here
+        # with `name`, and only query() carried (QA r3 P1). Same `_carried_metric`, on the request plus the metric field.
+        carried = service._carried_metric(f"{request} {metric}".strip(), name)
+        if carried is not None:
+            request, carried_word = carried
+            metric = ""
+        # 판정 뒤 기억을 중간에 지우지 않는다 -- 지우면 나란히 온 다른 지표 호출("esx08 이랑 esx10 사용 추이")이 빈 기억을 읽어
+        # 조용히 CPU 로 답했다(#1043 QA P2-1). 대신 끝날 때 기억이 이 호출이 읽은 그대로면(아무도 다시 적지 않았으면) 지운다 --
+        # 먼저 답하고 나가는 길(느려짐·알림·카탈로그)이 앞 지표를 남기지 않게(#1039 QA P2). 다른 호출이 그 사이 적은 기억은 둔다.
+        # No clearing mid-call: a metric call running beside this one read the cleared slot and answered CPU (#1043 QA P2-1).
+        # At the end the memory is forgotten only if it is still the one this call read, so early returns do not leave it.
+        async def _named(request: str, metric: str, name: str, carried, carried_word: str) -> Dict[str, Any]:
+            # metric 인자를 request 에 합쳐, statKey 감지가 둘 다 보게 한다.
+            combined = service.gpu_alias(f"{request} {metric}".strip())
+            # "나머지 보여줘" 를 이 tool 로 보내도 앞 목록을 잇고, 다른 질문이면 맡긴 목록을 지운다(QA 7c5bad6 M5).
+            # The pending slowdown chart first, as in ops_query (slowchart.py, QA F6); then the list page.
+            # `request`, not `combined`: the metric word the model adds ("performance") sits after the anchor.
+            if slowchart.asks_next(request) and (not name or slowchart.pending_for(name)):
+                return await slowchart.next_point(service, request, None)
+            if paging.asks_for_rest(combined):
+                return service._next_page(None)
+            paging.clear()
+            slowchart.clear()
+            # 연결 끊김 원인·알림 조치·용량 예측·인증서·GPU 운영 질문은 세 tool 이 같은 전용
+            # 경로로(service._shared_routes). gemma 가 고른 tool 에 따라 답이 달랐다(2026-10-14).
+            # 칸의 키를 그대로 쓰는 문장도 전용 경로는 main 처럼 원래 칸이 붙은 문장으로 본다("왜 느려?", "지난 7일 히트맵"). 되읽으면 다른 키가 되는 칸은
+            # 문장만 준다 -- "GPU 사용률" 이 GPU 경로로 가 vgpu 키를 잃었다(#1068 Codex P2). 이름 안의 순위("VM top 5")는 키를 그대로 넘긴다(#1188).
+            # The shared routes read the sentence with the field as it came, as on main; a key whose word reads back as another one is
+            # left out of it ("GPU 사용률" took the GPU route and lost the vgpu key). A ranking inside the named scope gets the key.
+            word_key = service._detect_stat_key(metric) if known_key else None
+            same_key = word_key == known_key or {word_key, known_key} <= set(overall.CPU_KEYS)
+            # A VM ranking by memory is in KB unless its sentence says "사용률": the word goes along with a key it reads back to.
+            out = await scope.ranking_in_named(service, combined if same_key else request, name, None, known_key) if known_key else None
+            if out is None:
+                literal = known_key.startswith(("cpu|", "mem|"))                # "gpu|power…" as it came takes the GPU host route
+                shared = combined if not known_key or same_key and not literal else f"{request} {known_key}" if same_key else request
+                out = await service._shared_routes(service.gpu_alias((shared or "").strip()), name, None)
             if out is not None:
                 return out
-            # 전용 경로·지표·카탈로그가 모두 받지 않은 "… VMkernel MTU 보여줘"(알림 답의 확인 칩, #384)는 no_metric 대신
-            # vCenter 로 넘긴다(tools.query 의 같은 갈래, 리뷰 621-1). / The check chip no route, metric or catalog took is
-            # handed to vCenter instead of no_metric (the same branch as tools.query, review 621-1).
-            moved = alert_checks.handover(combined, name)
-            if moved is not None:
-                return moved
-            # request 없이 metric 칸에 문장이 온 호출(모델이 칩 문장을 metric 에 넣는다: name="esx08", metric="esx08 알림
-            # 보여줘")은 그 문장을 ops_query 로 읽는다 -- 지표가 아니라는 답으로 끝났다(#624 R2-4, #658 O-07). metric 칸의 글이
-            # 지표 낱말이 아니고 문장일 때만(낱말이 둘 이상), 한 번만.
-            # A call with no `request` and a sentence in `metric` (the model puts a chip sentence there) is read as that
-            # sentence by ops_query; it ended in "no metric". Only when the text is a sentence (two words or more), once.
-            if not (request or "").strip() and len((metric or "").split()) >= 2:
-                return await service.query(request=metric.strip(), name=name)
-            return {"error": "no_metric",
-                    "detail": f"'{metric or request}' 에서 지표를 알아내지 "
-                              f"못했습니다.",
-                    "next_step": ("CPU 사용률 / CPU ready / 메모리 사용률 / "
-                                  "디스크 지연 중 하나로 말해 주세요.")}
-        out = await service._metric_query(combined, name, stat_key, None)
-        # ops_query 의 이름 지정 경로와 같은 추천. 이 tool 로 오면 추천이 빠졌다(2026-10-12 캡처 2번).
-        # 되묻기(#638)에는 붙이지 않는다 -- 상한에 칩이 모두 빠진 되묻기에 지표 칩이 붙으면 고르지 않은 객체의 질문이 된다.
-        # Not on an ask-back (#638): one whose chips the cap removed would get metric chips for an object nobody chose.
-        if isinstance(out, dict) and out.get("ok") and "next" not in out and out.get("error") not in namepick.ASK_CODES:
-            suggest.offer(
-                out,
-                suggest.for_metric(stat_key=stat_key, name=((out.get("used") or {}).get("resolved_name") or name),
-                                   spanned=True, korean=suggest.wants_korean(combined))
-                or (suggest.ROUTE_NEXT["vsan_latency"]
-                    if stat_key == service._DS_LATENCY else []),
-                config.max_response_chars, wire_len, asked=combined)
-        return out
+            # metric 칸의 아는 statKey 는 그대로 쓴다(위 known_key) -- 낱말 왕복이 키를 바꿨다(#1068 Codex P2). 칸이 아는 키면 모르는 칸 검사도 없다.
+            # A known statKey in the field is used as is (known_key above): the word round trip changed it (Codex P2). A known key
+            # needs no unknown-field check either.
+            stat_key = known_key or service._detect_stat_key(combined)
+            # 영어 순위 꼴은 이름 하나의 지표가 아니다(tools.query 의 이름 경로와 같은 까닭, #952 r4 P2-1).
+            # An English ranking is not one named object's metric (as on the named route of tools.query).
+            if stat_key is not None and not known_key and service._EN_RANK_BY.fullmatch(combined.lower()):
+                stat_key = None
+            # metric 칸에 표에 없는 값이 있으면 문장 쪽 기본값으로 답하지 않는다 -- metric="memory contention" 이 이름 속 "esx" 의
+            # 종류 기본값으로 CPU 사용률이 됐다(#1054, 158·main). 아래 None 갈래(카탈로그 → 넘김 → no_metric)로 간다 -- 문구는 그대로(#658 의 길이 시험이 본다).
+            # A metric field value the table does not know must not fall to the sentence's kind default: metric="memory
+            # contention" became CPU usage via the "esx" in the name (#1054). It takes the None branch below (catalog, hand-over, no_metric); the wording stays (#658's cap test reads it).
+            # name 도 넘긴다: 12-11 159 의 호출 꼴(request "사용 추세 지난 24시간동안" 에 이름 없음, metric 칸 = name)이 no_metric 이 됐다
+            # (#1056 QA 4회차 P2). / Pass name too: the 159 call shape (no name in request, metric = name) ended in no_metric.
+            unknown = not known_key and service.unknown_metric_field(metric, request, stat_key, name or "")
+            if unknown:
+                stat_key = None
+            if stat_key is None:
+                # 지표 목록에 없는 말이면 카탈로그(속성 포함)에서 찾는다:
+                # "esx08 BIOS 버전" 을 모델이 이 tool 로 보낼 수 있다.
+                out = await service._catalog_for_name(combined, name, None, field=unknown)
+                if out is not None:
+                    return out
+                # 전용 경로·지표·카탈로그가 모두 받지 않은 "… VMkernel MTU 보여줘"(알림 답의 확인 칩, #384)는 no_metric 대신
+                # vCenter 로 넘긴다(tools.query 의 같은 갈래, 리뷰 621-1). / The check chip no route, metric or catalog took is
+                # handed to vCenter instead of no_metric (the same branch as tools.query, review 621-1).
+                moved = alert_checks.handover(combined, name)
+                if moved is not None:
+                    return moved
+                # request 없이 metric 칸에 문장이 온 호출(모델이 칩 문장을 metric 에 넣는다: name="esx08", metric="esx08 알림
+                # 보여줘")은 그 문장을 ops_query 로 읽는다 -- 지표가 아니라는 답으로 끝났다(#624 R2-4, #658 O-07). metric 칸의 글이
+                # 지표 낱말이 아니고 문장일 때만(낱말이 둘 이상), 한 번만.
+                # A call with no `request` and a sentence in `metric` (the model puts a chip sentence there) is read as that
+                # sentence by ops_query; it ended in "no metric". Only when the text is a sentence (two words or more), once.
+                if not (request or "").strip() and len((metric or "").split()) >= 2:
+                    return await service.query(request=metric.strip(), name=name)
+                return {"error": "no_metric",
+                        "detail": f"'{metric or request}' 에서 지표를 알아내지 "
+                                  f"못했습니다.",
+                        "next_step": ("CPU 사용률 / CPU ready / 메모리 사용률 / "
+                                      "디스크 지연 중 하나로 말해 주세요.")}
+            out = await service._metric_query(combined, name, stat_key, None)
+            service._say_aside_left_out(request, out, None, metric=True)
+            service._remember_metric(combined, out)   # 이어 묻는 추이의 지표 기억(#1036 QA P2-3) / the carried metric
+            if carried is not None:
+                service._note_carried(out, carried_word)
+            # ops_query 의 이름 지정 경로와 같은 추천. 이 tool 로 오면 추천이 빠졌다(2026-10-12 캡처 2번).
+            # 되묻기(#638)에는 붙이지 않는다 -- 상한에 칩이 모두 빠진 되묻기에 지표 칩이 붙으면 고르지 않은 객체의 질문이 된다.
+            # Not on an ask-back (#638): one whose chips the cap removed would get metric chips for an object nobody chose.
+            if isinstance(out, dict) and out.get("ok") and "next" not in out and out.get("error") not in namepick.ASK_CODES:
+                suggest.offer(
+                    out,
+                    suggest.for_metric(stat_key=stat_key, name=((out.get("used") or {}).get("resolved_name") or name),
+                                       spanned=True, korean=suggest.wants_korean(combined))
+                    or (suggest.ROUTE_NEXT["vsan_latency"]
+                        if stat_key == service._DS_LATENCY else []),
+                    config.max_response_chars, wire_len, asked=combined)
+            return out
+
+        seen = getattr(service, "_last_metric", None)
+        carry_seen.set(seen)
+        try:
+            return await _named(request, metric, name, carried, carried_word if carried is not None else "")
+        finally:
+            service._forget_unless_changed(seen)
+
 
     @mcp.tool(
         name="ops_top_n",
@@ -810,6 +944,7 @@ def build_server(config: Config, index: ApiIndex, client: ApiClient):
     )
     @traced
     @guard                # door.py: blank runs made one blank, an over-long input answered unread, an error answer kept under the cap (#640, #658)
+    @service.says_the_cut
     async def ops_top_n(
         kind: str = "",
         metric: str = "",
@@ -838,77 +973,137 @@ def build_server(config: Config, index: ApiIndex, client: ApiClient):
             `unit` is omitted for a statKey whose unit is unknown -- better
             than printing a made-up one.
         """
-        combined = service.gpu_alias(f"{request} {metric}".strip())
-        # "나머지 보여줘" 를 이 tool 로 보내도 앞 목록을 잇고, 다른 질문이면 맡긴 목록을 지운다(QA 7c5bad6 M5).
-        # The pending slowdown chart first, as in ops_query (slowchart.py, QA F6); then the list page.
-        # No `name` guard here: ops_top_n takes no name argument.
-        if slowchart.asks_next(request):
-            return await slowchart.next_point(service, request, None)
-        if paging.asks_for_rest(combined):
-            return service._next_page(None)
-        paging.clear()
-        slowchart.clear()
-        # Operations 의 Reclaim/Rightsizing 판정을 묻는 질문("사이즈 축소 권장
-        # VM", "회수 가능한 VM")은 지표가 없어도 답할 수 있다 -- 지표 검사보다
-        # 먼저 본다(2026-09-14: "리소스 사용률" 이 no_metric 으로 먼저 막혔다).
-        opt = service._detect_optimization(combined)
-        if opt is not None:
-            return await service._optimization_query(combined, *opt)
-        # GPU 운영·vGPU 할당(질문 15)·용량 예측·vSAN 지연(2026-10-12)·인증서 등은 세 tool 이
-        # 같은 전용 경로로(service._shared_routes) -- "GPU 사용률 90% 이상 서버" 를 이 tool 로
-        # 부르면 GPU 경로를 건너뛰었다(2026-10-14).
-        out = await service._shared_routes(combined, "", None)
-        if out is not None:
+        # metric 칸이 낱말 하나인 메모리면 사용률로(ops_get_metric 과 같은 이유, 159 12-12). / A bare memory word reads as usage.
+        metric = service.bare_memory_metric(request, metric)
+        # 순위는 도중에 앞 지표 기억을 지우지 않는다 -- 에이전트가 ops_top_n 과 ops_get_metric 을 같은 턴에 나란히 부르면 순위가 먼저
+        # 지운 기억을 지표 호출이 읽어 CPU 로 답했다(12-12 159 run 48890967059). 끝날 때 기억이 읽은 그대로면(성공한 순위가 다시 적지 않았으면)
+        # 지운다 -- 먼저 답하고 나가는 길이 앞 지표를 남기지 않게(#1043 QA P3-1).
+        # No clearing mid-call (a metric call beside it read the cleared slot, 159 12-12); at the end, forgotten only if
+        # unchanged, so the early returns do not leave the earlier metric (#1043 QA P3-1).
+        async def _rank(request: str, metric: str, kind: str, top: int, sort: str) -> Dict[str, Any]:
+            # 맨 "CPU 가장 낮은 VM 5개" 는 metric="CPU" 로 와도 no_metric 이었다(#956 O-73, _rank_canonical).
+            # A bare-CPU ranking was no_metric here, metric="CPU" included (#956 O-73, see _rank_canonical).
+            request = service._time_said(request)
+            if asked_shapes.load_rank(request) is not None:
+                return await service.query(request=request)
+            short = asked_shapes.short_rank(request)
+            if short is not None and asked_shapes.usage_field(metric, short.request):
+                return await service.query(request=request, top=int(top or 0))
+            request = asked_shapes.ranking(await service._rank_canonical(request))
+            # 읽기·쓰기를 말하지 않은 IOPS, 할당된 디스크: ops_query 와 같은 답(159 12-29). / IOPS with neither side said, and the disk given: ops_query's answer.
+            if asked_shapes.disk_allocation(request):
+                return asked_answers.allocation_elsewhere()
+            if asked_shapes.iops_rank(request):
+                return await service.query(request=request)
+            if vm_space.as_disk_usage(request) != request:
+                # "실사용 용량이 가장 큰 VM 5개": no_metric (158 12-28); 칸의 "실사용 용량" 도 같은 말이다. / and the same words in the field.
+                request, metric = vm_space.as_disk_usage(request), "디스크 사용량"
+            combined = service.gpu_alias(f"{request} {metric}".strip())
+            # "나머지 보여줘" 를 이 tool 로 보내도 앞 목록을 잇고, 다른 질문이면 맡긴 목록을 지운다(QA 7c5bad6 M5).
+            # The pending slowdown chart first, as in ops_query (slowchart.py, QA F6); then the list page.
+            # No `name` guard here: ops_top_n takes no name argument.
+            if slowchart.asks_next(request):
+                return await slowchart.next_point(service, request, None)
+            if paging.asks_for_rest(combined):
+                return service._next_page(None)
+            paging.clear()
+            slowchart.clear()
+            # 문장이 스왑·경합·벌룬을 말하면 칸이 무엇이든 ops_query 의 답이다. no_metric 을 받은 모델은 metric="메모리 사용률" 로 다시 불러 메모리 순위를
+            # 스왑의 답으로 냈다(159 12-24). / A sentence that says swap, contention or balloon gets ops_query's answer whatever the field:
+            # told no_metric, the model called again with memory usage and gave that ranking as the swap answer.
+            whole = service.asks_new_metric(request, metric)
+            if whole is not None and service._other_metric_said(whole.lower()) and not (listask.asks_list(request) and not service._other_metric_said(request.lower())):
+                if service._catalog_kind(whole) is None and not sum(scope.candidates(service._OTHER_METRIC.sub(" ", whole)), []):
+                    whole = f"{service._KIND_LABEL.get(service._detect_resource_kind(kind) or kind, kind)} {whole}".strip()
+                out = await service.query(request=whole)
+                used = out.get("used") if isinstance(out.get("used"), dict) else {}
+                if used.get("attributes") or out.get("error") or not str(used.get("path") or "").endswith("/api/resources"):
+                    return out
+                paging.clear()                   # answered with the bare list of objects: no_metric below
+            if whole is not None and service._METRIC_SUBJECT.search(request or ""):
+                metric = ""                      # "스왑 때문에 메모리 높은 VM 5개" + swap: the sentence ranks by memory
+                combined = service.gpu_alias((request or "").strip())
+            # Operations 의 Reclaim/Rightsizing 판정을 묻는 질문("사이즈 축소 권장
+            # VM", "회수 가능한 VM")은 지표가 없어도 답할 수 있다 -- 지표 검사보다
+            # 먼저 본다(2026-09-14: "리소스 사용률" 이 no_metric 으로 먼저 막혔다).
+            opt = service._detect_optimization(combined)
+            if opt is not None:
+                return await service._optimization_query(combined, *opt)
+            # GPU 운영·vGPU 할당(질문 15)·용량 예측·vSAN 지연(2026-10-12)·인증서 등은 세 tool 이
+            # 같은 전용 경로로(service._shared_routes) -- "GPU 사용률 90% 이상 서버" 를 이 tool 로
+            # 부르면 GPU 경로를 건너뛰었다(2026-10-14).
+            out = await service._shared_routes(combined, "", None)
+            if out is not None:
+                return out
+            # "지난달 대비 용량, 성능, 장애 비교" 를 모델이 이 tool 로 보낼 수 있다(질문 18,
+            # metric=용량 으로 no_metric). kind 는 질문이 정한 것이 아니므로 request 만 본다.
+            if service._asks_to_compare(request or combined):
+                return await service._compare_periods(weekspan.as_seven_days(request or combined), None)
+            if any(w in (request or combined).lower() for w in service._PRIORITY_WORDS):
+                return await service._priority_query(request or combined, None)
+            stat_key = service._detect_stat_key(combined)
+            # metric 칸에 표에 없는 값이 있으면 종류 기본값(CPU)으로 순위를 매기지 않는다(#1054, ops_get_metric 과 같은 까닭).
+            # A metric field value the table does not know must not rank by the kind default (#1054, as in ops_get_metric).
+            if stat_key is not None and service.unknown_metric_field(metric, request, stat_key):
+                stat_key = None
+            if stat_key is None:
+                # ops_get_metric 과 같은 넘김(#384, 리뷰 621-1): 지표를 못 읽은 "… VMkernel MTU 보여줘" 는 vCenter 의 것이다.
+                # The same hand-over as ops_get_metric: a "… VMkernel MTU 보여줘" with no metric read is vCenter's.
+                moved = alert_checks.handover(combined)
+                if moved is not None:
+                    return moved
+                # 순위를 묻지 않은 목록 문장은 지표가 없어도 ops_query 의 답이 있다(159 12-23). / A list question needs no metric.
+                listed = await listask.answer(service, request, metric)
+                if listed is not None:
+                    return listed
+                return {"error": "no_metric",
+                        "detail": f"'{metric or request}' 에서 지표를 알아내지 "
+                                  f"못했습니다.",
+                        "next_step": ("CPU 사용률 / CPU ready / 메모리 사용률 / "
+                                      "디스크 사용량 / latency 중 하나로 말해 주세요.")}
+            n, descending = service._ranking_count(combined)
+            # 에이전트 지시문이 "sort/top 을 붙여라" 고 하므로 모델이 top="5", sort="usage desc" 를 보낸다. 받는 칸이 없어
+            # pydantic 이 "Unexpected keyword argument" 로 호출 자체를 거부했고, 모델은 데이터 없이 답했다(158·159 로그
+            # 10-19~10-28, 9건: "VM 중 CPU 사용률이 가장 높은 10대는?" top="10" 등). top 은 N, sort 의 asc 는 오름차순.
+            # The agent instructions tell the model to add sort/top; without these parameters pydantic rejected the whole
+            # call ("Unexpected keyword argument", 9 real calls 10-19..10-28) and the model answered with no data.
+            # 문장이 원본이다: 문장에 순위 표현("가장 낮은", "상위 5", "3대")이 있으면 그것이 이기고, 없을 때만 모델의
+            # top/sort 로 보완한다. "메모리 사용률이 가장 낮은 호스트 3대" 에 모델이 sort="usage desc" 를 붙이면 반대
+            # 순위가 조용히 나갔다(QA 10-29). 모델이 적은 열 이름(free, usage)은 쓰지 않는다 -- 서버의 statKey 와 다를 수 있다.
+            # The sentence is the source: its own ranking words win; top/sort only fill in when the sentence has none.
+            # sort="usage desc" on "lowest 3 hosts" silently inverted the order (QA 10-29). The column name in sort is ignored.
+            said = service._detect_top_n(combined)
+            if top and said is None and not re.search(r"\d+\s*(?:개(?!월)|대(?!역)|건)", combined.lower()):
+                n = max(1, min(int(top), 20))
+            # 낮은 쪽을 말한 문장도 방향을 말한 것이다 -- "CPU 사용률 낮은 VM 5개" 에 모델의 sort="usage desc" 가 이겼다(#952 r1).
+            # A sentence that says the low side has said its direction; the model's sort must not win over it.
+            if sort and said is None and not service._says_low_only(combined):
+                if re.search(r"(?<![a-z])asc(?:ending)?(?![a-z])|오름", sort, re.I):
+                    descending = False
+                elif re.search(r"(?<![a-z])desc(?:ending)?(?![a-z])|내림", sort, re.I):
+                    descending = True
+            # kind 를 정규화한다. 사용자가 "VM"/"가상 머신"처럼 말했을 수 있다. kind 는 선택 칸이다 --
+            # 필수였을 때 "지난달 대비 전체 비교" 에서 gemma 가 kind 를 못 채워 호출 없이 멈췄다
+            # (2026-10-12). 비우면 질문 문장에서 찾고, 그래도 없으면 무엇이 필요한지 답한다.
+            resolved_kind = (service._detect_resource_kind(kind) if kind else None) or kind \
+                or service._detect_resource_kind(combined)
+            if not resolved_kind:
+                return {"error": "no_kind",
+                        "detail": "순위를 매길 대상 종류(kind)를 질문에서 찾지 못했습니다.",
+                        "suggested_reply": ("순위를 매길 대상 종류를 함께 적어 다시 물어봐 주세요"
+                                            "(예: VM, 호스트(Host), 데이터스토어(Datastore), 클러스터(Cluster)).")}
+            out = await service._topn_query(combined, stat_key, resolved_kind,
+                                            n, descending, None, as_reply=True, own_series=True)
+            service._say_aside_left_out(request, out, None, metric=True)
+            service._remember_metric(combined, out)   # 이어 묻는 추이의 지표 기억(#1036 QA P2-3) / the carried metric
             return out
-        # "지난달 대비 용량, 성능, 장애 비교" 를 모델이 이 tool 로 보낼 수 있다(질문 18,
-        # metric=용량 으로 no_metric). kind 는 질문이 정한 것이 아니므로 request 만 본다.
-        if service._asks_to_compare(request or combined):
-            return await service._compare_periods(request or combined, None)
-        if any(w in (request or combined).lower() for w in service._PRIORITY_WORDS):
-            return await service._priority_query(request or combined, None)
-        stat_key = service._detect_stat_key(combined)
-        if stat_key is None:
-            # ops_get_metric 과 같은 넘김(#384, 리뷰 621-1): 지표를 못 읽은 "… VMkernel MTU 보여줘" 는 vCenter 의 것이다.
-            # The same hand-over as ops_get_metric: a "… VMkernel MTU 보여줘" with no metric read is vCenter's.
-            moved = alert_checks.handover(combined)
-            if moved is not None:
-                return moved
-            return {"error": "no_metric",
-                    "detail": f"'{metric or request}' 에서 지표를 알아내지 "
-                              f"못했습니다.",
-                    "next_step": ("CPU 사용률 / CPU ready / 메모리 사용률 / "
-                                  "디스크 사용량 / latency 중 하나로 말해 주세요.")}
-        n, descending = service._ranking_count(combined)
-        # 에이전트 지시문이 "sort/top 을 붙여라" 고 하므로 모델이 top="5", sort="usage desc" 를 보낸다. 받는 칸이 없어
-        # pydantic 이 "Unexpected keyword argument" 로 호출 자체를 거부했고, 모델은 데이터 없이 답했다(158·159 로그
-        # 10-19~10-28, 9건: "VM 중 CPU 사용률이 가장 높은 10대는?" top="10" 등). top 은 N, sort 의 asc 는 오름차순.
-        # The agent instructions tell the model to add sort/top; without these parameters pydantic rejected the whole
-        # call ("Unexpected keyword argument", 9 real calls 10-19..10-28) and the model answered with no data.
-        # 문장이 원본이다: 문장에 순위 표현("가장 낮은", "상위 5", "3대")이 있으면 그것이 이기고, 없을 때만 모델의
-        # top/sort 로 보완한다. "메모리 사용률이 가장 낮은 호스트 3대" 에 모델이 sort="usage desc" 를 붙이면 반대
-        # 순위가 조용히 나갔다(QA 10-29). 모델이 적은 열 이름(free, usage)은 쓰지 않는다 -- 서버의 statKey 와 다를 수 있다.
-        # The sentence is the source: its own ranking words win; top/sort only fill in when the sentence has none.
-        # sort="usage desc" on "lowest 3 hosts" silently inverted the order (QA 10-29). The column name in sort is ignored.
-        said = service._detect_top_n(combined)
-        if top and said is None and not re.search(r"\d+\s*(?:개(?!월)|대(?!역)|건)", combined.lower()):
-            n = max(1, min(int(top), 20))
-        if sort and said is None:
-            if re.search(r"(?<![a-z])asc(?:ending)?(?![a-z])|오름", sort, re.I):
-                descending = False
-            elif re.search(r"(?<![a-z])desc(?:ending)?(?![a-z])|내림", sort, re.I):
-                descending = True
-        # kind 를 정규화한다. 사용자가 "VM"/"가상 머신"처럼 말했을 수 있다. kind 는 선택 칸이다 --
-        # 필수였을 때 "지난달 대비 전체 비교" 에서 gemma 가 kind 를 못 채워 호출 없이 멈췄다
-        # (2026-10-12). 비우면 질문 문장에서 찾고, 그래도 없으면 무엇이 필요한지 답한다.
-        resolved_kind = (service._detect_resource_kind(kind) if kind else None) or kind \
-            or service._detect_resource_kind(combined)
-        if not resolved_kind:
-            return {"error": "no_kind",
-                    "detail": "순위를 매길 대상 종류(kind)를 질문에서 찾지 못했습니다.",
-                    "suggested_reply": ("순위를 매길 대상 종류를 함께 적어 다시 물어봐 주세요"
-                                        "(예: VM, 호스트(Host), 데이터스토어(Datastore), 클러스터(Cluster)).")}
-        return await service._topn_query(combined, stat_key, resolved_kind,
-                                         n, descending, None, as_reply=True, own_series=True)
+
+        seen = getattr(service, "_last_metric", None)
+        carry_seen.set(seen)
+        try:
+            return await _rank(request, metric, kind, top, sort)
+        finally:
+            service._forget_unless_changed(seen)
 
     if config.lean_tools:
         _make_lean(mcp, service, traced)
@@ -968,7 +1163,6 @@ def _make_lean(mcp, service, traced) -> None:
     # never filled well -- the platform's own instructions spend a paragraph
     # telling it not to use `query` -- and every parameter costs schema.
     remove("ops_query")
-
     @mcp.tool(name="ops_query", description=LEAN_QUERY_DESCRIPTION)
     @traced
     @guard                # door.py: blank runs made one blank, an over-long input answered unread, an error answer kept under the cap (#640, #658)

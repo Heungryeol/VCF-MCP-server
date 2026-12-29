@@ -127,7 +127,7 @@ class TestADatastoreNamedLikeAHost(unittest.TestCase):
 
     def test_a_vm_in_name_is_still_a_vm(self):
         out = ask(self.svc, "bvx-testvm01 VM 이 쓰는 데이터스토어 보여줘", name="bvx-testvm01")
-        self.assertTrue(out["headline"].startswith("bvx-testvm01:"), out["headline"])
+        self.assertTrue(out["headline"].startswith("bvx-testvm01 데이터스토어: "), out["headline"])
 
     def test_running_is_a_power_word(self):
         # Every VM on datastore-0 of the demo is powered off.

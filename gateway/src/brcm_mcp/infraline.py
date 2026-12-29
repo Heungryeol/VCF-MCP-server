@@ -38,7 +38,7 @@ import os
 import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import infra, infrafleet, infratopo
+from . import envswitch, infra, infrafleet, infratopo, language
 from .incident import _chars
 from .plain import finished_chips, with_chips
 from .vmtopo import wire_len
@@ -64,7 +64,7 @@ _BLOCK = re.compile(r"\s*(?:```|\||#{1,6} |[-*+] |> |\d+\. )")
 
 
 def enabled() -> bool:
-    return os.getenv("BRCM_INFRA_LINE", "on").strip().lower() not in ("off", "0", "false", "no")
+    return envswitch.on("BRCM_INFRA_LINE")
 
 
 def cap(product: str) -> int:
@@ -197,7 +197,15 @@ def lead(name: str, bits: List[str], level: str = "full") -> str:
     asks: without the parenthesis, then the name alone."""
     if level == "name":
         return f"**{name}**: "
-    return f"**{name}**" + (f"({', '.join(bits)})" if bits and level == "full" else "") + " 에서 조회한 결과입니다. "
+    said = f"({', '.join(bits)})" if bits and level == "full" else ""
+    if language.current() == "en":
+        # An English answer: the model kept this line in Korean on 159 (a bold name reads as a label), so it is ours
+        # to write in English, the kinds in it too.
+        bits = [b.replace("레거시 vCenter", "legacy vCenter").replace(" 도메인 vCenter ", " domain, vCenter ")
+                .replace(infra.UNSURE_KIND, "(VCF not confirmed)").replace(infra.UNREAD_KIND, "(version not read)")
+                for b in bits]
+        return f"Read from **{name}**" + (f" ({', '.join(bits)})" if said else "") + ". "
+    return f"**{name}**" + said + " 에서 조회한 결과입니다. "
 
 
 # ------------------------------------------------------------------ the other infrastructures
@@ -235,13 +243,19 @@ def guide(names: List[str], question: str, mounted: str = "", listed: bool = Tru
     """How to ask the others: a name in front for a copy (`example`, the first chip as it is written), no name for
     the mounted one (`mounted`, its name)."""
     parts = []
+    en = language.current() == "en"
     if names:
-        parts.append(f"다른 인프라는 \"{example or f'{names[0]} {question}'}\" 처럼 인프라 이름을 붙여 물어보세요")
+        ask = example or f"{names[0]} {question}"
+        parts.append(f"For another infrastructure, put its name in the question, e.g. \"{ask}\"" if en else
+                     f"다른 인프라는 \"{ask}\" 처럼 인프라 이름을 붙여 물어보세요")
     if mounted:
-        parts.append(f"이름 없이 \"{question}\" 로 물으면 기본 인프라({mounted})의 답입니다")
+        parts.append(f"Without a name, \"{question}\" answers for the default infrastructure ({mounted})" if en else
+                     f"이름 없이 \"{question}\" 로 물으면 기본 인프라({mounted})의 답입니다")
     text = ". ".join(parts)
     if listed and names:
-        text += f" — 등록된 다른 인프라(vCenter): {infra._some(names, NAMED)}"
+        more = f" and {len(names) - NAMED} more" if len(names) > NAMED else ""
+        text += (f" -- other registered infrastructures (vCenter): {', '.join(names[:NAMED])}{more}" if en else
+                 f" — 등록된 다른 인프라(vCenter): {infra._some(names, NAMED)}")
     return text + "."
 
 

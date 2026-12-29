@@ -355,12 +355,13 @@ def rows_of(hosts: Sequence[Row], vms: Sequence[Row], keep: int) -> int:
 
 def chart_result(root: str, hosts: Sequence[Row], vms: Sequence[Row], envelope: Dict[str, Any],
                  fits: Callable[[Dict[str, Any]], bool], table: str = "", target: str = "",
-                 mode: str = "mermaid", clusters: Sequence[str] = ()) -> Optional[Dict[str, Any]]:
+                 mode: str = "mermaid", clusters: Sequence[str] = (), aside: str = "") -> Optional[Dict[str, Any]]:
     """The answer that fits the cap, or None when even the bare chart does not.
 
     Folding rounds (5, 3, 2, 1, 0 VMs per host), each tried with the table
     and without; in mermaid mode the same rounds again without colours and
-    shapes. The reply carries `_legend` for the caller to remember.
+    shapes. The reply carries `_legend` for the caller to remember. `aside`: a line under the picture, in every round -- the table,
+    which has it too, is the first thing to go.
     """
     counts = counts_line(hosts, vms, clusters)
     text = mode == "text"
@@ -379,20 +380,21 @@ def chart_result(root: str, hosts: Sequence[Row], vms: Sequence[Row], envelope: 
             parts = ["```text", text_titled(g.tree(), title), "```", reading]
         else:
             parts = ["```mermaid", titled(g.mermaid(plain=plain), title, "" if brief else _LOOK), "```", reading]
+        parts += ["", aside] if aside else []
         for with_table in ((True, False) if table else (False,)):
             fold_note = []
             if folded:
                 # The table below is one row per host, not the VM list, so
                 # the way to the folded VMs is the unfold question.
                 fold_note = ["", f"VM 은 호스트마다 {keep}대까지 그리고 나머지 {folded}대는 'VM ×N' 한 칸으로 "
-                                 "접었습니다. 접힌 VM 은 그 칸의 번호로 \"N번 펼쳐줘\", 또는 \"<호스트> 에 올라간 VM 목록 보여줘\" 로."]
+                                 "접었습니다." + ("" if aside and brief else " 접힌 VM 은 그 칸의 번호로 \"N번 펼쳐줘\", 또는 \"<호스트> 에 올라간 VM 목록 보여줘\" 로.")]
             reply = "\n".join(parts + fold_note + (["", table] if with_table else []))
             out = dict(envelope)
             out["reply"] = reply
             out["data"] = []
             out["_legend"] = legend
             out["note"] = ("Output `reply` exactly as given -- the " + ("```text" if text else "```mermaid")
-                           + " block with its fences and every line, the ※ 참고 line under it"
+                           + " block with its fences and every line, the ※ 참고 line under it" + (", the line below it" if aside else "")
                            + (", the table" if with_table else "")
                            + " -- then the `next` lines. Add no sentence of your own.")
             if fits({k: v for k, v in out.items() if k != "_legend"}):

@@ -17,15 +17,25 @@ import sys
 import time
 import unittest
 
+sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from product_mcp import overall, scope                    # noqa: E402
 from product_mcp.config import Config                     # noqa: E402
 from product_mcp.spec_index import ApiIndex               # noqa: E402
 from product_mcp.tools import ToolService, wire_len       # noqa: E402
+from test_smoke import pin_clock_kst                      # noqa: E402
 
 SPEC_PATH = os.path.join(os.path.dirname(__file__), "..", "specs", "vcf-ops.json")
 NOW = int(time.time() * 1000)
+
+
+def two_weeks(last: float, this: float):
+    """Hourly points (stamped at the bucket's end) from last Monday 00:00 KST to now: `last` in last week, `this` since."""
+    now = int(time.time() * 1000)
+    days = (now + 9 * 3_600_000) // 86_400_000
+    monday = (days - (days + 3) % 7) * 86_400_000 - 9 * 3_600_000          # epoch day 0 was a Thursday
+    return [(t, this if t > monday else last) for t in range(monday - 7 * 86_400_000 + 3_600_000, now + 1, 3_600_000)]
 
 
 def res(i, name, kind, gone=False):
@@ -409,10 +419,10 @@ class TestQaRound41(unittest.TestCase):
 
     def test_the_compare_headline_carries_the_scope(self):
         # MED 7
+        pin_clock_kst(self, weekday=2)
         lab = Lab()
         for v, (a, b) in {"v1": (10.0, 40.0), "v2": (1.0, 1.4), "v3": (20.0, 25.0), "v7": (10.0, 95.0)}.items():
-            lab.series[(v, "cpu|usage_average")] = [(NOW - (335 - i) * 3_600_000, a if i < 168 else b)
-                                                    for i in range(336)]
+            lab.series[(v, "cpu|usage_average")] = two_weeks(a, b)
         reply = ask(service(lab), "ks-mgmt-cl01 에서 지난주 대비 이번 주 VM CPU 사용률 상위 5개")["reply"]
         self.assertTrue(reply.startswith("ks-mgmt-cl01 의 VM CPU 사용률 평균(avg)"), reply)
         self.assertNotIn("prod-db", reply)
@@ -584,6 +594,7 @@ class TestDevAReReview41(unittest.TestCase):
     def test_a_period_with_a_time_of_day_is_said_not_silently_dropped(self):
         # 2: the period was read, so _unread_time returned None and the time-of-day vanished -- "지난 7일 업무 시간"
         # came back as whole days, "어제 업무 시간 동안" as 00-24.
+        pin_clock_kst(self, weekday=2)      # minutes into a Monday the whole of "이번 주" is night, and nothing is dropped
         svc = service(Lab(clusters=("c1",)))
         for q in ("지난 7일 업무 시간 전체 CPU 사용률 추이", "어제 업무 시간 동안 전체 CPU 사용률 추이",
                   "이번 주 야간 전체 메모리 사용률 추이", "지난 분기 업무시간 전체 CPU 사용률 추이",
@@ -601,6 +612,97 @@ class TestDevAReReview41(unittest.TestCase):
         self.assertIsNone(svc._unread_time("지난 주말 동안 전체 CPU 사용률 추이"))
         out = ask(svc, "지난 주말 동안 전체 CPU 사용률 추이")
         self.assertNotIn("시간대 조건(", json.dumps(out, ensure_ascii=False))
+        # #946 r3 P2-2: the weekend named beside the weekdays turned down is the same period (main answered it).
+        for q in ("지난 7일 평일 말고 주말 전체 CPU 사용률 추이", "지난 7일 평일 빼고 주말 포함 전체 CPU 사용률 추이",
+                  "지난 7일 주말 제외하지 마세요 전체 CPU 사용률 추이"):
+            self.assertNotIn("시간대 조건(", json.dumps(ask(service(Lab(clusters=("c1",))), q), ensure_ascii=False), q)
+        # #962 r1 F1: the weekend kept beside the weekdays turned down, with a period word -- the kept "주말은 제외" was
+        # taken out with the turning down and the weekend trend became a refusal.
+        for q in ("지난 7일 평일 빼고 주말은 제외하지 마 전체 CPU 사용률 추이", "지난 30일 주말은 제외하지 말고 평일 빼고 전체 메모리 사용률 추이",
+                  "최근 2주 평일 말고 주말 제외 안 하고 전체 리소스 사용량 추이"):
+            self.assertNotIn("시간대 조건(", json.dumps(ask(service(Lab(clusters=("c1",))), q), ensure_ascii=False), q)
+
+
+    def test_days_turned_down_are_a_filter_this_route_refuses(self):
+        # #946 r1 P1-1: "평일 빼고" is a weekend mask with no weekend period to read -- the whole 7 days went out with the
+        # condition unsaid. Both ways are refused and point at one object, as "평일만" is.
+        for q in ("지난 7일 평일 빼고 전체 CPU 사용률 추이", "지난 30일 평일 말고 전체 CPU 사용률 추이",
+                  "지난 7일 주말 빼고 전체 CPU 사용률 추이", "overall CPU usage trend last 7 days excluding weekdays"):
+            text = json.dumps(ask(service(Lab(clusters=("c1",))), q), ensure_ascii=False)
+            self.assertIn("시간대 조건(", text, q)
+            self.assertNotIn("클러스터 전체 1개", text, q)
+        # #948 r1 P1-1: the weekend word beside a period that is no weekend (a month, a date range, the English word the
+        # period reading does not know) -- judged by the word, the whole period went out with the condition unsaid.
+        # A month three back, not "9월"/"11월": when the 1st of the month asked is a weekend day and "now" is in it, the
+        # month read so far is all weekend and the weekend period answers (failed on 2029-09-01, 2026-11-01 -- R997).
+        import datetime as _dt
+        m1, m2 = ((_dt.date.today().month - 4) % 12) + 1, ((_dt.date.today().month - 5) % 12) + 1
+        for q in (f"{m1}월 평일 빼고 주말 전체 CPU 사용률 추이", f"{m2}월 평일 말고 주말 전체 CPU 사용률 추이",
+                  f"{m1}월 1일부터 {m1}월 14일까지 평일 말고 주말 전체 CPU 사용률 추이", "지난 7일 평일 빼고 weekend 전체 CPU 사용률 추이",
+                  "overall CPU usage trend last 7 days weekends, not on weekdays", "지난 분기 평일 말고 주말 전체 CPU 사용률 추이",
+                  f"{m1}월 주말 전체 CPU 사용률 추이", "지난 7일 weekend 전체 CPU 사용률 추이",
+                  "지난 7일 주말은 제외하지만 금요일은 포함 전체 CPU 사용률 추이",
+                  # #948 r2 P3-3: the turned-down "주말" is read as last weekend by the period reading.
+                  ):
+            self.assertIn("시간대 조건(", json.dumps(ask(service(Lab(clusters=("c1",))), q), ensure_ascii=False), q)
+        # The same on the other forms that turn days down (#946 r2 P2-2: they went to the weekend period, the opposite).
+        for q in ("지난 7일 주말만 빼고 전체 CPU 사용률 추이", "지난 7일 주말 빼고도 전체 CPU 사용률 추이"):
+            self.assertIn("시간대 조건(", json.dumps(ask(service(Lab(clusters=("c1",))), q), ensure_ascii=False), q)
+
+
+class TestWeekdayWordsO54(unittest.TestCase):
+    """#956 O-54: the left-over day-word shapes of #946·#948."""
+
+    def test_both_day_families_turned_down_leave_no_day(self):
+        # "평일 빼고 주말 빼고" read the first only (weekend) and the period reader took the turned-down 주말 for last weekend.
+        from product_mcp import timeofday
+        self.assertEqual(timeofday.time_mask("평일 빼고 주말 빼고 전체 CPU 추이")[2], frozenset(range(7)))
+        for q in ("평일 빼고 주말 빼고 전체 CPU 추이", "지난 7일 평일 빼고 주말 빼고 전체 CPU 사용률 추이",
+                  "지난 7일 평일 빼고 주말 제외 전체 CPU 사용률 추이"):
+            with self.subTest(q=q):
+                text = json.dumps(ask(service(Lab(clusters=("c1",))), q), ensure_ascii=False)
+                self.assertIn("남는 요일이 없습니다", text)
+                self.assertNotIn("클러스터 전체 1개", text)
+        # R997 P2-2: the offered sentence is the user's minus the day pieces, and it is answered as is.
+        out = ask(service(Lab(clusters=("c1",))), "지난 7일 평일 빼고 주말 제외 전체 CPU 사용률 추이")
+        self.assertIn("'지난 7일 전체 CPU 사용률 추이'", out["suggested_reply"])
+        self.assertIn("클러스터 전체 1개", json.dumps(ask(service(Lab(clusters=("c1",))), "지난 7일 전체 CPU 사용률 추이"),
+                                                 ensure_ascii=False))
+        # R997 P3-2: two clauses apart are not "both" -- the first piece is read, as before.
+        self.assertNotIn("둘 다", timeofday.time_mask("esx08 cpu 지난번엔 평일 빼고 봤는데 이번엔 주말 빼고")[0])
+        self.assertIn("둘 다", timeofday.time_mask("esx08 cpu 지난 7일 주말 빼고, 평일 빼고")[0])
+        # R997 round-2 P2: 또·및·다시·/·+ join the two pieces too; P3: the joiner leaves the offered sentence with them.
+        for q in ("평일 빼고 또 주말 빼고 전체 CPU 추이", "평일 빼고 및 주말 빼고 전체 CPU 추이", "평일 빼고/주말 빼고 전체 CPU 추이",
+                  "평일 빼고 + 주말 빼고 전체 CPU 추이", "평일 빼고 다시 주말 빼고 전체 CPU 추이"):
+            with self.subTest(q=q):
+                self.assertEqual(timeofday.time_mask(q)[2], frozenset(range(7)))
+        for q in ("지난 7일 평일 빼고, 그리고 주말 빼고 전체 CPU 사용률 추이", "지난 7일 평일 빼고 또 주말 빼고 전체 CPU 사용률 추이"):
+            with self.subTest(q=q):
+                out = ask(service(Lab(clusters=("c1",))), q)
+                self.assertIn("'지난 7일 전체 CPU 사용률 추이'", out["suggested_reply"])
+        # One family turned down and the other kept stays as it was (#962).
+        self.assertNotIn("남는 요일이 없습니다", json.dumps(ask(service(Lab(clusters=("c1",))),
+                         "지난 7일 평일 빼고 주말은 제외하지 마 전체 CPU 사용률 추이"), ensure_ascii=False))
+
+    def test_a_double_negation_still_leaves_the_days_out_and_master_is_no_dont(self):
+        from product_mcp import timeofday
+        weekdays = frozenset(range(5))
+        for q in ("esx08 지난 7일 CPU 평균 주말 제외 않고는 안 돼", "esx08 지난 7일 CPU 평균 주말 제외 없이는 안 돼",
+                  "esx08 지난 7일 주말 제외하지 마스터 노드만 CPU", "esx08 지난 7일 주말 제외하진 마스터만 CPU",
+                  "esx08 지난 7일 CPU 평균 주말 제외 않고 안 돼", "esx08 지난 7일 CPU 평균 주말 제외 않고서는 안 돼",
+                  "esx08 지난 7일 CPU 평균 주말 제외 않고선 안 됩니다", "esx08 지난 7일 CPU 평균 주말 제외 없이는 안 됨"):
+            with self.subTest(q=q):
+                self.assertEqual(timeofday.time_mask(q)[2], weekdays)
+        # The plain "don't leave out" forms keep main's reading (the day word alone, labelled).
+        for q in ("esx08 지난 7일 주말 제외하지 마세요 CPU", "esx08 지난 7일 주말 제외하지 마 CPU", "esx08 지난 7일 주말 제외하지 마.",
+                  "esx08 지난 7일 주말 제외하지 말고 CPU", "esx08 지난 7일 주말 제외 않고 CPU", "esx08 지난 7일 주말 제외 없이 CPU",
+                  # R997 P1: the honorific "don't" forms; P2-1: asking whether it can be done without leaving them out
+                  "esx08 지난 7일 주말 제외하지 마시고 CPU 보여줘", "esx08 지난 7일 주말 제외하지 마시오 CPU",
+                  "esx08 지난 7일 주말 제외하진 마십시오 CPU", "esx08 지난 7일 주말 제외하지 마셔요 CPU", "esx08 지난 7일 주말 제외하지 마십쇼",
+                  "esx08 지난 7일 주말 제외하지 마셈", "esx08 지난 7일 주말 제외하지 마렴",
+                  "esx08 지난 7일 CPU 평균 주말 제외 없이는 안 돼?", "esx08 지난 7일 CPU 평균 주말 제외 없이는 안 되나요?"):
+            with self.subTest(q=q):
+                self.assertEqual(timeofday.time_mask(q)[0], "주말(weekend)")
 
 
 class TestIndependentQA41(unittest.TestCase):

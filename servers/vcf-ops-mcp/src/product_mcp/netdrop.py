@@ -180,8 +180,13 @@ async def answer(svc, request: str, name: str, budget: Optional[int]) -> Dict[st
     off = svc._off_calendar(request, now)
     if off is not None:
         return svc._cannot_answer(
-            f"period {off!r} starts before 1970 or does not fit a date; refusing to fall back to a default period.",
+            f"period {off!r} starts before 1970, is zero-length or does not fit a date; refusing to fall back to a default period.",
             f"'{off}' 부분을 3일 전부터, 지난 24시간, 지난 7일 같은 형식으로 바꿔 다시 물어봐 주세요.")
+    # "지난 7일 평일 esx08 패킷 드롭": 요일을 거르지 않은 온 7일의 수였다. / The count of all seven days, with no word of the weekdays.
+    from . import overall, phrases
+    mask = None if phrases.LEARNT_OFF.get() else overall.unmet_mask(svc, request)
+    if mask is not None:
+        return svc._time_of_day_refusal(mask, request, name)
     # "sc-fill01 5년 전부터 패킷 드롭 있어?" 는 "지난 24시간(기본)" 표가 됐다 -- ops_query 는 문 앞에서 거절한다. 이 꼴만 같은
     # 거절로(#767 O-50; 다른 못 읽은 기간 말은 main 그대로 -- slowdown._YEARS_AGO 의 주석, 리뷰 R809-4).
     # "… 5년 전부터 패킷 드롭 있어?" came back as the default 24-hour table where ops_query refuses at its door. Only this

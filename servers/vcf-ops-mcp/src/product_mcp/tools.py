@@ -8,7 +8,9 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import copy
+import functools
 import json
+import time
 import logging
 import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -17,11 +19,13 @@ from .config import Config
 from .approval import ApprovalBroker, APPROVED, DENIED, TIMEOUT
 from .build import source_hash
 from .examples import usage_example
-from .topics import ENCRYPTION, asks_encryption, unsupported_topic, topic_result, certification_topic, _names_object
-from . import (alert_checks, alert_tiers, bom, capacity, catalog, ds_space, ds_vms, heatmap, namepick, netdrop, overall, paging, scope, slowchart, slowdown, suggest,
-               timeofday, topology,
+from .topics import ENCRYPTION, troubleshoot_howto_only, asks_encryption, unsupported_topic, topic_result, certification_topic, _names_object
+from . import (alert_checks, alert_tiers, asked_answers, asked_shapes, bom, weekspan, capacity, catalog, ds_space, ds_vms, heatmap, listcond, namepick, netdrop, overall, paging, scope, slowchart, slowdown, suggest, uptime, vm_space,
+               phrases, timeofday, timeofday_before, topology,
                trend, vks, vmotion, vsan_groups)
 # _topn_query 안에는 지역 변수 trend(추이 여부)가 있어 그 함수에서는 모듈 trend 를 못 쓴다.
+from .objname import first_label
+from .scope import kept_in as _names_kept_in
 from .trend import split_periods as _split_periods
 from .invoker import (Policy, PolicyError, ValidationError, build_request,
                       normalize_path)
@@ -37,6 +41,43 @@ from .api_client import (unmatched_fields, compact_rows, drop_empty_columns,
                         license_field_mask)
 
 log = logging.getLogger("product_mcp.tools")
+
+# 이 호출이 시작할 때 읽은 앞 지표 기억(#1043 QA r2 P2-A): 같은 지표 이름을 합치는 것은 그 사이 나란히 부른 다른 호출이 적은
+# 기억뿐이다 -- 이 호출이 읽은 그대로의 기억에 합치면 차례로 묻는 질문마다 이름이 쌓이고 15분이 새로 붙었다.
+# The carried-metric memory this call read at its start: only a sibling's write since then is merged into (QA r2 P2-A).
+CARRY_SEEN: contextvars.ContextVar = contextvars.ContextVar("ops_carry_seen", default=None)
+# 이 호출이 지표의 전체 이력을 읽었는가(_say_whole_period_not_applied). / Whether this call read a metric's whole history.
+WHOLE_READ: contextvars.ContextVar = contextvars.ContextVar("whole_read", default=False)
+# 이 호출이 시계열로 읽은 지표들(_say_resource_left_out). / The metrics this call read as a series.
+METRICS_READ: contextvars.ContextVar = contextvars.ContextVar("metrics_read", default=None)
+# 이름 없는 ops_get_metric 이 query() 로 넘긴 metric 칸(#1056 QA r2 P1-B): 검사는 query() 안의 지표 갈래에서, 전용 경로·카탈로그 뒤에 한다.
+# 이름 있는 길과 같은 자리 -- query() 앞에서 막았더니 알림·느려짐·vMotion 문장이 no_metric 으로 끝났다.
+# The metric field the name-less ops_get_metric hands to query() (QA r2 P1-B): checked inside query()'s metric branch, after
+# the dedicated routes and the catalog, where the named path checks it. Checked before query(), alert/slowdown/vMotion
+# sentences ended in no_metric.
+METRIC_FIELD: contextvars.ContextVar = contextvars.ContextVar("ops_metric_field", default="")
+# 그 칸과 함께 온 원래 문장(#1059, A 리뷰 3): query() 가 받는 문장에는 칸이 이미 붙어 있어 "문장에도 있는 이름꼴 낱말" 이 늘 참이었다
+# -- metric="p95" 가 이름 없는 길에서는 CPU 사용률, 이름 있는 길에서는 no_metric 이었다. 검사는 이 원문으로 한다.
+# The request that came with the field (#1059, A's review item 3): the sentence query() receives already carries the field,
+# so "a name-shaped word the sentence has too" was always true; metric="p95" answered CPU on the name-less path. The check
+# reads this original.
+METRIC_REQUEST: contextvars.ContextVar = contextvars.ContextVar("ops_metric_request", default="")
+# 이 질문의 답이 말한 기간으로 조회했는지(#1170 QA 1회차 P2-1·P2-2). "3일 전부터 꺼져 있는 VM" 은 기간을 읽자 되묻기 대신 거르지 않은 목록이
+# 됐고, "오늘 18시 점검 대상 호스트 목록" 은 회의 시각 때문에 거절됐다. 어느 길이 기간을 쓰는지는 문장으로 가를 수 없어, 보낸 조회로 본다.
+# Whether this question's answer was queried over the period said. Read as a period, "3일 전부터 꺼져 있는 VM" became an unfiltered list
+# where it had been asked back, and "오늘 18시 점검 대상 호스트 목록" was refused for its meeting time. Which routes use a period cannot be
+# told from the sentence, so the queries sent tell it.
+PERIOD_USE: contextvars.ContextVar = contextvars.ContextVar("ops_period_use", default=None)
+# 직접 도구의 답이 말한 시각을 걸렀는가("kept"), ops_query 가 이미 판정했는가("judged"). / For a direct tool's answer: filtered by the hours said, or judged by ops_query already.
+HOURS_USE: contextvars.ContextVar = contextvars.ContextVar("ops_hours_use", default=None)
+
+
+def _dt_kst(ms: float) -> str:
+    return timeofday._dt.datetime.fromtimestamp(ms / 1000, timeofday.KST).strftime("%Y-%m-%d %H:%M")
+
+
+class NotCome(Exception):
+    """아직 오지 않은 때를 조회하려 했다 -- 보내지 않고 query() 가 그렇다고 답한다. / A query over an hour still to come; not sent."""
 
 # 이름을 식별자로 바꾸려고 목록을 읽을 때의 예산. 응답 캡과는 다른 값이다.
 # 캡에 맞춰 자르면 찾으려던 행이 잘려 나간 뒤에 "없다" 고 답하게 된다.
@@ -227,7 +268,7 @@ def _r2(x):
         return x
 
 
-_COL_EN = {"이름": "이름(Name)", "평균": "평균(avg)", "최대": "최대(max)", "최대값": "최대값(max)", "최근": "최근(last)",
+_COL_EN = {"이름": "이름(Name)", "평균": "평균(avg)", "최대": "최대(max)", "최대값": "최대값(max)", "최소값": "최소값(min)", "최근": "최근(last)",
            "현재값": "현재(current)", "변화량": "변화량(change)", "단위": "단위(unit)",
            "호스트": "호스트(Host)", "항목": "항목(Item)", "건수": "건수(Count)", "값": "값(Value)",
            "구성요소": "컴포넌트(Component)", "마지막 백업(KST)": "마지막 백업(Last backup, KST)",
@@ -286,6 +327,85 @@ _ADVICE_WORD = re.compile(r"모범\s*사례|권장|best\s*practices?|recommend",
 def _NAMED_ADVICE(request: str) -> bool:
     text = request or ""
     return bool(_ADVICE_WORD.search(text) and _names_object(text))
+
+
+
+def _cert_meta(c: dict, key: str):
+    """인증서 레코드의 체인 정보. 9.1 스펙에는 없고 158 의 레코드에는 certificateMetadata 안에 있다(#968) -- 둘 다 본다.
+    A record's chain field: absent from the 9.1 spec, inside certificateMetadata on 158's records -- both are read."""
+    meta = c.get("certificateMetadata")
+    v = meta.get(key) if isinstance(meta, dict) else None
+    return v if v is not None else c.get(key)
+
+
+def _chain_name(c: dict) -> str:
+    """"...:TLS_CERT:default" -> "TLS". 체인 이름을 못 읽으면 빈 문자열.
+    The chain's name from its group id; empty when it is not read."""
+    gid = str(_cert_meta(c, "certificateChainGroupId") or "")
+    part = gid.split(":")[-2] if gid.count(":") >= 2 else ""
+    return re.sub(r"_CERT$", "", part.upper()) if part else ""
+
+
+def _cert_kind(c: dict) -> str:
+    # 접은 줄에만 체인 이름을 붙인다 -- 홀로 있는 루트는 main 의 글 그대로(리뷰 #974 P3-3).
+    # Only a folded row names its chains; a root standing alone keeps main's text.
+    kind = c.get("categoryDisplayName") or "-"
+    chains = c.get("_rootOf")
+    return f"{kind} ({'·'.join(chains)} 체인의 루트)" if chains and c.get("_folded") else kind
+
+
+def _fold_chain_roots(certs: list) -> list:
+    """체인마다 따로 적힌 같은 루트 인증서를 한 줄로 접는다(#968).
+    Operations Fleet 인증서 관리는 체인 단위로 기록해서 vCenter 의 VMCA CA 가 "Root Certificate" 두 줄(TLS·STS 체인의
+    자리 1)과 "VMCA Root Certificate" 한 줄로 세 번 나왔고, 운영자가 "Root Certificate 가 왜 두 개냐" 고 물었다(158, 12-08).
+    접는 것은 체인 역할이 ROOT 인 레코드뿐이고, 같은 장비·구성 요소에서 발급 대상·발급자·만료일이 모두 같은 레코드에
+    붙인다(같은 CA 의 끝 레코드가 있으면 그것, 없으면 ROOT 레코드끼리 하나). 키 하나라도 없으면 접지 않는다 -- 다른 인증서를
+    하나로 합치는 것이 두 줄보다 나쁘다.
+    Operations records certificates per chain, so vCenter's VMCA CA showed three times. Only records whose chain role is
+    ROOT are folded, into a record of the same appliance and component with the same subject, issuer and expiry; a
+    record missing any of those keys is never folded -- merging two different certificates is worse than two rows."""
+    def key(c):
+        parts = (c.get("applianceFqdn"), c.get("displayApplianceType"), c.get("issuedTo"), c.get("issuedBy"),
+                 c.get("expiryDate"))
+        return parts if all(p not in (None, "") for p in parts) else None
+
+    def is_root(c):
+        return str(_cert_meta(c, "certificateChainRole") or "").upper() == "ROOT"
+
+    certs = [dict(c) for c in certs]                    # 답의 레코드를 고치지 않는다 / the response's records stay as read
+    home = {}
+    for c in certs:
+        k = key(c)
+        if k is not None and not is_root(c):
+            home.setdefault(k, c)
+    keep = []
+    for c in certs:
+        k = key(c)
+        if k is None or not is_root(c):
+            keep.append(c)
+            continue
+        target = home.get(k)
+        if target is None:
+            target = home[k] = c                       # 같은 CA 의 끝 레코드가 없으면 ROOT 레코드끼리 하나로
+            keep.append(c)                              # no leaf of that CA: the ROOT records fold into the first
+        else:
+            target["_folded"] = target.get("_folded", 0) + 1
+        chain = _chain_name(c)
+        if chain and chain not in target.setdefault("_rootOf", []):
+            target["_rootOf"].append(chain)
+    return keep
+
+
+class _CatalogValues(dict):
+    """rid -> {key: value}, and the rids whose batch could not be read (a "-" there would say no value)."""
+
+    def __init__(self, *args: Any) -> None:
+        super().__init__(*args)
+        self.failed: Set[Tuple[str, str]] = set()           # (rid, key)
+
+    @property
+    def unread(self) -> Set[str]:
+        return {rid for rid, _ in self.failed}
 
 
 class ToolService:
@@ -762,6 +882,16 @@ class ToolService:
             body = parse_json_arg("body", body)
         except ArgumentError as exc:
             return bad_argument(exc, path_params, query, body)
+        use = PERIOD_USE.get()
+        if use is not None:
+            if "stats" in op_id and use.get("metric"):
+                use["now_values"] = True        # 지금 값을 읽는 지표 답도 말한 기간의 답이 아니다 / current values are no answer over it either
+            for part in (query, body):
+                begin = part.get("begin") or (part.get("startTimeRange") or {}).get("startTime") if isinstance(part, dict) else None
+                if begin:
+                    use["sent"].append(int(begin))
+                    if use.get("not_come") and int(begin) >= use["start"]:
+                        raise NotCome(op_id)
         op = self.index.get(op_id)
         if op is None:
             suggestions = [o.brief() for o, _ in self.index.search(op_id, limit=5)]
@@ -1242,7 +1372,8 @@ class ToolService:
         return attrs
 
     async def _catalog_query(self, request: str, kind: str, name: str = "",
-                             budget: Optional[int] = None) -> Optional[Dict[str, Any]]:
+                             budget: Optional[int] = None, field: bool = False,
+                             within: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
         """질문이 묻는 지표·속성을 카탈로그에서 찾아 읽고, 완성된 답(reply)을 만든다.
 
         Returns:
@@ -1254,26 +1385,108 @@ class ToolService:
             return None
         security = any(w in request.lower() for w in ("보안", "security", "hardening"))
         attrs = [a for a in attrs_all if catalog.usable(a, security)]
+        powered = bool(re.search(r"전력|(?<![a-z])power\s*(?:usage|consumption|draw)", request, re.I)) and not re.search(r"gpu|지피유|그래픽", request, re.I)
+        if powered:
+            # "호스트 전력 사용량" 이 GPU 의 전력이었다(159 12-29). GPU 를 말하지 않았으면 그 종류 자신의 전력만. / The GPU's power was given for the host's.
+            attrs = [a for a in attrs if a["type"] == "stat" and "power" in catalog.tokens(a["name"]) and not a["name"].lower().startswith("gpu|")]
+            if not attrs:
+                ko = self._CATALOG_KINDS[kind][1]
+                return self._cannot_answer(f"no power metric of {kind} itself in the catalog",
+                                           f"{ko} 자체의 전력 지표를 Operations 에서 찾지 못했습니다(no power metric of its own). GPU 의 전력은 'GPU 전력 사용량' 으로 물어봐 주세요.", prefix=False)
+        # 아래의 새 규칙은 이 PR 의 지표(스왑·경합·벌룬 …)를 물었을 때만이고, 다른 속성·지표는 전과 같다.
+        # The rules below are for this group of metrics only; any other attribute or metric is answered as before.
+        new = field or bool(self._other_metric_matches(request.lower()))
+        over_time = new and self._asks_over_time(request)
+        if over_time:
+            # 추이를 물은 말에 속성은 답이 아니다: "esx08 net 추이" 가 이름이 짧은 Network|Driver 였다(#1188 QA). / A trend is asked of a metric.
+            attrs = [a for a in attrs if a["type"] == "stat"] or attrs
         vocab = frozenset().union(*(catalog.tokens(a["name"]) for a in attrs))
+        # 곁에 말한 지표는 항목을 고르는 데 쓰지 않는다. 칸(field)에 온 낱말은 물은 지표다. / A word said aside picks no item; one in the field does.
+        # "CPU, 메모리, 스왑 사용률" 은 나열이다: 카탈로그가 자원마다 맞추고 없는 것을 스스로 말한다(#1153). / A usage list is matched item by item.
+        asked = request if field else self._without_aside(request, self._usage_listed(request))
+        if powered:
+            asked = re.sub(r"사용량|사용률|소비량|소비|usage|consumption|draw", " ", asked, flags=re.I)
         groups = catalog.query_groups(
-            request, vocab,
-            strip=[w for w, k in self._CATALOG_KIND_WORDS.items() if k == kind] + ([name] if name else []))
-        picked, missing = catalog.match(attrs, groups)
+            asked, vocab,
+            strip=[w for w, k in self._CATALOG_KIND_WORDS.items() if k == kind] + [n for n in (name, (within or {}).get("said")) if n])
+        strong = [g for g in groups if g[2]]
+        if over_time and strong and all(g[1] <= {"network", "memory", "cpu", "disk"} for g in strong):
+            groups.append(("사용량", frozenset({"usage", "utilization"}), False))    # 자원만 말한 추이는 그 사용량이다 / a bare resource is its usage
+        others = [] if field else self._other_metric_words(request.lower())[0]
+        joint = [] if self._contention_beside(request.lower()) else self._joint_metrics(request.lower())
+        picked, missing = self._joint_items(joint, [a for a in attrs if a["type"] == "stat"], vocab) if joint else catalog.match(attrs, groups)
+        # 물은 지표의 낱말을 카탈로그가 모르면 남은 낱말("CPU")의 표로 답하지 않는다: "호스트 CPU iowait 추이". 자원에 붙은 지표는 둘을 함께 덮는
+        # 항목만 답이다: "디스크 압축" 이 처리량과 메모리 압축 두 열이었다.
+        # A metric word the catalog does not know is not answered by the words left ("CPU" of "호스트 CPU iowait 추이"), and one
+        # joined to a resource only by an item covering both: "디스크 압축" was a throughput and a memory column.
+        if others and strong and not joint:
+            alone = catalog.query_groups(" ".join(m.group(0) for m in others), vocab)
+            if not [g for g in alone if g[2]] or (len(picked) > 1 and len(others) == 1
+                                                  and len(set(self._METRIC_SUBJECT.findall(request.lower()))) == 1):
+                return None
+        # statKey 꼴("mem|host_contentionPct")은 낱말로 풀지 않고 카탈로그의 key 와 그대로 맞춘다 -- 낱말로 풀면 모르는 조각을 버리고 mem·net 만 남아
+        # Memory Usage·Usage Rate 가 답이 됐다(#1068 QA 2회차 1번). key 가 카탈로그에 없으면 None(부르는 쪽의 no_metric).
+        # A statKey-shaped word is matched against the catalog keys as it is: read as words, its unknown part was dropped and
+        # mem / net alone answered Memory Usage / Usage Rate (QA r2 item 1). No such key: None, the caller's no_metric.
+        keyed = re.search(r"(?<![\w|])[a-z][\w.:]*\|[\w.:|]+", request, re.I)
+        if keyed and keyed.group() in suggest._METRIC_WORD:
+            keyed = None                                  # a key main knew keeps main's way
+        if keyed:
+            exact = [a for a in attrs if (a.get("key") or "").lower() == keyed.group().lower()]
+            if not exact:
+                return None
+            picked, missing = exact[:1], None
         if missing == "":
             return None
         ko = self._CATALOG_KINDS[kind][1]
+        if picked and all(catalog.tokens(a["name"]) == {"cpu"} for a in picked) and asked_shapes.SPIKED.search(request):
+            # "점심시간에 CPU 튄 VM 있어?": 남은 낱말이 CPU 하나라 할당된 클럭의 표였다. / With "CPU" alone left, it was the table of the clock given.
+            return self._cannot_answer("a spike was asked for; only the resource word matched",
+                                       f"CPU 가 튄 {ko}이(가) 있었는지는 이 문장으로 찾지 못했습니다(spike not searched). 'CPU 사용률 상위 5개 {ko}' 이나 '<이름> 지난 24시간 CPU 사용률 추이' 로 물어봐 주세요.", prefix=False)
+        old_clock, usage_said = None, ""
+        if kind in ("VirtualMachine", "HostSystem", "ClusterComputeResource") and not keyed and asked_shapes.bare_cpu_is_usage(request, name):
+            # 낱말이 CPU 하나면 이름이 가장 짧은 CPU|CPU(할당된 클럭)를 골라 "CPU 90% 넘는 VM" 이 9599998644.0 의 표였다(159 12-29). 클럭을 말하지 않은 문장은 사용률로.
+            # With "CPU" alone the shortest name won: CPU|CPU, the clock given. A sentence that says no clock is read as the usage.
+            at = next((i for i, a in enumerate(picked) if catalog.tokens(a["name"]) == {"cpu"}), None)
+            if at is not None:
+                key = self._latency_key_for_kind(self._STAT_KEYS["cpu 사용률"], kind)
+                named_so = next((a["name"] for a in attrs_all if a["key"] == key), "CPU|Usage")
+                old_clock = list(picked)
+                picked = picked[:at] + [{"key": key, "name": named_so, "unit": "%", "type": "stat", "label": "CPU Usage"}] + picked[at + 1:]
+                # 읽은 기간은 _period_idle 이 "쓰지 않았습니다" 로 말한다: "지금 값" 이 있으면 그 줄이 빠진다. / A period that was read gets its own line, which "지금 값" would keep out.
+                usage_said = (" CPU 는 사용률로 읽었습니다(read as CPU usage)." if self._period_said(request, int(time.time() * 1000))
+                              else " CPU 는 사용률의 지금 값입니다(current CPU usage).")
         if not picked:
             return self._cannot_answer(
                 f"no {kind} attribute in the Operations catalog matches {missing!r}",
                 f"{ko}의 Operations 지표·속성에서 '{missing}' 에 해당하는 항목을 찾지 못했습니다.")
         # 대상: 이름을 댔으면 그 객체, 아니면 그 종류 전부.
-        listing = await self.invoke_api(
-            "getResources", query=dict({"resourceKind": kind}, **({"name": [name]} if name else {})),
-            limit=1000, budget=5_000_000)
-        objs = {(r.get("id") or r.get("identifier")): r.get("name")
-                for r in _as_records(listing.get("data"))
-                if (r.get("id") or r.get("identifier")) and r.get("name")
-                and (not name or str(r.get("name")).lower().split(".")[0] == name.lower().split(".")[0])}
+        placed, narrowed, whole = "", False, True
+        if (new or (within or {}).get("applied")) and not name and within and within["members"]:
+            # 범위 안의 객체를 그대로 쓴다: 앞 1,000개만 읽은 목록과 견주어 1,500대 클러스터가 "전체 500개" 였다(#1188 리뷰).
+            # The scope's own members: matched against a list cut at 1,000, a cluster of 1,500 VMs read "전체 500개".
+            objs, narrowed = dict(within["members"]), True
+            placed = f" 범위(scope): {within['label']}."
+        else:
+            if (new or old_clock) and not name:
+                records, why, cut = await scope.list_kind(self, kind)          # every page, up to 10,000
+                if why and not records:
+                    return {"error": "read_failed", "detail": f"{kind} list failed: {why}",
+                            "suggested_reply": f"{ko} 목록을 Operations 에서 읽지 못했습니다({why}). 없다는 뜻이 아닙니다. 잠시 뒤 다시 물어봐 주세요."}
+                whole = not why and not cut
+            else:
+                listing = await self.invoke_api(
+                    "getResources", query=dict({"resourceKind": kind}, **({"name": [name]} if name else {})),
+                    limit=1000, budget=5_000_000)
+                records = _as_records(listing.get("data"))
+            objs = {(r.get("id") or r.get("identifier")): r.get("name")
+                    for r in records
+                    if (r.get("id") or r.get("identifier")) and r.get("name")
+                    and (not name or first_label(r.get("name")) == first_label(name))}
+            if within:
+                placed = f" '{within['label']}' 범위로 거르지 않았습니다(not filtered by it)."
+            if not whole:
+                placed += f" {ko} 목록을 {len(records)}개까지만 읽었습니다(list not read whole)."
         if not objs:
             return {"error": "not_found",
                     "detail": f"'{name or ko}' 에 해당하는 {kind} 를 찾지 못했습니다.",
@@ -1281,12 +1494,39 @@ class ToolService:
         # 이름이 맞아도 값이 빈 항목이 있다(호스트 "NTP Servers" 는 비고 "NTP
         # Server(s)" 에 값, VM "Network|IP Address" 는 비고 Guest OS IP 에 값).
         # 한 항목을 묻는 질문은 순위 3위까지 값이 있는 것을 찾는다.
-        tries = ([[a] for a in catalog.ranked(attrs, groups)[:3]] if len(picked) == 1
+        # 나열한 자원 가운데 못 맞춘 것이 있으면 첫 줄에 적고 나머지로 답한다(#1153 재QA N-1). 대신할 항목도 맞춘 낱말로만 찾는다.
+        # A listed resource with no item is named on the first line and the rest answered (#1153 re-QA N-1); stand-ins
+        # are looked up by the matched words only.
+        if missing:
+            groups = [g for g in groups if g[0] not in missing.split("·")]
+        unmatched = placed + (f" '{missing}' 에 해당하는 항목은 찾지 못했습니다(not found)." if missing else "")
+        tries = ([picked, old_clock] if old_clock else [picked] if keyed or joint else [[a] for a in catalog.ranked(attrs, groups)[:3]] if len(picked) == 1
                  else [picked])
+        rank = asked_shapes.iops_rank(request) if len(picked) == 1 and not name and re.search("iops", picked[0]["name"], re.I) else 0
         for cand in tries:
+            if rank:
+                # 읽기만으로 줄 세우면 쓰기가 많은 VM 이 빠진다. / By reads alone a VM that mostly writes would be missing.
+                twin = cand[0]["name"].replace("Read", "Write")
+                cand = cand + [a for a in attrs if a["name"] == twin and a["type"] == "stat" and twin != cand[0]["name"]][:1]
             values = await self._catalog_values(objs, cand)
-            if any(v for row in values.values() for v in row.values()):
-                return self._catalog_reply(ko, objs, cand, values, budget, request=request)
+            ranked = await asked_answers.iops(self, ko, objs, cand, rank, values, self._unused(self._period_said(request, int(time.time() * 1000)))
+                                               if self._period_said(request, int(time.time() * 1000)) else "") if rank else None
+            if ranked is not None:
+                return ranked
+            # 0 도 값이다 -- 참·거짓으로 봤더니 경합 0% 인 호스트의 Memory|Contention 이 "0건(no data)" 이 됐다(#1059, 158 12-14).
+            # Zero is a value: judged by truth, a host at 0% contention answered "no data" for Memory|Contention (#1059, 158).
+            if any(v is not None and v != "" for row in values.values() for v in row.values()):
+                hot = asked_shapes.temperature_asked(request) and all(a["name"].lower().startswith("gpu|") for a in cand)
+                return self._catalog_reply(ko, objs, cand, values, budget, request=request, ordered=cand is picked and bool(usage_said) and (self.ranks_or_filters(request) or bool(asked_shapes.HIGH_OR_LOW.search(request))), remark=unmatched + (
+                    usage_said if cand is picked else "") + (
+                    f" GPU 의 온도입니다. {ko} 자체의 온도는 읽지 않았습니다(GPU temperature, not the {kind}'s own)." if hot else ""), named=bool(name), narrowed=narrowed, whole=whole)
+            unread = getattr(values, "unread", set())
+            if unread:
+                # 실패한 묶음은 값 없음이 아니다(#1188 QA P2-2). / A failed batch is not "no data".
+                return {"error": "read_failed", "detail": f"stats read failed for {len(unread)} of {len(objs)} {kind}",
+                        "suggested_reply": (f"{ko} {len(objs)}개 중 {len(unread)}개의 {', '.join(a['name'] for a in cand)} 값을 Operations 에서 읽지 못했습니다. "
+                                            "값이 없다는 뜻이 아닙니다. 잠시 뒤 다시 물어보거나 Operations 상태를 확인하세요."),
+                        "used": {"attributes": [a["key"] for a in cand], "unread": len(unread)}}
         tried = ", ".join(a["name"] for c in tries for a in c)
         return self._cannot_answer(
             f"matched {tried} but Operations holds no value for {kind}",
@@ -1295,7 +1535,7 @@ class ToolService:
     async def _catalog_values(self, objs, picked) -> Dict[str, Dict[str, Any]]:
         """objs(id -> 이름)의 picked 항목 값. 속성은 한 번에, 지표는 키마다
         (지표 응답의 statKey.key 는 redact 에 가려 여러 키를 한 번에 못 묻는다)."""
-        values: Dict[str, Dict[str, Any]] = {rid: {} for rid in objs}
+        values = _CatalogValues((rid, {}) for rid in objs)
         props = [a for a in picked if a["type"] == "prop"]
         if props:
             got = await self._latest_props(objs, [a["key"] for a in props])
@@ -1312,6 +1552,10 @@ class ToolService:
                 out = await self.invoke_api(latest_op.op_id, body={
                     "resourceId": ids[i:i + 100], "statKey": [a["key"]], "currentOnly": True},
                     budget=5_000_000)
+                status = out.get("status")
+                if out.get("error") or out.get("ok") is False or out.get("truncated") or isinstance(status, int) and status >= 400:
+                    values.failed.update((rid, a["key"]) for rid in ids[i:i + 100])
+                    continue
                 data = out.get("data")
                 for v in (data.get("values") or []) if isinstance(data, dict) else []:
                     for st in (v.get("stat-list", {}).get("stat") or []):
@@ -1323,26 +1567,198 @@ class ToolService:
     async def _kind_of(self, name: str) -> Optional[str]:
         """이름 -> 카탈로그 종류. 같은 이름이 여러 관점으로 등록되므로(호스트가
         HostSystem·TransportNode·vSAN 디스크...) 카탈로그 종류 중 앞선 것을 고른다."""
+        kinds = await self._kinds_of(name)
+        return next((k for k in self._CATALOG_KINDS if k in kinds), None)
+
+    async def _kinds_of(self, name: str) -> set:
+        """이름(점 앞)이 정확히 같은 자원의 종류 전부. / Every kind of the resources whose name (before the dot) is this one."""
         if not name:
-            return None
+            return set()
         out = await self.invoke_api("getResources", query={"name": [name]}, limit=100,
                                     budget=500000)
         # 이름 검색은 부분 일치라 "esx08" 에 VM "esx08-holodeck..." 도 걸린다.
         # 이름(점 앞)이 정확히 같은 것만 본다 -- 안 그러면 종류를 VM 으로 잘못 정했다.
-        short = name.lower().split(".")[0]
-        kinds = {r.get("kind") for r in _as_records(out.get("data"))
-                 if str(r.get("name", "")).lower().split(".")[0] == short}
-        return next((k for k in self._CATALOG_KINDS if k in kinds), None)
+        short = first_label(name)
+        return {r.get("kind") for r in _as_records(out.get("data"))
+                if first_label(r.get("name")) == short}
+
+    # 이름 뒤의 꼬리표: "web-vm-01 [2026-12-01]"·"web-vm-01 (old)". / A tag after a name.
+    _NAME_TAG = re.compile(r"\s*[\[(][^\])]*[\])]\s*$")
+    _NAME_ROWS = 100
+
+    async def _name_held(self, name: str) -> str:
+        """이 이름의 객체가 Operations 에 있는가: "found"·"absent", 조회가 실패했으면 "unread", 목록이 잘려 알 수 없으면 "cut".
+        이름의 일부로 든 객체가 있으면 "near": 줄여 부른 이름일 수 있다. "ks-long-vm04"(실제 ks-long-vm04-prod) 를 "없습니다" 로 끝내면 비슷한 이름을 말하던 전의 답보다
+        못하다(#1249 QA) -- 그때는 전처럼 답한다. / "near" when an object holds the name as a part of its own: it may be a shortened one, and "absent" told less than the
+        answer before, which names the closest; that answer is given then.
+        _kinds_of 는 이름 그대로 한 번, 100개까지 읽고 점 앞이 같은 것만 본다. 그것만으로 "없습니다" 라고 하면 있는 객체를 없다고 한다
+        (#1192 QA U-2): "ks-vm-gw01.rainbow.lab" 은 VM "ks-vm-gw01" 이고(FQDN 그대로는 안 걸림), "big-vm-1" 은 이름이 겹치는 121개 중
+        100개 밖에 있었고, "web-vm-01" 은 "web-vm-01 [2026-12-01]" 로 올라와 있었다. 그래서 짧은 이름으로도 묻고 꼬리표를 떼고 견준다.
+        빈 목록과 읽지 못한 것, 잘린 목록은 서로 다르다(#1179 관리자 조건 3). 호출마다 값을 돌려준다 -- 서비스 객체에 적어 두면 동시에 온
+        질문이 덮어쓴다(QA).
+        Whether Operations holds an object of this name: "found" / "absent", "unread" when the lookup failed, "cut" when the list
+        was cut and cannot tell. _kinds_of asks once by the name as said, reads 100 rows and takes the exact name before the dot;
+        "absent" on that alone called three existing VMs absent (#1192 QA U-2). Asked by the short name too, compared without a
+        tag. Returned per call: kept on the service it could be overwritten by a question in flight (QA)."""
+        short = first_label(name)
+        state = "absent"
+        for said in dict.fromkeys((name, name[:len(short)])):
+            out = await self.invoke_api("getResources", query={"name": [said]}, limit=self._NAME_ROWS, budget=500000)
+            status = out.get("status")
+            if out.get("error") or not out.get("ok", True) or (isinstance(status, int) and status >= 400):
+                state = "unread"
+                continue
+            rows = _as_records(out.get("data"))
+            if any(first_label(self._NAME_TAG.sub("", str(r.get("name", "")))).strip() == short for r in rows):
+                return "found"
+            if len(rows) >= self._NAME_ROWS and state == "absent":
+                state = "cut"
+            elif state == "absent" and any(short in str(r.get("name", "")).lower() for r in rows):
+                state = "near"
+        return state
+
+    async def _names_like(self, name: str) -> str:
+        """이름의 일부로 든 VM·호스트를 셋까지 말하는 한 문장, 없으면 "". / A sentence naming up to three VMs and hosts that hold the name as a part of theirs, else ""."""
+        out = await self.invoke_api("getResources", query={"name": [first_label(name)], "resourceKind": ["HostSystem", "VirtualMachine"]}, limit=self._NAME_ROWS, budget=500000)
+        short = first_label(name)
+        like = [str(r.get("name")) for r in _as_records(out.get("data")) if short in str(r.get("name", "")).lower()]
+        return f"비슷한 이름(closest): {self._said_names(like[:3])}{' 등' if len(like) > 3 else ''}. 그 이름으로 다시 물어봐 주세요. " if like else ""
+
+    def _lookup_failed(self, name: str) -> Dict[str, Any]:
+        return self._cannot_answer(
+            f"the name lookup for {name!r} failed; not answered with the whole table",
+            f"'{name}' 을(를) Operations 에서 찾는 조회가 실패했습니다(lookup failed) -- 없다는 뜻이 아니라 읽지 못했습니다. "
+            "잠시 뒤 다시 물어봐 주세요.", prefix=False)
+
+    async def uptime_trend(self, sentence: str, name: str = "", budget: Optional[int] = None, **kw) -> Optional[Dict[str, Any]]:
+        """추이로 물은 업타임의 지금 값, 말한 대상 하나로 좁혀지지 않으면 None(전처럼 답한다). 좁혀지지 않은 표는 다른 호스트들의 것이다: "web-vm-01"
+        (꼬리표가 붙은 VM), "ks-mgmt-cl01 호스트"(클러스터), "prod-db 호스트"(VM) 에 전체 표가 나왔다.
+        The uptime now for a trend asked, or None where it is not narrowed to the one object said, which is then answered as it was: a table that is
+        not narrowed is of the others."""
+        alone = uptime.trend_alone(sentence, name)
+        if alone is None:
+            return None
+        request, target, unused = alone
+        kinds: set = set()
+        if target:
+            said = self._catalog_kind(re.sub(re.escape(target), " ", request, flags=re.I))
+            kinds = await self._kinds_of(target)
+            own = kinds & {"HostSystem", "VirtualMachine"}
+            if kinds and (len(own) != 1 if said is None else said not in own):
+                return None
+            if not kinds:
+                held = await self._name_held(target)
+                if held == "unread":
+                    return self._lookup_failed(target)
+                if held != "absent":
+                    return None
+        lead = uptime.NO_TREND + (f"'{unused}' 은(는) 쓰지 않았습니다(time not applied). " if unused else "")
+        room = max((budget or self.config.max_response_chars) - wire_len(lead), 1)
+        out = await self.query(request=request, name=name, budget=room, **kw)
+        if not isinstance(out, dict):
+            return None
+        reply = str(out.get("reply") or "")
+        if out.get("error") == "not_found" and target and f"'{target}'" in str(out.get("suggested_reply") or ""):
+            return out                      # 없다고 답한 것 / said to be absent
+        if out.get("error") and kinds:
+            return out                      # 있는 대상인데 업타임 값이 없다: CPU 추이로 돌아가지 않는다 / the object is there and has no uptime: not its CPU trend instead
+        if not uptime.answered(reply) or "거르지 않은 전체입니다" in reply or target and first_label(target) not in reply.lower():
+            return None
+        out["reply"] = lead + reply
+        return out
 
     async def _catalog_for_name(self, request: str, name: str,
-                                budget: Optional[int]) -> Optional[Dict[str, Any]]:
-        """이름을 댄 질문을 카탈로그로. 종류는 문장에서, 없으면 이름으로 찾는다."""
-        kind = self._catalog_kind(request) or await self._kind_of(name)
+                                budget: Optional[int], field: bool = False) -> Optional[Dict[str, Any]]:
+        """이름을 댄 질문을 카탈로그로. 종류는 문장에서, 없으면 이름으로 찾는다. field: 지표가 metric 칸으로 왔다."""
+        # 종류는 칸의 statKey 를 뺀 문장에서: mem|host_contentionPct 의 host 는 호스트가 아니다. / The "host" of a statKey is no kind.
+        kind, within = self._catalog_kind(re.sub(r"[a-z][\w.:]*\|[\w.:|]+", " ", request, flags=re.I)), None
+        if kind is None:
+            kind = await self._kind_of(name)
+        elif field or self._other_metric_matches(request.lower()):
+            within = await self._catalog_scope(name, kind)
         if kind is None:
             return None
-        return await self._catalog_query(request, kind, name, budget)
+        return await self._catalog_query(request, kind, "" if within else name, budget, field=field, within=within)
 
-    def _catalog_reply(self, ko, objs, picked, values, budget, request: str = "") -> Dict[str, Any]:
+    async def _catalog_scope(self, name: str, kind: str) -> Optional[Dict[str, Any]]:
+        """이름이 물은 종류의 객체가 아니면 그 범위: "ks-mgmt-cl01 호스트 CPU contention 추이" 의 이름은 클러스터인데 호스트로 찾아 not_found 였다
+        (#1188 QA 2회차). 안의 객체를 읽지 못하면 members 가 비고, 답은 거르지 않았다고 말한다. 종류가 맞거나 없는 이름이면 None.
+        The scope a name stands for when it is no object of the kind asked. Unread members leave it empty and the answer says it
+        was not filtered. None when the name is of that kind, or of none (not_found stays right)."""
+        kinds = await self._kinds_of(name)
+        if not kinds or kind in kinds:
+            return None
+        where = await scope.find(self, [name])
+        got = await scope.members(self, where, kind) if where else {}
+        return {"label": (where or {}).get("label") or name, "said": name, "members": got.get("members") or {}}
+
+    async def _catalog_place(self, request: str, kind: str) -> Optional[Dict[str, Any]]:
+        """"esx08 VM 목록이랑 메모리 사용률" 의 esx08: 그 안의 VM 만. 읽지 못하면 거르지 않았다고 말한다. 이름이 없거나 물은 종류의 객체면 None(전의 표).
+        The VMs under the one host or cluster named; not read, the answer says it is not filtered. None with no such name: the table as before."""
+        said = asked_answers.names_said(request)
+        if len(said) != 1 or scope.name_filter(request) or not await self._kinds_of(said[0]) & ({"HostSystem", "ClusterComputeResource"} - {kind}):
+            return None
+        within = await self._catalog_scope(said[0], kind)
+        if within is not None and asked_shapes.place(request) != said[0]:
+            within["members"] = {}                          # "esx10 VM 말고 …", "esx10 포함 …": the whole table, and that is said
+        return dict(within, applied=True) if within is not None else None
+
+    async def _catalog_scoped(self, request: str, kind: str, budget: Optional[int], field: bool = False) -> Optional[Dict[str, Any]]:
+        """문장의 이름 하나를 그 객체 또는 범위로 읽은 카탈로그의 답. / The catalog's answer, the one name said read as the object or its scope."""
+        named = [t for t in dict.fromkeys(sum(scope.candidates(self._OTHER_METRIC.sub(" ", request)), [])) if t not in scope.excluded(request)]     # "co-stop" is no name
+        # An exclusion not read ("esx08 은 빼줘") leaves the name to leave out here: no scope. / 뺄 이름이 범위가 되지 않게.
+        kinds = await self._kinds_of(named[0]) if len(named) == 1 and not scope.unread_exclusion(request)[0] else set()
+        within = await self._catalog_scope(named[0], kind) if kinds else None
+        if within is None and named and kind not in kinds and not scope.name_filter(request):
+            # 이름이 둘이거나, 없거나, 조회가 실패했다: 거르지 못한 이름을 말한다. / Two names, none such, or a failed lookup: said.
+            within = {"label": scope.few(named), "said": named[0], "members": {}}
+        return await self._catalog_query(request, kind, named[0] if kind in kinds else "", budget, field=field, within=within)
+
+    async def _other_metric_answer(self, request: str, name: str, kind: Optional[str], budget: Optional[int], field: bool = False) -> Dict[str, Any]:
+        """표에 없는 지표를 물은 문장: 카탈로그의 그 항목, 다음은 알림 칩의 넘김, 없으면 no_metric. 차례가 갈래마다 달라 "호스트 CPU contention
+        추이" 는 거절이 먼저였고 "esx08 …" 은 값이 나왔다(#1188 QA P2-1).
+        A metric the table lacks: the catalog's item, then the alert chip's hand-over, then no_metric. The order used to differ by
+        branch: with the kind word first the refusal came before the catalog."""
+        out = None
+        if name:
+            out = await self._catalog_for_name(request, name, budget)
+        elif kind:
+            which = await self._which_unless_single(request, kind)
+            if which is not None:
+                return which
+            out = await self._catalog_scoped(request, kind, budget, field)
+        if out is None:
+            out = alert_checks.handover(request, name)
+        return out if out is not None else {
+            "error": "no_metric",
+            "detail": f"'{request}' 에서 지표를 알아내지 못했습니다.",
+            "next_step": ("CPU 사용률 / CPU ready / 메모리 사용률 / "
+                          "디스크 지연 중 하나로 말해 주세요.")}
+
+    # 카탈로그 답은 지금 값 하나다: "esx08 스왑 추이"·"… swap 지난 7일" 이 현재값 표만 받고 추이로 읽혔다(#1068).
+    # A catalogue answer is one current value; asked for a trend or a period, its table read as one (#1068).
+    _CURRENT_ONLY = " 추이·기간이 아니라 현재 값입니다(current value, not a trend)."
+    _CURRENT_ONLY_SHORT = " 현재 값임(not a trend)."
+    _TURNED_TO = re.compile(r"^(.*?)\s*(?:말고|아니라|아니고|대신|빼고)(?![가-힣])(.*)$", re.S)
+
+    def _asks_over_time(self, request: str) -> bool:
+        """추이나 기간을 물었는가. 물리친 것("추이 말고 현재 값", "지난 7일 말고 지금")은 묻지 않은 것이다.
+        Whether a trend or a period was asked; one turned down ("추이 말고 현재 값") was not."""
+        def over_time(text: str) -> bool:
+            return bool(self._asks_for_a_trend(text) or self._asks_for_a_chart(text) or trend.whole_period(text) or self._parse_time_range(text) is not None)
+        text = request or ""
+        m = self._TURNED_TO.match(text)
+        if m:
+            words = m.group(1).split()
+            # 물리친 것이 그 기간·추이인지는 바로 앞 낱말로 본다: "지난 7일 CPU 말고 swap" 은 CPU 를 물리쳤고 기간은 그대로다.
+            # Judged by the word right before: "지난 7일 CPU 말고 swap" turns CPU down and keeps its period.
+            if words and (self._asks_for_a_trend(words[-1])
+                          or over_time(" ".join(words[-2:])) and not over_time(" ".join(words[-2:-1]))):
+                text = m.group(2)
+        return over_time(text)
+
+    def _catalog_reply(self, ko, objs, picked, values, budget, request: str = "",
+                       remark: str = "", named: bool = False, narrowed: bool = False, whole: bool = True, ordered: bool = False) -> Dict[str, Any]:
         """이름 + 고른 항목 열의 표를 완성된 답으로. 열 이름은 화면 이름의 마지막
         마디(영어) -- gemma 가 영어는 정확히 옮기고 한국어 낱말은 바꿔 적었다."""
         def col(a):
@@ -1350,11 +1766,21 @@ class ToolService:
             parts = a["name"].split("|")
             label = " ".join(parts[-2:]) if len(catalog.tokens(parts[-1])) < 2 and len(parts) > 1 \
                 else parts[-1]
-            unit = a.get("unit") or ""
-            return label + (f" ({unit})" if unit and not is_date(a) else "")
+            label, unit = a.get("label") or label, a.get("unit") or ""
+            # 업타임은 값 칸이 "77일 23시간 (6,737,079초)" 로 단위를 싣는다 -- 열 이름의 "(Second(s))" 는 뗀다.
+            # An uptime cell carries its own units ("77일 23시간 (6,737,079초)"): the header drops "(Second(s))".
+            return label + (f" ({unit})" if unit and not is_date(a) and not is_uptime(a) else "")
 
         def is_date(a):
             return "date" in a["name"].lower() or "time" in a["name"].lower() and a.get("unit") == "ms"
+
+        def is_uptime(a):
+            # 초 단위의 업타임만이다(System|Uptime, 158 12-08). 단위가 초인 다른 속성(지연·간격)은 길이가 아니라 측정값이라
+            # 원값 그대로 두고, 단위를 모르는 Uptime 은 초라고 짐작하지 않는다.
+            # Uptime in seconds only. Other attributes in seconds (latency, interval) are measurements, left as they
+            # come; an Uptime whose unit is not given is not assumed to be seconds.
+            return uptime.is_attribute(a["name"]) \
+                and str(a.get("unit") or "").strip().lower() in ("second(s)", "seconds", "second", "sec", "s")
 
         def show(a, v):
             # 날짜 속성은 epoch 밀리초로 온다 -> KST 날짜.
@@ -1363,6 +1789,25 @@ class ToolService:
                     return self._kst(int(float(v)))[:10]
             except (TypeError, ValueError):
                 pass
+            # "호스트 업타임 알려줘" 가 6737079.0 이었다 -- 운영자가 초로는 읽지 못한다(#969, B 158 12-08). 가장 큰 두 단위로
+            # 적고 원값은 괄호에 남긴다(Operations 화면의 수와 맞춰 볼 수 있게). 수가 아니거나 음수면 온 그대로.
+            # "호스트 업타임 알려줘" answered 6737079.0, which no operator reads. The two largest units, with the raw
+            # seconds kept in brackets to check against the Operations screen; not a number or negative: as it came.
+            if is_uptime(a):
+                # True/False 와 100년 넘는 값은 초로 읽지 않는다 -- 일수로 적으면 1일·3만 일 같은 말이 됐다(#970 리뷰, O-59).
+                # True/False and values over a hundred years are not read as seconds: as days they became "1일" or 30,000 days.
+                if isinstance(v, bool):
+                    return v
+                try:
+                    sec = float(v)
+                except (TypeError, ValueError):
+                    return v
+                if sec != sec or sec < 0 or sec > uptime.LONGEST:      # NaN, negative, infinite or past a century
+                    return v
+                sec = int(sec)
+                d, h, m = sec // 86400, sec % 86400 // 3600, sec % 3600 // 60
+                span = f"{d}일 {h}시간" if d else f"{h}시간 {m}분" if h else f"{m}분" if m else ""
+                return f"{span} ({sec:,}초)" if span else f"{sec}초"
             return v
         cols = [col(a) for a in picked]
         # "이름에 zzz 가 들어가는 호스트 CPU 상위 3개"(사용률 낱말 없음)는 순위 경로가 아니라 이 카탈로그 표로 와서 이름 조건이
@@ -1370,7 +1815,7 @@ class ToolService:
         # A host "CPU top 3" without the usage word lands here, not in the ranking, and lost its name condition (A's
         # review on #399): filter and say so here too; nothing matching is 0 match.
         name_cond = scope.name_filter(request)
-        cond_txt = ""
+        cond_txt = remark
         if name_cond:
             kept_ids = scope.filter_names({rid: str(nm) for rid, nm in objs.items()}, name_cond)
             if not kept_ids:
@@ -1379,9 +1824,56 @@ class ToolService:
                                  "이름을 확인해 주세요.",
                         "used": {"attributes": [a["key"] for a in picked], "name_filter": list(name_cond)}}
             objs = {rid: nm for rid, nm in objs.items() if rid in kept_ids}
-            cond_txt = f" 조건(Filter): {scope.filter_label(name_cond)}."
+            cond_txt += f" 조건(Filter): {scope.filter_label(name_cond)}."
         rows = sorted(objs.items(), key=lambda x: str(x[1]))
-        lines_all = [f"| {nm} | " + " | ".join(str(show(a, values[rid].get(a["key"], "-")))
+        # 업타임 한 열의 표는 문장의 순서·개수·기준·기간을 읽는다(#956 O-59) -- "업타임 긴 호스트 3대" 가 이름순 전체였다.
+        # A single uptime column reads the sentence's order, count, threshold and period (#956 O-59): "업타임 긴 호스트 3대"
+        # was the whole table in name order.
+        up_used: Dict[str, Any] = {}
+        if len(picked) == 1 and is_uptime(picked[0]):
+            key = picked[0]["key"]
+
+            def seconds(rid):
+                v = values.get(rid, {}).get(key)
+                if isinstance(v, bool):
+                    return None
+                try:
+                    sec = float(v)
+                except (TypeError, ValueError):
+                    return None
+                return sec if 0 <= sec <= uptime.LONGEST else None
+            rows, up_note, up_used = uptime.shape(request, rows, seconds)
+            cond_txt += up_note
+        # 업타임 표는 uptime.shape 의 몫이다: "한 달째 재부팅 안 했는데" 는 추이를 물은 말이 아니다. 끝을 읽지 못한 기간은 _say_unused 가 말한다.
+        # An uptime table is uptime.shape's to word: "한 달째 재부팅 안 했는데" asks for no trend. A period whose end was not read
+        # is _say_unused's.
+        new = bool(self._other_metric_matches(request.lower())) or any(
+            catalog.tokens(a["name"]) & {"swap", "swapped", "contention", "balloon", "ballooned", "compressed", "stop", "overhead", "entitlement"} for a in picked)
+        over_time = (new and not any(is_uptime(a) for a in picked) and not (PERIOD_USE.get() or {}).get("unread")
+                     and self._asks_over_time(request))
+        failed = getattr(values, "failed", set())
+        missed = [rid for rid, _ in rows if any((rid, a["key"]) in failed for a in picked)]
+        many = (new or ordered) and not named and not up_used
+        by = (next((a for a in picked if a.get("label")), None) if ordered else self._order_column(request, picked)) if many and whole else None
+        if by is not None and not any(by["key"] in values.get(rid, {}) for rid, _ in rows):
+            by = None                                   # nothing read to order by
+        if by is not None:
+            # 이름 순으로 잘린 표에서 모델이 보인 줄만으로 "상위 5개" 를 골랐다(159 12-24: 125대 중 54대). 값을 모두 읽은 뒤 큰 순서로 놓는다 -- 개수·
+            # 조건·"낮은 순" 은 적용하지 않고 그렇게 말한다(관리자 12-24). / Off a table cut in name order the model picked its own "top 5" (159: 54
+            # of 125 shown). Every value read is put largest first; no count, condition or low side is applied, and the line says so.
+            def number(rid):
+                v = values.get(rid, {}).get(by["key"])
+                return None if isinstance(v, bool) or not isinstance(v, (int, float)) else v
+            rows.sort(key=lambda x: (number(x[0]) is None, -(number(x[0]) or 0), str(x[1])))
+            order = (f"{col(by)} " if len(picked) > 1 else "") + "값이 큰 순서"
+            cond_txt += (f" {order}이며, 그 밖의 조건으로 거르지 않았습니다(largest first, not otherwise filtered)." if narrowed or name_cond
+                         else f" {order}로 놓은 전체이며, 조건으로 거르지 않았습니다(largest first, not filtered).")
+        elif many:
+            cond_txt += " " + (self._NOT_RANKED_ELSE if narrowed or name_cond or not whole else self._NOT_RANKED)
+        if missed:
+            cond_txt += (f" {len(missed)}개는 값을 읽지 못했습니다(not read) -- 값이 없다는 뜻이 아닙니다."
+                         + (" 순서에서 빠져 맨 뒤에 있습니다(last, not in the order)." if by is not None and any((rid, by["key"]) in failed for rid in missed) else ""))
+        lines_all = [f"| {nm} | " + " | ".join(str(show(a, values[rid].get(a["key"], "읽지 못함" if (rid, a["key"]) in failed else "-")))
                                                for a in picked) + " |"
                      for rid, nm in rows]
         # 값 종류가 몇 개 안 되는 속성(전원 상태 등)은 개수를 센다. "꺼진 VM 몇 대" 를
@@ -1394,32 +1886,50 @@ class ToolService:
                 # "-" 는 Operations 가 값을 안 가진 것이다. "Powered On 62개, - 23개" 가 상태가 세 가지로
                 # 읽혔다(2026-10-19 A 12번).
                 counts = ", ".join(f"{'값 없음(no value)' if v == '-' else v} {vals.count(v)}개" for v in kinds)
+        if asked_shapes.total_asked(request) and not up_used and picked[0]["type"] == "stat":
+            # 합계를 물은 말에 객체마다의 값만, 합계라는 말 없이 냈다(159 12-29). / A total was asked, and one row per object came with no word on it.
+            nums = [v for v in (values.get(rid, {}).get(picked[0]["key"]) for rid, _ in rows) if isinstance(v, (int, float)) and not isinstance(v, bool)]
+            unit = picked[0].get("unit") or ""
+            cond_txt += (f" 합계(total) {round(sum(nums), 2):,} {unit}".rstrip() + f" -- 값이 있는 {len(nums)}개의 합입니다." if nums and len(picked) == 1 and re.fullmatch(r"watts?|w|kwh?|wh|[kmgt]b(?:ps)?|[mg]hz", unit, re.I)
+                         else " 합계가 아니라 객체마다의 값입니다(not a total).")
         source = "Operations 화면 이름: " + ", ".join(a["name"] for a in picked)
         cap = budget or self.config.max_response_chars
 
-        def render(n):
-            head = (f"{ko} {len(rows)}개의 {', '.join(cols)}입니다."
+        # 업타임 기준으로 거른 표의 주어 수는 걸린 수다 -- 읽지 못한 행까지 세어 "호스트 12개" 라 하면 "몇 대야" 에 12 로 답한다(R993 P2-2).
+        # A table filtered by an uptime threshold counts the matches: with the unread rows in, "호스트 12개" answers "how many" with 12.
+        subject = (f"{ko} {up_used['uptime_hits']}개"
+                   + (f"(업타임 모름 {up_used['uptime_unread']}개 함께 표시)" if up_used.get("uptime_unread") else "")
+                   if "uptime_hits" in up_used and "uptime_top" not in up_used else f"{ko} {len(rows)}개")
+
+        def render(n, current=self._CURRENT_ONLY if over_time else ""):
+            head = (f"{subject}의 {', '.join(cols)}입니다." + current
                     + (f" ({counts})" if counts else "")
                     + cond_txt
-                    + (f" 표시 {n}개 / 전체 {len(rows)}개." if n < len(rows) else ""))
+                    # The "나머지" line is part of the measured answer: added after the cut, it took the reply past
+                    # the cap by its own length (#956 O-59). / "나머지" 줄도 잰 답 안에 -- 자른 뒤에 붙여 그만큼 상한을 넘었다.
+                    + (f" 표시 {n}개 / 전체 {len(rows)}개. " + paging.rest_note(n, len(rows)) if n < len(rows) else "")
+                    # 잘린 이름 순 표에서 모델이 스스로 상위 5개를 골랐다(159 12-24: 125대 중 보인 54대에서). / Off a cut table in name order the model
+                    # picked its own top five (159: from the 54 shown of 125).
+                    + (f" 보이는 것은 일부({n}/{len(rows)})라 {self._PART_ONLY}" if many and by is None and n < len(rows) else "")
+                    # Always on a cut table, for "VM 스왑 하위 3개" too: the last row shown is not the smallest. / 보이는 끝줄은 가장 작은 값이 아니다.
+                    + (" 가장 작은 값은 이어보기의 끝쪽에 있습니다(smallest near the end of the rest)." if by is not None and n < len(rows) else ""))
             table = ["| 이름 | " + " | ".join(cols) + " |",
                      "|" + "---|" * (len(cols) + 1)] + lines_all[:n]
             return {"status": "ok", "ok": True,
                     "reply": "\n".join([head, ""] + table + ["", source]),
                     "note": "카탈로그 검색으로 고른 항목. 화면 이름으로 Operations 와 대조할 수 있다.",
-                    "used": {"attributes": [a["key"] for a in picked]}}
+                    "used": dict({"attributes": [a["key"] for a in picked]}, **up_used)}
         n = len(lines_all)
         result = render(n)
         while n > 1 and wire_len(result) > cap:
             n = max(1, n - max(1, n // 4))
             result = render(n)
-        if n < len(rows):
-            result["reply"] = result["reply"].replace(f" 표시 {n}개 / 전체 {len(rows)}개.",
-                                                      f" 표시 {n}개 / 전체 {len(rows)}개. " + paging.rest_note(n, len(rows)), 1)
+        if over_time and wire_len(result) > cap:
+            result = render(n, self._CURRENT_ONLY_SHORT)
         paging.remember(f"{ko} {', '.join(cols)}",
-                        [dict({"이름": nm}, **{c: str(show(a, values[rid].get(a["key"], "-")))
+                        [dict({"이름": nm}, **{c: str(show(a, values[rid].get(a["key"], "읽지 못함" if (rid, a["key"]) in failed else "-")))
                                               for c, a in zip(cols, picked)}) for rid, nm in rows],
-                        n, self.config.paging)
+                        n, self.config.paging, caveat=f" {order}(largest first)." if by is not None else f" 보이는 것은 일부라 {self._PART_ONLY}" if many else "")
         return result
 
     def _room_for_used(self, budget: Optional[int]) -> int:
@@ -1457,6 +1967,18 @@ class ToolService:
             f"Operations 알림 조회 실패(alert query failed): {str(why)[:120]}. "
             "확인할 곳(Where to check): Operations 연결과 계정(brcm-setup check).",
             prefix=False)
+
+    @classmethod
+    def _list_read_failed(cls, out: Dict[str, Any], ko: str, en: str) -> Optional[Dict[str, Any]]:
+        """목록 조회가 실패했으면 그 사실을 답으로, 아니면 None. 연결 실패·401·500 이 "'esx08' 호스트: Operations 0개"·"클러스터를
+        찾지 못했습니다" 로 나갔다(#1164 QA P2-4) -- 읽지 못한 것과 없는 것은 다른 답이다.
+        A failed list read is said as such: a refused connection, 401 or 500 went out as "0 hosts" (#1164 QA P2-4)."""
+        why = cls._read_failed(out)
+        if not why:
+            return None
+        return cls._cannot_answer(f"{en} read failed: {why}",
+                                  f"Operations {ko} 조회 실패({en} read failed): {why}. "
+                                  "확인할 곳(Where to check): Operations 연결과 계정(brcm-setup check).", prefix=False)
 
     _SUBRESOURCE_TERMS = {
         # vCenter 의 VM 하위 리소스(tools, cdrom, ethernet ...)는 Operations 에
@@ -1760,6 +2282,16 @@ class ToolService:
         "cpu 제일 많이": "cpu|capacity_usagepct_average", "cpu를 제일 많이": "cpu|capacity_usagepct_average",
         "cpu 많이 먹": "cpu|capacity_usagepct_average", "cpu를 많이 먹": "cpu|capacity_usagepct_average",
         "cpu 많이 잡아먹": "cpu|capacity_usagepct_average", "cpu를 많이 잡아먹": "cpu|capacity_usagepct_average",
+        # 적게 쓰는 쪽도 CPU 사용률이다 -- "CPU 적게 쓰는 VM 5개" 가 지표를 못 찾아 "CPU (Hz)" 표로 나갔다(#943 1번, 158 12-07).
+        # 과거형("CPU 많이 쓴 VM 상위 5개")은 여기 넣지 않았다: 넣었더니 그 낱말이 문장이 묻는 다른 지표를 이겼고("CPU 많이 쓴
+        # VM 메모리 사용률 top 5" → CPU, r5), 표 낱말 뒤로 미뤄도 표 밖의 읽기(스토리지 기본값·지연 추이·모르는 지표 거절)를
+        # 이겼다("… storage usage top 5" → CPU, r6). 과거형은 main 그대로이고 후속 행이다.
+        # The low side is CPU usage as well. The past tense ("CPU 많이 쓴 VM 상위 5개") is not here: in the table it beat
+        # the other metric the sentence asked, and deferred behind the table words it still beat the readings outside
+        # the table (the storage default, a bare latency trend, the unknown-metric refusal). Left as main reads it.
+        "cpu 적게 쓰": "cpu|capacity_usagepct_average", "cpu를 적게 쓰": "cpu|capacity_usagepct_average",
+        "cpu 적게 쓴": "cpu|capacity_usagepct_average", "cpu를 적게 쓴": "cpu|capacity_usagepct_average",
+        "cpu 적게 사용": "cpu|capacity_usagepct_average", "cpu를 적게 사용": "cpu|capacity_usagepct_average",
         # GPU 는 호스트 지표(GPU|Compute Utilization, GPU|Memory Usage). 이 낱말이 없을 때
         # "esx08 GPU 사용률" 이 "사용률" 만 보고 호스트 CPU 사용률로, "GPU 메모리 사용률" 은
         # "메모리 사용률"(RAM)로 답했다 -- GPU 값인 것처럼(2026-10-13).
@@ -1891,6 +2423,57 @@ class ToolService:
     }
     _STAT_KEY_KEYS = None  # 최초 사용 시 채운다(긴 것부터)
 
+    # 목록이 잘리는 1,000개(api_client.redact) 아래, 한 시간에 한 점. / Under the 1000 elements a list is cut to, an hour a point.
+    _PIECE_MS = 900 * 3_600_000
+    _PIECES_SECONDS = 60            # 나눠 읽는 시간의 합 / for all the pieces together
+
+    async def _stats_of_one(self, op_id: str, rid: str, query: Dict[str, Any], stat_key: str, pieces: bool) -> Dict[str, Any]:
+        """한 대상의 시계열. 1시간 묶음(pieces)은 900시간씩 나눠 읽어 잇는다 -- 목록은 앞의 1,000개까지만 남으므로 "지난 분기 9시부터 18시까지" 가
+        앞의 41일만 읽고 석 달의 값이라 했다. 한 조각이라도 실패하면 그 실패가 답이다.
+        One object's series. Hourly ones are read 900 hours at a time and joined: a list keeps its first 1,000 elements, so "지난 분기 9시부터
+        18시까지" read the first 41 days and called them the quarter. A piece that fails is the answer: no part passes for the whole."""
+        async def read(begin: int, end: int) -> Dict[str, Any]:
+            return await self.invoke_api(op_id, path_params={"id": rid}, query=dict(query, begin=begin, end=end), budget=500000)
+        begin, end = query["begin"], query["end"]
+        if not pieces or end - begin <= self._PIECE_MS:
+            return await read(begin, end)
+        whole, joined, empty, gaps = None, None, None, []
+        limit = time.monotonic() + self._PIECES_SECONDS
+        while begin < end:
+            # 한 시간이 두 조각으로 갈리지 않게 정각에서 자른다. / Cut on the hour: no bucket is split between two pieces.
+            upto = end if end - begin <= self._PIECE_MS else (begin + self._PIECE_MS) // 3_600_000 * 3_600_000
+            # 조각마다 한 조회의 시간이 있어 열 조각이면 열 배까지 기다렸다. 넘으면 조회 실패다: 앞부분의 값은 그 기간의 값이 아니다.
+            # Each piece had one read's time, ten pieces ten times that. Past the limit it is a failed read: the first part's values are not the period's.
+            try:
+                out = await asyncio.wait_for(read(begin, upto), max(limit - time.monotonic(), 0.001))
+            except asyncio.TimeoutError:
+                return {"error": "timeout", "detail": f"{self._PIECES_SECONDS}초 안에 {self._kst(begin)[:16]} KST 까지만 읽음(time limit)"}
+            if out.get("error") or out.get("ok") is False:
+                return out
+            self._keep_asked_key(out.get("data"), stat_key)
+            values = out["data"].get("values") if isinstance(out.get("data"), dict) else None
+            series = next((s for v in values or [] if isinstance(v, dict) for s in ((v.get("stat-list") or {}).get("stat") or [])), None)
+            if series is None or not series.get("timestamps"):
+                empty = empty if empty is not None else begin
+            else:
+                if empty is not None:
+                    gaps.append((empty, begin))
+                empty = None
+            if whole is None or joined is None and series is not None:
+                whole, joined = out, series
+            elif series is not None:
+                # 이음매의 시각이 두 조각에 다 오면 한 번만 센다. / A point at the seam may come with both pieces: counted once.
+                last = max((t for t in joined.get("timestamps") or [] if isinstance(t, (int, float))), default=None)
+                fresh = [(t, x) for t, x in zip(series.get("timestamps") or [], series.get("data") or []) if last is None or not isinstance(t, (int, float)) or t > last]
+                joined["timestamps"] = (joined.get("timestamps") or []) + [t for t, _ in fresh]
+                joined["data"] = (joined.get("data") or []) + [x for _, x in fresh]
+            begin = upto
+        # 마지막 조각이 비어도 말한다. 한두 시간짜리 끝 조각은 아직 묶음이 없을 뿐이다. / An empty last piece is said too; one of an hour or two only has no
+        # finished bucket yet.
+        if joined is not None and empty is not None and end - empty > 2 * 3_600_000:
+            gaps.append((empty, end))
+        return dict(whole, gaps=gaps) if gaps else whole
+
     @staticmethod
     def _keep_asked_key(payload: Any, stat_key: str) -> None:
         """stats 응답에서 대상마다 물은 statKey 와 똑같은 시계열 하나만 남긴다(제자리).
@@ -1942,8 +2525,31 @@ class ToolService:
                 self._STAT_KEYS, key=len, reverse=True)
         low = request.lower()
         low_ns = low.replace(" ", "")
+        low_dot = self._counter_spaced(low)
+        by = self._EN_RANK_BY.fullmatch(low)
+        if by:
+            return "cpu|capacity_usagepct_average" if by.group(1) == "cpu" else "mem|usage_average"
+        # 표에 없는 지표 낱말(경합·contention·스왑·swap·벌룬·ballooning·co-stop …)이 있으면 표의 맨 낱말 하나("메모리", "cpu")는 자원을
+        # 말할 뿐 지표가 아니다 -- "esx08 메모리 경합 추이" 가 "메모리" 에 맞아 메모리 **사용률** 추이로 답했고, 묻는 사람은 그것이
+        # 사용률인 줄 모른다(#1059, 규칙 1). "메모리 사용률 추이"(두 낱말 구절)와 "메모리 추이"(맨 낱말, 사용률이 맞음)는 그대로다.
+        # With a metric word the table lacks (contention, swap, balloon, co-stop ...) a bare one-word table match ("메모리",
+        # "cpu") names the resource, not the metric: "esx08 메모리 경합 추이" matched "메모리" and answered memory *usage*
+        # (#1059, rule 1). A two-word phrase ("메모리 사용률 추이") and a bare word alone ("메모리 추이") keep their keys.
+        other = self._other_metric_said(low)
         for word in type(self)._STAT_KEY_KEYS:
-            if word in low or word.replace(" ", "") in low_ns:
+            if word in low or word.replace(" ", "") in low_ns or word in low_dot:
+                if other and " " not in word.strip():
+                    return None
+                # 낮은 쪽 낱말은 문장 전체가 낮은 쪽 꼴(_LOW_ONLY)일 때만 지표다. 아니면 이 낱말만 건너뛴다 -- 지표 없음으로
+                # 끝냈더니 다른 지표 낱말이 있는 22문이 main 의 지표를 잃었고(r3 R3-A), 지표로 내면 기본 내림차순이 붙어
+                # "vCLS 제외하고 CPU 적게 쓰는 VM 5개" 가 가장 많이 쓰는 다섯이었다(r2 N2). 아래의 다른 주어 검사보다 먼저다:
+                # 뒤에 두었더니 "CPU 적게 쓰는 VM 의 스냅샷 크기 top 5" 가 main 의 스냅샷 순위 대신 no_match 였다(r4 P3-1).
+                # A low-side word names the metric only in the whole-sentence low shape; otherwise this word alone is
+                # skipped: ending with no metric lost main's metric for 22 sentences, and naming one made "... CPU 적게
+                # 쓰는 VM 5개" the five using the most. Before the other-subject check below: after it, "CPU 적게 쓰는 VM
+                # 의 스냅샷 크기 top 5" lost main's snapshot ranking.
+                if "적게" in word and not self._says_low_only(low):
+                    continue
                 # "CPU 많이 쓰는 VM 알림" was no_metric on main; the CPU-heavy phrasing must not turn a
                 # question about something else into a CPU ranking (independent QA #54).
                 if word in self._CPU_HEAVY_WORDS and self._OTHER_SUBJECT.search(low):
@@ -1962,9 +2568,281 @@ class ToolService:
             return self._HOST_LATENCY
         # 지표를 말했는데 표에 없으면 종류 기본값(CPU)으로 바꾸지 않는다 -- "네트워크 사용량" 이 CPU 사용률
         # 순위로 나가 모델이 "죄송합니다, CPU 가 조회되었습니다" 라고 썼다(2026-10-19 A).
-        if self._UNMAPPED_METRIC.search(low):
+        if self._UNMAPPED_METRIC.search(low) or other:
+            return None
+        # 업타임도 표에 없는 지표다 -- "esx08 업타임 추이" 가 호스트 기본값인 CPU 사용률 추이로 답했다(#1179, 158 12-23). 곁에 다른 지표를
+        # 말했으면 그 지표의 문장이다: 낱말 목록(_UNMAPPED_METRIC)에 두었더니 "esx08 CPU 추이랑 업타임" 이 no_match 였다(#1192 QA U-1).
+        # Uptime is a metric the table lacks too: "esx08 업타임 추이" answered the host default, the CPU usage trend (#1179). With
+        # another metric said beside it the sentence is that metric's: as a word of _UNMAPPED_METRIC it made
+        # "esx08 CPU 추이랑 업타임" a no_match (#1192 QA U-1).
+        if uptime.trend_alone(low) is not None:
+            return None
+        # "esx08 net 추이"·"esx08 swap 추이": 모르는 지표를 말했는데 이름 속 "esx" 의 기본 지표(CPU 사용률)가 답이었다.
+        # A metric this table does not know was answered with CPU usage, the default of the "esx" in the name.
+        if self._unknown_metric_said(low):
             return None
         return self._stat_key_for_kind(low_ns)
+
+    # 표에 없는 CPU·메모리 지표 낱말(heatmap._NOT_DRAWN 과 같은 목록에서 표에 있는 ready·demand 를 뺀 것). 영어는 낱말 경계로 --
+    # 이름 속 낱말(swap-01)은 보지 않는다. 맨 "net" 도: "esx08 net usage 추이" 가 호스트 기본값 CPU 였다(A 리뷰 #1056 1번).
+    # CPU / memory metric words the table lacks (heatmap._NOT_DRAWN less ready and demand, which the table has). English on word
+    # boundaries so a word inside a name (swap-01) is not read. A bare "net" too: "esx08 net usage 추이" answered the host default.
+    # 한국어 낱말은 뒤가 한글이 아니거나 조사 하나일 때만 -- 한국어 이름("스왑테스트 VM")엔 낱말 경계가 없다(#1068 QA r1 P3-3). 외래어 표기
+    # (벌루닝·스와핑·컨텐션·코스탑)도 같은 낱말이다(P3-1, 점검표 꼴 5).
+    # A Korean word counts only when what follows is not Hangul, or is one particle: Korean names have no word boundary (QA r1
+    # P3-3). Transliterations (벌루닝, 스와핑, 컨텐션, 코스탑) are the same words (P3-1, checklist shape 5).
+    # 파생 접미(경합률·스왑율·압축량·스왑된)와 "인지·이란·이라·이랑·에서" 도 같은 낱말이다 -- 끝 경계가 이를 막아 "CPU 경합률 추이"·
+    # "스왑된 메모리 추이" 가 다시 사용률로 답했다(#1068 QA r2 P2). 접미 뒤에 조사 하나가 더 와도 된다("경합률은").
+    # Derivational suffixes (경합률, 스왑율, 압축량, 스왑된) and 인지·이란·이라·이랑·에서 are the same word: the end boundary blocked
+    # them and "CPU 경합률 추이" answered usage again (QA r2 P2). One particle may follow the suffix ("경합률은").
+    _KO_SUFFIX = r"(?:률|율|량|된|인지|이란|이라|이랑|에서)"
+    # 이름 속 낱말은 지표가 아니다 -- 영어 "swap-01" 처럼 "스왑-01 메모리 추이" 도 이름이다(뒤가 줄표·숫자·영문이면 받지 않는다, #1068 Codex·QA 2회차 2번).
+    # A word inside a name is no metric: like "swap-01", "스왑-01 메모리 추이" names an object (no hyphen, digit or letter may follow).
+    _KO_END = (r"(?:" + _KO_SUFFIX + r"?(?:은|는|이|가|을|를|도|만|과|와|랑|의|에|으로|로)?(?![가-힣a-z0-9_-]))")
+    _OTHER_WORD = (r"(?<![a-z0-9_.-])(?:contention|co-?stop|swap(?:ped|ping|in|out)?|balloon(?:ing|ed)?|entitlement|overhead|iowait|"
+                   r"compress(?:ion|ed)?|(?<![\w-])net)(?![a-z0-9_.-])"
+                   r"|(?<![a-z0-9_-])(?:경합|컨텐션|코스톱|코스탑|스왑(?:인|아웃)?|스와핑|벌룬|벌루닝|오버헤드|압축)" + _KO_END)
+    _OTHER_METRIC = re.compile(_OTHER_WORD, re.I)
+    # 물리친 낱말은 지표가 아니다 -- "(스왑 제외)", "경합 말고 사용률", "경합이 없는데 사용률 추이", "스왑 없는 VM 중", "without swap":
+    # 문장 어디에 있든 키를 지웠더니 맞던 답(메모리 순위·사용률 추이·CPU ready)이 리소스 목록·no_metric 이 됐다(#1068 QA r1 P1, 점검표 꼴 1).
+    # heatmap.not_drawn 의 "말고 뒤만 본다" 와 같은 뜻을 이 자리에서는 "물리친 낱말을 지운다" 로 쓴다.
+    # A turned-down word is no metric: "(스왑 제외)", "경합 말고 사용률", "경합이 없는데", "스왑 없는 VM 중", "without swap". Clearing
+    # the key wherever the word stood turned right answers (a memory ranking, a usage trend, CPU ready) into a resource list or
+    # no_metric (QA r1 P1, checklist shape 1). heatmap.not_drawn reads only after the turning-down word; here that word is removed.
+    # "없는·아닌" 은 뒤에 한글이 이어지지 않을 때만 물리침이다 -- "경합 없는지 추이"·"경합 아닌지"·"경합 아닌가요?" 는 경합이 있는지 **묻는** 말인데
+    # 끝 경계가 없어 물리침으로 읽혀 다시 사용률로 답했다(#1068 QA r2 P1; "없는데·아닌데" 는 따로 든다). "경합 없는 호스트 top 5" 는 그대로 물리침.
+    # "없는·아닌" count as turning down only when no Hangul follows: "경합 없는지 추이", "아닌지", "아닌가요?" ask whether there is
+    # contention, yet read as exclusion and answered usage again (QA r2 P1; "없는데·아닌데" are listed apart).
+    _OTHER_TURNED = re.compile(
+        r"(?:(?<![a-z])(?:without|not|except|excluding|besides|other than)\s+(?:the\s+)?)?(?:" + _OTHER_WORD + r")"
+        r"\s*(?:률|율|량)?(?:은|는|이|가|을|를|도|만|과|와|랑|이나)?\s*(?:말고|대신|아니라|아니고|아닌데|아닌(?![가-힣])|빼고|빼면|빼놓고|제외|"
+        r"없는데|없는(?![가-힣])|없이|없어도|없고|(?<![a-z])(?:excluded|excepted|aside))"
+        r"|(?<![a-z])(?:without|not|except|excluding|besides|other than)\s+(?:the\s+)?(?:" + _OTHER_WORD + r")", re.I)
+
+    # 그 낱말이 붙어 한 지표의 이름이 되는 자원, 또는 제 지표가 있는 낱말. / What the word joins to name one metric, or a metric of its own.
+    _METRIC_SUBJECT = re.compile(r"(?<![a-z0-9_.-])(?:cpu|processor|memory|mem|ram|disk|storage|datastore|network|gpu|latency|ready)(?![a-z0-9_.-])"
+                                 r"|씨피유|프로세서|메모리|(?<![가-힣])램(?![가-힣])|디스크|스토리지|데이터\s*스토어|네트워크|지피유|레이턴시|레디|지연", re.I)
+
+    # "CPU 와 스왑 높은 VM 5개": 이어 말한 자원과 새 지표에 정도·순위가 함께 걸린다 -- 둘 다 물은 지표다(#1188 QA P2-1). 추이는 여기 들지 않는다.
+    # A resource and one of these metrics joined, with one degree or rank over both: each is asked. A trend is not of this shape.
+    # Blanks meet only once between two metrics: "\s*(및)?\s*" backtracked for 12 s on a list of 22 and held the gateway (#1188 review).
+    _JOIN = r"(?:\s*(?:,|/|·|&|와|과|랑|이랑|하고|및|그리고|(?<![a-z])and(?![a-z])|(?:이|가)?\s*(?:높고|많고))\s*(?:(?:및|그리고)\s*)?|(?<=cpu)\s+(?=스왑|벌룬|swap|balloon))"
+    _JOINT_RES = r"(?<![a-z0-9_.-])(?:cpu|memory|mem|ram|disk|network|씨피유|메모리|램|디스크|네트워크)(?![a-z0-9_.-])(?:\s*(?:사용률|사용율|사용량|usage))?"
+    _JOINT_NEW = (r"(?<![a-z0-9_.-])(?:contention|co-?stop|swap|balloon(?:ing)?|overhead)(?![a-z0-9_.-])"
+                  r"|(?<![가-힣a-z0-9_-])(?:경합|컨텐션|코스톱|코스탑|스왑|스와핑|벌룬|벌루닝|오버헤드)(?:률|율|량)?")
+    _JOINT_ONE = r"(?:" + _JOINT_RES + r"|" + _JOINT_NEW + r")"
+    _JOINT = re.compile(r"(?P<list>" + _JOINT_ONE + r"(?:" + _JOIN + _JOINT_ONE + r")+)(?:\s*(?:사용률|사용율|사용량))?\s*(?:이|가|을|를)?\s*(?:가장|제일)?\s*"
+                        r"(?:많|높|낮|적은|적게|심한|상위|하위|(?<![a-z])top(?![a-z]))", re.I)
+
+    def _joint_metrics(self, low: str) -> List[str]:
+        """함께 물은 자원과 새 지표의 낱말들, 아니면 []. / The resources and new metrics asked together, or []."""
+        m = self._JOINT.search(low)
+        if not m or self._METRIC_SUBJECT.search(low, m.end()):
+            return []
+        words = [w.group(0) for w in re.finditer(self._JOINT_ONE, m.group("list"), re.I)]
+        kinds = {bool(re.fullmatch(self._JOINT_NEW, w, re.I)) for w in words}
+        return words if len(kinds) == 2 else []
+
+    def _contention_beside(self, low: str) -> bool:
+        """"CPU 경합과 메모리 높은 VM": 두 열로 읽으면 경합 앞의 "CPU" 를 버리고 메모리 경합을 답했다(#1188 QA) -- 자원(메모리)의 답이고 경합은 곁에 말한 것이다.
+        Read as two columns, the CPU before the contention was lost and memory contention answered: the resource's answer, the contention aside."""
+        m = self._JOINT.search(low)
+        if (m and self._joint_metrics(low) and re.match(r"경합|컨텐션|contention", m.group("list"))
+                and re.search(r"(?:" + self._JOINT_RES + r")\s*의?\s*$", low[:m.start()])):
+            return True
+        # "메모리 높고 CPU 경합 높은 VM": the memory with its own degree is its usage, not its contention.
+        return bool(re.search(r"(?:" + self._JOINT_RES + r")\s*(?:이|가|도)?\s*(?:높고|많고|많이\s*쓰고)[\s,]*(?:그리고\s*)?(?:" + self._JOINT_RES + r")\s*의?\s*(?:경합|컨텐션|contention)", low))
+
+    def _joint_items(self, words: Sequence[str], attrs, vocab) -> Tuple[list, Optional[str]]:
+        """낱말마다 카탈로그의 항목 하나씩과, 찾지 못한 낱말. / One catalog item per word, and the words with none."""
+        items, lost = [], []
+        for word in words:
+            resource = re.fullmatch(self._JOINT_RES, word, re.I)
+            text = word if not resource or re.search(r"사용|usage", word) else word + (" 사용률" if re.match(r"cpu|mem|ram|씨|메|램", word) else " 사용량")
+            got, missing = catalog.match(attrs, catalog.query_groups(text, vocab))
+            if got and not missing:
+                items += [a for a in got[:1] if a not in items]
+            else:
+                lost.append(word)
+        return items, "·".join(lost) or None
+
+    def _other_metric_words(self, low: str) -> Tuple[list, list]:
+        """표에 없는 지표 낱말을 (지표로 말한 것, 곁에 말한 것)으로. 이 판정은 여기 하나다(#1188 QA P2-2).
+
+        자원에 바로 붙으면 한 지표의 이름이고("메모리 경합", "스왑된 메모리"), 자원이 따로 있으면 까닭이나 덧붙임이다("스왑 때문에 메모리 높은
+        VM 5개") -- 자원의 답을 그대로 내고 이 낱말은 "이 답에 없음" 으로 적는다. 자원이 없으면 그 낱말이 지표다.
+        Words for metrics the table lacks, as (the metric asked, said beside one); the only place this is decided. Right beside a
+        resource the two name one metric. With the resource apart the word is a reason or an addition: the resource's answer stays
+        and the word is said to be left out. With no resource the word is the metric."""
+        words = self._other_metric_matches(low)
+        subjects = [m.span() for m in self._METRIC_SUBJECT.finditer(low)]
+        if self._contention_beside(low):
+            return [], words
+        if not words or not subjects or self._joint_metrics(low):
+            return words, []
+
+        def joined(m: re.Match) -> bool:
+            if m.group(0) == "net":
+                return False                    # 네트워크의 줄임말, 자원이다: "cpu net 추이" 는 두 자원 / a resource itself
+            word = re.sub(r"(?:은|는|이|가|을|를|도|만|과|와|랑)$", "", m.group(0))
+            degree = r"\s*(?:사용\s*[률율량])?\s*(?:이|가|을|를)?\s*(?:많|높|심한|심하|낮|적은|적게|큰(?![가-힣])|상위|하위)"
+            if re.match(degree, low[m.end():]) and not any(re.match(degree, low[end:]) or start > m.start() and not re.match(r"\s*(?:이|가)?\s*(?:부족|모자|때문)", low[end:])
+                                                           for start, end in subjects):
+                return True                     # "메모리 부족으로 스왑 많은 VM 5개" ranks by the swap; "스왑이 많은 VM 메모리 추이" asks for memory
+            return any(low[end:m.start()].strip() in ("", "의") and end <= m.start()
+                       or word == m.group(0) and m.end() <= start and not low[m.end():start].strip()
+                       and re.match(r"cpu|mem|ram|메모리|램|씨피유", low[start:]) for start, end in subjects)
+        return (words, []) if any(joined(m) for m in words) else ([], words)
+
+    def _other_metric_said(self, low: str):
+        """문장이 표에 없는 지표 낱말을 **지표로** 말했는가(물리친 것·곁에 말한 것은 빼고). / The non-table metric word said as the metric."""
+        return next(iter(self._other_metric_words(low)[0]), None)
+
+    def asks_new_metric(self, request: str, metric: str) -> Optional[str]:
+        """문장이나 metric 칸이 표에 없는 지표("swap", "메모리 경합")를 말하면 ops_query 에 물을 문장, 아니면 None. 모델은 "VM 스왑 추이" 를 이름 없이
+        ops_get_metric(metric="swap") 으로 부르는데, 칸이 모르는 지표로 걸려 no_metric 이었고 모델은 메모리 사용률로 대신 답했다(159 12-24).
+        문장이 그런 지표를 말했으면 칸이 무엇이든 문장 그대로, 아니면 칸을 붙인다.
+        The sentence to put to ops_query when it or the metric field names one of these metrics, else None. The model calls ops_get_metric with
+        metric="swap" and no name; the field stopped as an unknown metric and the model answered with memory usage instead."""
+        text, field = (request or "").strip(), (metric or "").strip()
+        low = text.lower()
+        if not text or not field:
+            return None
+        said = self._other_metric_matches(low)
+        if said and not (all(m.group(0) == "net" for m in said) and not self._other_metric_matches(field.lower())):
+            return text                                           # "esx08 net" + "network usage": that field says it better
+        if said or "|" in field or not self._other_metric_matches(field.lower()):
+            return None
+        if self._turned_down(low):
+            return text                                           # "… 스왑 말고" + swap
+        # 문장이 다른 자원의 지표를 말하면 문장이다("CPU 높은 VM 5개" + 메모리 경합). / The sentence, when it speaks of another resource.
+        its, fields = ({m.group(0) for m in self._METRIC_SUBJECT.finditer(t)} for t in (low, field.lower()))
+        return text if its and fields and not its & fields and len(its | fields) > 1 and not self._same_resource(its, fields) else f"{text} {field}"
+
+    def _turned_down(self, low: str) -> bool:
+        return any(m.group(0).strip() and not self._OTHER_METRIC.fullmatch(m.group(0).strip()) for m in self._OTHER_TURNED.finditer(low))
+
+    def follows_the_field(self, request: str, metric: str) -> bool:
+        """문장이 다른 자원과 함께 말한 새 지표가 칸에도 왔는가("esx08 메모리, 스왑 추이" + swap) -- 칸을 따른다. 물리쳤거나("스왑 말고") 다른 자원의 순위
+        ("스왑 때문에 메모리 높은 VM 5개")·문턱·알림을 물었으면 문장이다.
+        Whether a field naming one of these metrics is followed beside another resource. Not when the sentence turns it down, or asks
+        the other resource's ranking or threshold, or alerts."""
+        low = (request or "").lower()
+        fields = {m.group(0) for m in self._other_metric_matches((metric or "").lower())} - {"net"}          # net is the network, a resource itself
+        return ("|" not in (metric or "") and bool(fields) and not self._turned_down(low) and not self._usage_listed(request)
+                and not self.ranks_or_filters(request) and self._detect_alert_query(request) is None)
+
+    @staticmethod
+    def _same_resource(one: Set[str], other: Set[str]) -> bool:
+        names = (r"cpu|processor|씨피유|프로세서|ready|레디", r"mem|ram|메모리|램", r"net|네트워크", r"gpu|지피유", r"disk|storage|datastore|디스크|스토리지|데이터|지연|latency|레이턴시")
+        return any(any(re.match(rx, w, re.I) for w in one) and any(re.match(rx, w, re.I) for w in other) for rx in names)
+
+    _NOT_RANKED = "이름 순의 전체 값이며 순위·조건으로 거르지 않았습니다(in name order, not ranked or filtered)."
+    def _order_column(self, request: str, picked) -> Optional[Dict[str, Any]]:
+        """표를 줄 세울 열: 이 지표들(스왑·경합·벌룬 …)의 열이고, 둘이면 문장이 먼저 말한 것. 없으면 None.
+        The column a table is ordered by: one of these metrics, the first said of two; None when the table has none."""
+        low, found = (request or "").lower(), []
+        for i, a in enumerate(picked):
+            item = f"{a['key']} {a['name']}".lower()
+            said = [m.start() for word, key in self._ASIDE_KEYS if re.search(key, item) for m in [re.search(word, low)] if m]
+            if a["type"] == "stat" and any(re.search(key, item) for _, key in self._ASIDE_KEYS):
+                own = re.search(r"cpu|씨피유|프로세서|processor" if a["key"].startswith("cpu") else r"메모리|mem|(?<![가-힣])램|(?<![a-z])ram", low)
+                found.append((min(said, default=len(low)), own.start() if own else len(low), i))
+        return picked[min(found)[2]] if found else None
+
+    _PART_ONLY = "상위·하위를 여기서 고를 수 없습니다(part only, no top or bottom from it)."
+    _NOT_RANKED_ELSE = "이름 순이며 그 밖의 순위·조건은 적용하지 않았습니다(in name order, not otherwise ranked or filtered)."
+
+    def ranks_or_filters(self, request: str) -> bool:
+        """순위·높은 쪽·문턱을 묻는가. "co-stop" 속의 "top" 은 순위가 아니다. / A ranking or a threshold; the "top" in "co-stop" is none."""
+        return (self._detect_top_n(self._OTHER_METRIC.sub(" ", request)) is not None or self._asks_high_usage(request)
+                or self._detect_threshold(request) is not None)
+
+    def _without_aside(self, request: str, keep: Sequence[str] = ()) -> str:
+        """곁에 말한 지표 낱말을 뺀 문장(keep 은 두고). / The sentence without the metric words said beside its metric, but for `keep`."""
+        text = request or ""
+        low = text.lower()
+        if len(low) != len(text):
+            return text
+        for m in reversed([w for w in self._other_metric_words(low)[1] if w.group(0) not in keep]):
+            text = text[:m.start()] + " " + text[m.end():]
+        return text
+
+    def _without_own_name(self, request: str, name: str) -> str:
+        """name 칸의 이름을 문장에서 뺀 것 -- 그 이름에 지표 낱말이 들었을 때만. 이름은 name 이 이미 말하고, 문장에 남은 "스왑"(백업스왑)·"cpu ready"
+        (cpu-ready-01)·statKey 꼴("db|prod")을 지표를 읽는 자리마다 가리다가 네 번 놓쳤다(#1188). 그래서 들어오는 곳(query, ops_get_metric)에서 한 번 뺀다.
+        빼면 남는 말이 없거나 그 이름을 물리친 문장("백업스왑 말고 …")은 그대로.
+        The sentence without the object's own name, only when that name holds a metric word. `name` says it already, and blanking it at
+        each place that reads a metric missed one four times. Kept when nothing else is left, or when the sentence turns the name down."""
+        given = " ".join(re.sub(r"[\"'“”‘’`]", " ", name or "").split())
+        plain = re.sub(r"[-_.|]", " ", given.lower())
+        words = {w for phrase in self._STAT_KEYS for w in phrase.split() if len(w) > 1} - {"vm", "of", "number"} | set(catalog.SYNONYMS) | set(catalog.FORMS) | set(catalog.ABBREV)
+        if not given or not ("|" in given or any(w in re.split(r"[\s\d]+", plain) if w.isascii() else w in plain for w in words)
+                             or re.search(r"swap|balloon|contention|iowait|bios|co.?stop|compress", plain)):
+            return request
+        short = given.split(".")[0]
+        for said in dict.fromkeys((given, short)):
+            if not said:
+                continue                            # name=".swap-01" has nothing before the dot
+            if said != given and said.lower().split()[-1] in words:
+                continue                            # name="cpu.usage.lab": the "CPU" of "CPU 추이" is the metric, not the name's first part
+            body = r"\s+".join(re.escape(part) for part in said.split())
+            rest = re.sub(rf"(?<![A-Za-z0-9가-힣_.\-|]){body}(?:\.[A-Za-z][A-Za-z0-9.-]*)?(?![A-Za-z0-9_\-|])(?!\s*(?:말고|빼고|제외|없이|이외|아닌))(?:(?:의|은|는|이|가|을|를|도)(?![가-힣]))?",
+                          " ", request or "", flags=re.I)
+            if rest != request and re.search(r"[A-Za-z0-9가-힣]", rest):
+                # "메모리"·"esx08 CPU" 처럼 지표 낱말로 끝나는 칸은 이름이 아닐 수 있다: 그것이 문장의 유일한 지표면 둔다.
+                # A field ending in a metric word ("메모리", "esx08 CPU") may be no name: kept when it is the sentence's only metric.
+                alone = given.lower().split()[-1] in words
+                if alone and not self._METRIC_SUBJECT.search(rest) and not self._OTHER_METRIC.search(rest):
+                    return request
+                return " ".join(rest.split())
+        return request
+
+    def _other_metric_matches(self, low: str) -> list:
+        """물리친 것을 뺀 그 낱말들. / Those words, the turned-down ones left out."""
+        turned = [m for m in self._OTHER_TURNED.finditer(low)
+                  if m.group(0).strip() and not self._OTHER_METRIC.fullmatch(m.group(0).strip())]
+        kept = low
+        for m in turned:
+            kept = kept[:m.start()] + " " * (m.end() - m.start()) + kept[m.end():]
+        return list(self._OTHER_METRIC.finditer(kept))
+
+    _COUNTER_SEP = re.compile(r"(?<=[a-z])[._](?=[a-z])")
+    # 카운터 낱말의 경계는 공백이 아니라 영문·숫자·점·밑줄·줄표다: 공백으로 자르면 "mem_usage를"·"(mem_usage)" 의 조사·괄호까지 한 낱말이 된다.
+    # A counter word ends at anything but a letter, digit, dot, underscore or hyphen: cut at spaces, "mem_usage를" and "(mem_usage)"
+    # kept their particle and brackets and matched nothing.
+    _COUNTER_WORD = re.compile(r"(?<![a-z0-9._-])[a-z]+(?:[._][a-z]+)+(?![a-z0-9_-]|\.[a-z0-9])")
+
+    def _counter_spaced(self, low: str) -> str:
+        """낱말 전체가 표의 카운터 이름인 것만 점·밑줄을 띄운 문장. 지표를 고르는 곳과 metric 칸이 아는 지표인지 보는 곳이 함께 쓴다 -- 칸은 일부만
+        맞아도 지나가고 지표는 전체로 보던 때 metric="mem_usage_pct" 가 검사를 지나 기본값 CPU 로 답했다(#1068 QA r5 1번).
+        The sentence with only whole counter names of the table spaced out. The key lookup and the metric-field check share it:
+        with the field passing on a part and the key needing the whole, metric="mem_usage_pct" passed and got the default, CPU."""
+        def spaced(m: re.Match) -> str:
+            words = self._COUNTER_SEP.sub(" ", m.group(0))
+            return words if words in self._STAT_KEYS or words.removesuffix(" average") in self._STAT_KEYS else m.group(0)
+        return self._COUNTER_WORD.sub(spaced, low)
+
+    # 거절 목록이다: 우리가 아는 "다른 지표" 낱말이 추이·사용률 바로 앞에 있을 때만 기본 지표를 막는다. 아는 말이 아니면 막는 쪽으로 두었더니
+    # "cpu percent trend"·"CPU/Memory 추이"·"recent trend" 까지 답을 잃었다(QA 12-23). 자원 낱말이 있는 문장은 그 자원의 질문이라 막지 않되,
+    # 둘이 붙어 한 지표의 이름이면("CPU contention", "memory balloon") 막는다.
+    # A deny-list: only a word known to be another metric, right before the trend or usage word, stops the default. Stopping every
+    # unknown word lost "cpu percent trend", "CPU/Memory 추이" and "recent trend". A sentence naming a resource asks about that
+    # resource, unless the two words together are one metric's name.
+    _OTHER_METRIC_TREND = re.compile(
+        r"(?<![a-z0-9_.\-가-힣])(?:(?:net|nics?|swap(?:ped|ping)?|balloon(?:ed|ing)?|fans?|contention|queue|svmotion|health|rx|tx|io)"
+        r"\s*(?:usage|utili[sz]ation|사용\s?(?:률|율|량))?\s*(?:추이|추세|변화|trend)"
+        r"|(?:스왑|벌룬|벌루닝|팬)(?![가-힣]))", re.I)
+    _RESOURCE_SAID = re.compile(r"(?<![a-z0-9_])(?:cpu|processor|memory|mem|ram|disk|storage|network)(?![a-z0-9_])|씨피유|프로세서|메모리|(?<![가-힣])램|디스크|스토리지|네트워크", re.I)
+
+    def _unknown_metric_said(self, low: str) -> bool:
+        m = self._OTHER_METRIC_TREND.search(low)
+        if not m:
+            return False
+        said = [r.end() for r in self._RESOURCE_SAID.finditer(low)]
+        if said and re.match(r"net(?![a-z])", m.group(0)):
+            return False                        # 다른 자원 곁의 net 은 두 번째 자원이다 / beside another resource, a second resource
+        return not said or any(end <= m.start() and not low[end:m.start()].strip() for end in said)
 
     _LATENCY_TREND = re.compile(r"지연\s*(?:추이|추세)")
     _BEFORE_LATENCY_OK = re.compile(
@@ -2076,6 +2954,203 @@ class ToolService:
     _HIGH_USAGE = re.compile(
         r"(?:사용률|사용량|부하|usage|cpu|메모리|memory)\s*(?:이|가|을|를)?\s*(?:높은|많은)(?!\s*시간)(?![지가데편])"
         r"|많이\s*(?:쓰|사용|먹|잡아먹|차지)")
+    # 낮은 쪽도 순위다(오름차순) -- "CPU 사용률 낮은 VM 5개" 는 no_match, "CPU 적게 쓰는 VM 5개" 는 카탈로그 덤프였다(#943 1번).
+    # **문장 전체가 이 꼴일 때만** 받는다. 낮은 쪽 낱말을 찾고 반대 낱말(높은·말고·제외…)을 막는 목록으로 세 회차를 했고
+    # 매번 샜다: "낮은 VM 말고 높은 VM 3개" 가 하위(r1), "vCLS 제외하고 CPU 적게 쓰는 VM 5개" 가 상위(r2),
+    # "CPU 적게 쓰는 VM 은 봤으니 이제 CPU 사용률 상위 5개 VM" 이 하위(r3 R3-B, 21문). 이 꼴이 아닌 문장은 main 그대로다.
+    # 맨 "메모리 적은 VM" 은 구성 메모리일 수 있어 받지 않는다(사용률·사용량을 말해야 한다, r1 P2-2).
+    # The low side is a ranking as well, ascending -- taken only when the whole sentence is this shape. Three rounds of
+    # finding a low word and blocking the opposite words leaked each time; any other sentence is left as main reads it.
+    # 영어 "memory" 는 받지 않는다 -- 지표 낱말 표에 "memory 사용률" 이 없어 "Memory 사용률이 낮은 클러스터" 가 main 의 메모리
+    # 표 대신 CPU 하위였다(r4 P1-1). "순위 알려줘" 처럼 목록·순위 뒤에 묻는 말이 더 와도 같은 문장이다(r4 P3-2).
+    # English "memory" is not taken: the metric table has no "memory 사용률", so "Memory 사용률이 낮은 클러스터" was the
+    # bottom by CPU where main had the memory table. A list/rank word may be followed by the asking word.
+    # #956 O-58: 같은 순위를 다르게 말한 꼴이 꼴 밖이라 카탈로그의 이름·상태 목록이나 되묻기였다 -- "메모리 적게 쓰는 VM 5개"(적게 쓰는
+    # 꼴이 CPU 뿐), "CPU 사용율 낮은 VM 5개"(흔한 표기), "CPU 사용률은 낮은 VM 5개"(조사 은·는), "CPU 사용률 낮은 5개 VM"(개수가 종류
+    # 앞). 낱말을 덧대지 않고 꼴의 칸(지표·표기·조사·개수 자리)을 넓혔다; 문장 전체가 이 꼴이어야 하는 것과 종류 뒤 꼬리(#966 r3 에서
+    # 닫음 -- "5개 있어?"·" 가" 는 꼬리 밖, 때 머리는 되묻기)는 그대로다.
+    # #956 O-58: the same ranking said another way fell outside the shape and got the catalogue's name/state list or the
+    # ask-back -- memory with "적게 쓰는", the common spelling "사용율", the particle 은·는 and the count before the kind.
+    # The slots widened; the whole-sentence rule and the tail after the kind (closed in #966 r3) are unchanged.
+    # 관리자 결정 12-22(#956 O-58 남은 두 꼴): 꼴의 칸 셋을 넓혔다 -- 여전히 문장 전체가 이 꼴이어야 하고, 칸마다 닫힌 목록이다.
+    # (1) 때 머리(_LOW_WHEN): "어제 CPU 사용률 낮은 VM 5개" 는 #963 부터 되묻기였다. 높은 쪽 과거형("어제 CPU 많이 쓴 VM")이 가는
+    #     순위 경로가 이미 그 구간(_parse_time_range -- "어제" 는 KST 0~24시)의 평균으로 줄을 세우고 머리줄에 구간을 적으므로, 낮은
+    #     쪽도 같은 경로에 오름차순으로 보낸다. 머리는 _parse_time_range 가 읽는 낱말만 -- 읽지 못하는 머리를 받으면 구간을 말없이
+    #     버리고 현재값으로 답한다. 클러스터 머리("ks-mgmt-cl01 에서 …")는 그대로 되묻기.
+    # (2) 과거형·맨 CPU: "낮았던/적었던/썼던/사용했던", "CPU 낮은 VM"(사용률 없이). 맨 "메모리 낮은/적은" 은 받지 않는다 -- 구성
+    #     메모리일 수 있다(r1 P2-2). 지표 낱말 표(_STAT_KEYS)는 건드리지 않고 query() 가 이 꼴의 문장만 지금 꼴로 고쳐 읽는다(_low_canonical).
+    # (3) 예/아니오 꼬리(ask): "CPU 낮은 VM 5개 있어?" 는 #966 r3 에서 꼬리 밖으로 닫았던 것이다. 순위를 보이고 첫 줄이 물음에
+    #     답한다(_topn_query 의 _exists_line). 꼬리는 "있(어·나·니·냐·습니까·을까·는지)" 하나뿐 -- 값·상태를 묻는 다른 꼬리는 그대로 닫힘.
+    # Manager decision 12-22 (#956 O-58, the two shapes left): three slots widened, each a closed list, and the whole sentence
+    # must still be the shape. (1) A period head: the high-side past ("어제 CPU 많이 쓴 VM") already ranks by that window's
+    # average with the window on the head line; the low side now takes the same route, ascending. Only heads
+    # _parse_time_range reads -- an unread head would drop the window silently and rank current values. (2) Past forms and a
+    # bare "CPU 낮은" (a bare memory word stays out: it may be configured memory); query() re-reads these in the present
+    # form (_low_canonical) instead of adding words to _STAT_KEYS. (3) A yes/no tail: the ranking is shown and its first
+    # line answers the question (_exists_line).
+    _LOW_WHEN = (r"(?:(?:어제|오늘|그제|그저께)(?:\s*하루)?(?:\s*(?:오전|오후))?"
+                 r"|(?:지난|최근)\s*\d+\s*(?:시간|일|주일?|개월|달)|지난\s*주|이번\s*주|지난\s*달|이번\s*달|지난\s*한\s*달)"
+                 r"(?:\s*(?:동안|간))?(?:\s*(?:에는|에|엔|은|는))?\s*")
+    _LOW_ONLY = re.compile(
+        r"\s*(?P<when>" + _LOW_WHEN + r")?"
+        r"(?:(?:vm|호스트|클러스터)\s*중(?:에서?)?\s*)?(?:(?:(?P<said>cpu|메모리)\s*)?(?:사용률|사용율|사용량)\s*(?:이|가|은|는)?\s*"
+        r"(?:낮은|적은|낮았던|적었던)"
+        r"|(?P<little>cpu|메모리)\s*(?:(?:를|을)\s*)?적게\s*(?:쓰는|쓴|썼던|사용하는|사용한|사용했던)"
+        r"|(?P<bare>cpu)\s*(?:이|가)?\s*(?:낮은|낮았던))"
+        r"\s*(?P<n1>\d+\s*(?:개|대)\s*)?"
+        r"(?:vm|가상\s*머신|호스트|host|클러스터|cluster|거|것)(?:\s*(?:top|상위))?(?P<n2>\s*\d+\s*(?:개|대)?)?\s*(?:만|은|는|을|를)?"
+        r"\s*(?:목록|순위)?\s*(?:(?:좀\s*)?(?:보여\s*줘|알려\s*줘)|뭐야"
+        r"|(?P<ask>(?:(?:이|가)\s*)?있(?:어요?|나요?|니|냐|습니까|을까요?|는지)))?[\s?.!]*"
+        r"(?:(?P<arg>cpu|memory|mem|메모리)(?:\s*(?:usage|사용률|사용량))?[\s?.!]*)?")
+
+    def _says_low_only(self, request: str) -> bool:
+        # 공백은 하나로 줄여서 본다 -- 꼬리의 \s* 가 여럿이라 꼴로 시작하고 긴 공백 뒤에 꼴 밖 글자가 오는 문장(공백 300칸)에서
+        # 실패 판정이 30초 걸렸고, 그동안 한 프로세스의 모든 제품이 멈춘다(#952 r7 P3-1).
+        # Runs of white space are folded first: with several \s* in the tail, a sentence of this shape followed by 300
+        # blanks and one more word took 30 seconds to fail, and the one process serves every product meanwhile.
+        m = self._LOW_ONLY.fullmatch(re.sub(r"\s+", " ", asked_shapes.counts_in_digits(request).lower()))
+        if not m:
+            return False
+        # 붙은 metric 인자가 문장의 지표와 다르면("CPU 사용률 낮은 VM 5개" + metric="memory") 어느 지표인지 읽지 않는다.
+        # An appended `metric` that names another metric than the sentence leaves the sentence unread.
+        said = "cpu" if (m.group("said") or m.group("little") or "cpu") == "cpu" else "mem"
+        arg = m.group("arg")
+        # A bare "CPU 낮은" names its metric as much as "CPU 사용률 낮은" does: an appended memory argument disagrees.
+        named = m.group("said") or m.group("bare")
+        return arg is None or (named is None and "적게" not in request) or (arg == "cpu") == (said == "cpu")
+
+    # 이 꼴의 과거형·맨 CPU 를 지금 꼴로(위 (2)). 문장 전체가 꼴일 때만이고, 꼴 안에는 이름이 없어 소문자로 바꿔도 잃는 것이 없다.
+    # The past forms and the bare CPU of this shape in the present form ((2) above) -- only for a whole-sentence match, which
+    # holds no names, so lower case loses nothing.
+    _LOW_PRESENT = ((re.compile(r"(?<![a-z0-9_-])cpu\s*(?:이|가)?\s*낮(?:은|았던)"), "cpu 사용률 낮은"),
+                    (re.compile(r"낮았던"), "낮은"), (re.compile(r"적었던"), "적은"),
+                    (re.compile(r"썼던"), "쓴"), (re.compile(r"사용했던"), "사용한"))
+
+    def _low_canonical(self, request: str) -> str:
+        folded = re.sub(r"\s+", " ", (request or "").lower())
+        m = self._LOW_ONLY.fullmatch(folded)
+        if not m or not self._says_low_only(request) or not (m.group("bare") or re.search(r"낮았던|적었던|썼던|사용했던", folded)):
+            return request
+        out = folded
+        for pat, to in self._LOW_PRESENT:
+            out = pat.sub(to, out)
+        return out if self._says_low_only(out) else request
+
+    # 맨 "CPU" 로 말한 순위(#956 O-73): "CPU 가장 낮은 VM 5개"·"클러스터에서 CPU 하위 5개 VM"·"CPU 높은 VM 5개" 는 맨 cpu 가 지표 구절이 아니라
+    # 순위로 가지 않고 카탈로그의 줄 세우지 않은 표(머리가 클러스터면 클러스터 자신의 값)가 답이었다 -- 되묻기가 권하는 말이 바로 이 꼴이다.
+    # 지표 낱말 표에 맨 cpu 를 넣으면 다른 지표를 이기므로(#952 r5·r6) 문장 전체가 이 꼴일 때만 "CPU 사용률" 로 고쳐 읽는다. "많은·적은" 은
+    # vCPU 수일 수 있어 받지 않는다. 이름 뒤의 "CPU 사용률 낮은 VM 5개"(O-58)는 "가장 낮은" 으로 -- "클러스터에서" 가 붙어도 같다: "높은" 은 그
+    # 클러스터의 순위인데 "낮은" 만 되묻기(#963)였다. 그 이름 하나로 좁히지 못하면 되묻기 그대로.
+    # A ranking said with a bare "CPU" (#956 O-73): no metric phrase was read, so the catalogue's unordered table (or, under a
+    # cluster head, the cluster's own value) answered the very wording our ask-back recommends. A bare cpu in the metric table
+    # would beat other metrics (#952 r5·r6), so only a whole sentence of this shape is re-read. "많은/적은" may count vCPUs and
+    # stay out. "<name> CPU 사용률 낮은 VM 5개" (O-58) reads as "가장 낮은", with "클러스터에서" too: the high side ranks that cluster
+    # while the low side was asked back (#963). Asked back still when the name does not narrow to one cluster or host.
+    _RANK_NAME = r"(?=[a-z0-9._-]*[0-9._-])[a-z][a-z0-9._-]*[a-z0-9]"
+    _RANK_KIND = r"(?:vm|가상 ?머신|호스트|host|클러스터|cluster)"
+    _RANK_TAIL = (r"(?: ?(?:top|상위) ?\d+ ?(?:개|대)?| ?\d+ ?(?:개|대))? ?(?:만|은|는|을|를)? ?(?:목록|순위)? ?(?:(?:좀 ?)?(?:보여|알려) ?(?:줘|주세요)|뭐야)?[ ?.!]*"
+                  r"(?:cpu(?: ?(?:usage|사용률|사용량))?[ ?.!]*)?")
+    _BARE_CPU_RANK = re.compile(
+        r" ?(?:(?:지금|현재) )?(?:" + _LOW_WHEN + r")?(?:(?:" + _RANK_NAME + r"(?P<said> ?(?:클러스터|호스트))?|(?P<any>클러스터|호스트)) ?(?:안에서|내에서|에서|의) ?|(?P<name>" + _RANK_NAME + r") )?"
+        r"(?:" + _LOW_WHEN + r")?(?:" + _RANK_KIND + r" ?(?:중에서|중에|중)? ?)?"
+        r"(?:(?P<cpu>cpu)(?! ?사용)|(?:cpu|메모리) ?(?:사용률|사용율|사용량))(?: ?(?:이|가|은|는))? ?(?:(?:(?:가장|제일) ?(?:높은|낮은)|(?P<high>높은))(?: ?\d+ ?(?:개|대))?|(?:상위|하위) ?\d+ ?(?:개|대)?) ?"
+        r"(?P<kind>" + _RANK_KIND + r")" + _RANK_TAIL, re.I)
+    _NAMED_LOW = re.compile(
+        r" ?(?:" + _LOW_WHEN + r")?(?P<name>" + _RANK_NAME + r")(?:(?P<said> ?(?:클러스터|호스트))? ?(?P<inside>안에서|내에서|에서) ?| )(?:" + _LOW_WHEN + r")?"
+        r"(?:(?P<bare>cpu)|(?:cpu|메모리) ?(?:사용률|사용율|사용량)) ?(?:이|가|은|는)? ?(?P<low>낮은)(?: ?\d+ ?(?:개|대))? ?"
+        r"(?P<kind>" + _RANK_KIND + r")" + _RANK_TAIL, re.I)
+
+    async def _rank_canonical(self, request: str, name: str = "") -> str:
+        """맨 CPU 순위 문장을 지표를 말한 꼴로, 아니면 그대로. 조사 없이 앞에 선 이름은 클러스터·호스트로 확인될 때만 범위다 -- VM 이름을
+        말없이 버리고 전체를 줄 세우지 않게.
+        A bare-CPU ranking with its metric named, or as it was. A name standing first with no particle is a scope only when it
+        resolves to a cluster or host, so that a VM's name is not dropped and everything ranked."""
+        request = self._low_canonical(request)
+        folded = re.sub(r"\s+", " ", request or "")
+        if len(folded) > 200:
+            return request
+        cut = scope.exclusion_end(folded)
+        if cut:
+            # "esx08 빼고 CPU 상위 5개 호스트": 제외 뒤가 이 꼴이면 순위의 거절을 받게 한다. / What follows the exclusion is read, so the ranking refuses it.
+            tail = folded[cut:].strip()
+            read = await self._rank_canonical(tail, name or "-") if tail else tail
+            return f"{folded[:cut]} {read}" if read != tail else request
+        if (name or "").strip() and self._says_low_only(folded) and self._low_exists_asked(folded) is None:
+            return folded.replace("낮은", "가장 낮은", 1)       # with a cluster as `name`, the ranking wants a rank word (ranking_in_named)
+        m = self._BARE_CPU_RANK.fullmatch(folded)
+        low = None if m else self._NAMED_LOW.fullmatch(folded)
+        head = (m or low).group("name") if (m or low) else None
+        if head:
+            hit = await scope.find_all(self, [head])
+            if not hit["found"] and not hit["ambiguous"]:
+                return request
+        if m:
+            if m.group("high"):         # the ranking of a named cluster's VMs wants a rank word (scope.ranking_in_named)
+                folded = folded[:m.start("high")] + "가장 " + folded[m.start("high"):]
+            if m.group("cpu"):
+                folded = folded[:m.start("cpu")] + "CPU 사용률" + folded[m.end("cpu"):]
+            if re.match(r"vm|가상", m.group("kind"), re.I):
+                # "클러스터에서 … VM" 의 클러스터는 물은 종류가 아닌데 종류로 읽혀 클러스터를 줄 세웠고, name 칸이 있으면 하위를 물은 문장이
+                # 상위 표였다(_usage_pct_query). 이름이 앞에 있으면 종류 낱말만, 없으면 "클러스터에서" 를 통째로 뗀다.
+                # The cluster in "클러스터에서 … VM" is not the kind asked, yet it was read as one: clusters were ranked, and with the
+                # name argument the bottom came out as the top (_usage_pct_query). After a name only the kind word goes; with no name
+                # the whole "클러스터에서".
+                if m.group("said"):
+                    folded = folded[:m.start("said")] + folded[m.end("said"):]
+                elif m.group("any"):
+                    folded = folded[:m.start("any")] + re.sub(r"^ ?(?:안에서|내에서|에서|의) ?", "", folded[m.end("any"):])
+            return folded
+        if low:
+            if low.group("inside"):
+                kind = low.group("kind").lower()
+                wide = len(hit["found"]) == 1 and hit["found"][0]["what"] == "ClusterComputeResource"
+                if (low.group("bare") or hit["ambiguous"] or hit["partial"] or not hit["found"]
+                        or not (re.match(r"vm|가상", kind) or wide and re.match(r"호스트|host", kind))):
+                    return request
+            text = folded[:low.start("low")] + "가장 낮은" + folded[low.end("low"):]
+            if low.group("bare"):
+                return text[:low.end("bare")] + " 사용률" + text[low.end("bare"):]
+            # The kind word goes, as above: with the name argument it was read as the kind asked.
+            return text[:low.start("said")] + text[low.end("said"):] if low.group("said") else text
+        return request
+
+    def _low_exists_asked(self, request: str) -> Optional[Tuple[str, bool]]:
+        """(예/아니오 꼬리를 뗀 문장, 개수를 말했는가), 또는 그 꼴이 아니면 None. 개수 값은 순위가 읽은 것(_ranking_count)을 쓴다
+        -- 여기서는 꼴의 개수 칸이 찼는지만 본다(때 머리의 "3개월" 은 그 칸이 아니다, #1151 QA F3).
+        (The sentence without its yes/no tail, whether a count was said), or None. The count itself is the ranking's
+        (_ranking_count); only whether the shape's count slot holds one is read here -- "지난 3개월" is the period's."""
+        folded = re.sub(r"\s+", " ", (request or "").lower())
+        m = self._LOW_ONLY.fullmatch(folded)
+        if not m or not m.group("ask") or not self._says_low_only(request):
+            return None
+        return (folded[:m.start("ask")] + folded[m.end("ask"):]).strip(), bool(m.group("n1") or m.group("n2"))
+
+    @staticmethod
+    def _exists_line(n: int, said: bool, compared: int, shown: int, lowest: float, unit: str) -> str:
+        """"… 있어?" 에 답하는 첫 줄 -- 순위가 아는 값만으로(#1151 QA F1·F2, 관리자 결정). "있습니다" 라고 단정하지 않는다: '낮다' 의
+        기준값이 없으니 모든 대상이 85% 이상이어도 가장 낮은 N개는 있다. 표의 행을 세지 않는다: 상한에 잘린 표의 행 수는 대상 수가
+        아니었다("값이 있는 대상이 16개" 였는데 대상은 40개).
+        The first line answering "… 있어?", from what the ranking knows. No "there are": with no threshold for 'low' the
+        lowest N always exist. Table rows are not counted: a capped table's rows are not the number of objects."""
+        ranked = min(n, compared)
+        line = f"값이 가장 낮은 {ranked}개입니다(대상 {compared}개 중" + ("" if said else f", 물은 수가 없어 기본 {n}개") + ")"
+        if said and n > compared:
+            line += f" — 대상이 {compared}개뿐이라 {compared}개입니다"
+        if shown < ranked:
+            line += f" — 표시 {shown}개(응답 길이 상한)"
+        value = f"{round(lowest, 2)}{unit}" if unit in ("%", "") else f"{round(lowest, 2)} {unit}"
+        return line + f" — '낮다'의 기준값은 없어 순위로 답합니다(가장 낮은 값 {value})."
+
+    # 영어 순위 문장은 문장 전체가 이 꼴일 때만 지표를 읽는다 -- 낱말 표에 "by cpu"·"by memory" 를 넣었더니 "standby member",
+    # "top 5 vms by cpu count", "by memory reservation" 이 사용률 순위·시계열이 됐다(#952 r1 P1-1·P1-2). 표는 세 도구와
+    # 이름 있는 지표 경로가 함께 읽는 부분 문자열 표다.
+    # An English ranking names its metric only when the whole sentence is this shape: as table words "by cpu"/"by memory"
+    # turned "standby member", "by cpu count" and "by memory reservation" into usage rankings.
+    _EN_RANK_BY = re.compile(
+        r"\s*(?:show\s+(?:me\s+)?)?(?:the\s+)?(?:top|bottom|highest|lowest)\s*\d*\s*"
+        # 끝의 같은 낱말 하나는 ops_top_n 이 문장 뒤에 붙인 metric 인자다("top 5 vms by cpu" + metric="cpu", r2 N3).
+        # One more of the same word at the end is the `metric` argument ops_top_n appends to the sentence.
+        r"(?:vms?|virtual\s+machines?|hosts?|esxi\s+hosts?|clusters?)\s+by\s+(cpu|mem(?:ory)?)(?:\s+usage)?[\s?.!]*(?:\1[\s?.!]*)?")
     # Another subject in the sentence means the usage words only qualify it ("…의 남은 시간", "… 스냅샷",
     # "꺼진 VM 중", "몇 개야?"): a usage ranking would drop that subject (independent QA #54). "켜진" is not here
     # -- the ranking applies it (scope.asks_powered_on). 용량 is not the one inside 사용량.
@@ -2089,7 +3164,9 @@ class ToolService:
         r"|알림|알람|경고|alert|alarm|몇\s*(?:개|대|건)|개수|how\s*many|(?<![가-힣\w])수(?:는|가|를)?(?:\s|\?|$)")
     _CPU_HEAVY_WORDS = frozenset(("cpu 많이 쓰", "cpu를 많이 쓰", "cpu 많이 사용", "cpu를 많이 사용",
                                   "cpu 가장 많이", "cpu를 가장 많이", "cpu 제일 많이", "cpu를 제일 많이",
-                                  "cpu 많이 먹", "cpu를 많이 먹", "cpu 많이 잡아먹", "cpu를 많이 잡아먹"))
+                                  "cpu 많이 먹", "cpu를 많이 먹", "cpu 많이 잡아먹", "cpu를 많이 잡아먹",
+                                  "cpu 적게 쓰", "cpu를 적게 쓰", "cpu 적게 쓴", "cpu를 적게 쓴",
+                                  "cpu 적게 사용", "cpu를 적게 사용"))
 
     # 시계열을 묻는 말(추이·기간)과, 한 대상의 시계열이 아닌 말(순위·목록·비교 대상 여럿·알림 요약).
     # A time-series ask (trend, period) and what is not one object's series (ranking, list, summary).
@@ -2102,6 +3179,67 @@ class ToolService:
                              r"|(?<![가-힣])(?:과거|저번)\s*\d+\s*(?:분(?!기)|시간|일|주|개월|달|년)", re.I)
     _NOT_ONE_SERIES = re.compile(r"상위|하위|top\s*\d|bottom|가장|제일|순위|rank|많이|높은|낮은|목록|리스트|\blist\b"
                                  r"|전체|모든|별로|별\s|마다|요약|현황|알림|알람|경보|alert|alarm", re.I)
+
+    # "esx08 CPU last 7 days" 는 no_match 였다. 남은 낱말이 이름과 이 목록뿐일 때만 받는다: "weekdays except friday" 를 받으면
+    # 금요일을 넣은 평일이 답이다. 모르는 낱말이 있으면 전과 같다.
+    # An English period makes a series only when nothing but names and these words is left: "weekdays except friday"
+    # would be answered with the Fridays in. With an unknown word the answer is what it was.
+    _ENGLISH_PERIOD = re.compile(r"(?<![a-z])(?:(?:last|past|previous)\s+(?:\d+\s*(?:minutes?|mins?|hours?|days?|weeks?|months?)|week|month)"
+                                 r"|this\s+(?:week|month)|yesterday|today)(?![a-z])", re.I | re.A)
+    _ENGLISH_LEFT = re.compile(r"(?:cpu|memory|mem|ram|disk|storage|network|usage|utili[sz]ation|show|me|give|get|the|of|for|in|on|over|during|from|please|what|is|was"
+                               r"|average|avg|max|maximum|peak|min|minimum|메모리|디스크|네트워크|사용률|사용량|평균|최대|최소|최고|피크|보여\s*줘|알려\s*줘)(?:은|는|이|가|을|를|의)?", re.I)
+
+    def _asks_english_period(self, text: str) -> bool:
+        left, said = self._ENGLISH_PERIOD.subn(" ", text)
+        for name in sum(scope.candidates(left), []):
+            left = left.replace(name, " ")
+        return said == 1 and all(self._ENGLISH_LEFT.fullmatch(w) for w in re.split(r"[\s,?.!]+", left) if w)
+
+    def _asks_one_series(self, text: str) -> bool:
+        """한 대상의 시계열을 묻는 말인지. "전체 기간"·"모든 기간" 은 기간이라 "전체·모든"(여러 객체)으로 세지 않는다 -- "esx08 CPU
+        전체 기간 추이" 가 이 낱말에 막혀 검색 폴백의 no_match 였다(159 12-23).
+        Whether one object's series is asked. "전체 기간" is a period, not the "전체/모든" that means many objects: that word
+        sent "esx08 CPU 전체 기간 추이" to the search fallback's no_match (159, 12-23)."""
+        return (bool(trend.whole_period(text) or trend.months_compared(text) and trend.split_periods(text, self._parse_time_range) or self._SERIES_ASK.search(text) or self._asks_english_period(text) or self._says_a_period(text))
+                and not self._NOT_ONE_SERIES.search(self._OF_A_METRIC.sub(r"\1", trend.without_whole_period(text))))
+
+    # "CPU 사용률 현황"·"요약" 은 그 지표의 것이다; "esx08 요약" 은 아니다. / Of a metric said right before it; "esx08 요약" is not.
+    _OF_A_METRIC = re.compile(r"((?<![a-z])(?:cpu|memory)|메모리|사용률|사용량|추이|추세)\s*(?:의\s*)?(?:현황|요약)", re.I)
+    # 기간 하나와, 그 안에서 거르는 요일·시각 하나씩. / One period, and at most one word each for the days and the hours filtered inside it.
+    _ONE_PERIOD = re.compile(
+        r"(?:(?:재작년|작년|지난\s*해|올해|금년|\d{4}\s*년)\s*(?:\d{1,2}\s*월(?!요일)|[1-4]\s*분기|[상하]반기)?|\d{1,2}\s*월(?!요일)|[1-4]\s*분기|[상하]반기"
+        r"|(?:지난|저번|이번)\s*(?:주말|주|달|분기|해)|금주|금월|전월|(?:(?:지난|최근|과거)\s*)?(?:한|두|세)\s*달|(?:지난|최근|과거)\s*\d+\s*(?:일|주일?|개월|달|년)"
+        r"|(?:(?:지난|이번)\s*주\s*)?[월화수목금토일]요일|어젯밤|간밤|지난\s*밤|매일|날마다)\s*(?:동안|간|에는|에|의|은|는)?(?![가-힣])", re.I)
+    _ONE_DAYS = re.compile(r"(?:평일|주중|주말(?:\s*(?:빼고|제외하고|제외))?)\s*(?:에|의|만)?(?![가-힣])")
+    _ONE_HOURS = re.compile(r"(?:(?:업무|근무)\s*(?:외\s*시간|시간\s*외)|(?:업무|근무)\s*시간|야간|새벽(?!\s*\d))\s*(?:에|의)?(?![가-힣])")
+    _ASKED_AFTER = re.compile(r"(?:cpu|메모리|memory|사용률이?랑|사용률과|평균|최대|최소|최고|최저|피크)?(?:값|치)?(?:은|는|이|가|을|를)?|(?:현황|요약|분석|정리|조회|확인|보고)(?:좀)?(?:해|해줘|해줘요|해주세요|부탁해|부탁)?"
+                              r"|(?:보여|알려)(?:줘|주세요|줘요)|해줘|해주세요|좀|어때|어때요|어땠어|어땠어요|어땠나요|어떤가요|어떻게|돼|됐어|높아|높았어|낮았어|높은가요|몇|몇%야|얼마|얼마나|얼마야|얼마였어|야|%야|%|궁금해|궁금해요|줘", re.I)
+
+    def _says_a_period(self, text: str) -> bool:
+        """기간이나 시간대를 하나씩만 말한 한 지표의 문장인가. 위의 낱말 목록에 달·해가 없어 "11월 esx08 CPU 사용률" 은 "추이" 를 붙여야만 답이 나왔다(12-25). 허용
+        목록이다: 이름·지표·기간을 떼고 묻는 말만 남아야 한다. 기간이 읽히기만 하면 받았더니 "11월 말고 12월" 이 11월, "업무 시간 빼고" 가 업무 시간, "올해 … 예측"
+        이 지난 값이었다.
+        Whether one metric is asked over one period or in one range of hours. The words above have no month or year, so "11월 esx08 CPU 사용률" was answered
+        only with "추이" added. An allow-list: with the name, the metric and the period taken off, only asking words may be left. Taken wherever a period
+        was read, "11월 말고 12월" was November, "업무 시간 빼고" the business hours, and "올해 … 예측" the values of the past."""
+        if len(text) > 200:
+            return False
+        rest, periods = self._ONE_PERIOD.subn(" ", timeofday.CLOCKS.sub(" ", text, count=1), count=1)
+        if not periods and timeofday.CLOCKS.search(text):
+            # Of the day that long ago; without the hours "이틀 전" is read as the two days up to now, which is another answer.
+            rest = re.sub(rf"(?:(?:{'|'.join(timeofday.weekuntil._AGO_WORDS)}|[일이삼사오육칠팔구십]일)|\d{{1,2}}\s*(?:일|주일?))\s*전(?![가-힣])", " ", rest, count=1)
+        rest, days = self._ONE_DAYS.subn(" ", rest, count=1)
+        rest, hours = self._ONE_HOURS.subn(" ", rest, count=1)
+        clock = timeofday.CLOCKS.search(text) is not None
+        if not (periods or days or hours or clock) or hours and clock:
+            return False
+        for token in sum(scope.candidates(rest), []):
+            rest = rest.replace(token, " ")
+        rest = re.sub(r"(?<![A-Za-z가-힣])(?:CPU|메모리|memory)\s*사용\s*[률율량](?:이?랑|과|,)?", " ", rest, flags=re.I)
+        rest = re.sub(r"\d+(?:\.\d+)?\s*%\s*(?:를|을)?\s*(?:초과(?:한)?|넘은|넘는|넘었어)\s*적(?:이)?\s*(?:있어|있었어|있나)?", " ", rest)
+        if not all(self._ASKED_AFTER.fullmatch(w) for w in re.split(r"[\s,?.!~]+", rest) if w and w not in ("호스트", "서버", "사용률", "사용량", "의")):
+            return False
+        return self._parse_time_range(text) is not None or self._time_mask(text) is not None
 
     # 이 상한 이하에서만 vSAN 객체 안내가 표 행을 양보한다(#658 O-11). / Only at or under this cap does the vSAN remark yield rows.
     _NARROW_REMARK_CAP = 1000
@@ -2135,10 +3273,23 @@ class ToolService:
         The object of a one-object series question that came without `name` (#348): exactly one name-like token,
         a metric and a period/trend word; rankings, lists, summaries and alert sentences keep their routes."""
         text = request or ""
-        if not self._SERIES_ASK.search(text) or self._NOT_ONE_SERIES.search(text):
+        other = self._other_metric_said(text.lower()) is not None
+        if other:
+            text = self._OTHER_METRIC.sub(" ", text)          # "co-stop" is shaped like a name
+        if not self._asks_one_series(text):
+            # "esx08 스왑", "esx08 메모리 경합 얼마야": 이름과 이 지표와 묻는 말뿐이면 한 대상의 질문이다. / A name, one of these metrics and asking words.
+            rest = self._METRIC_SUBJECT.sub(" ", text)
+            for token in sum(scope.candidates(text), []):
+                rest = rest.replace(token, " ")
+            if not other or re.search(r"(?<![a-z])net(?![a-z])", (request or "").lower()) or self._CARRY_LEFT.sub(" ", self._BARE_LEFT.sub(" ", rest)).split():
+                return ""
+        # 표에 없는 지표 낱말(경합·스왑 …)이 키를 지운 문장도 한 대상의 질문이다(#1059) -- 이름 경로가 카탈로그나 no_metric 으로 답한다.
+        # 키 없음으로 돌려보냈더니 "esx08 memory contention 추이" 가 검색으로 떨어져 no_match 였다.
+        # A sentence whose key a non-table metric word cleared (#1059) is still one object's question: the named path answers
+        # from the catalog or with no_metric. Sent back for "no key" it fell to the search and ended in no_match.
+        if self._detect_stat_key(request) is None and not other:
             return ""
-        if self._detect_stat_key(request) is None:
-            return ""
+        text = trend.without_whole_period(text)         # "all-time" 은 이름처럼 생겼다 / "all-time" is shaped like a name
         strong, loose = scope.candidates(text)
         found = list(dict.fromkeys(strong + loose))
         # 호스트의 부품 이름(vmk0·vmnic1 …)은 Operations 의 객체가 아니다 -- 이름처럼 생겨 둘째 후보가 되면 "esx08 vmk0 지난
@@ -2191,6 +3342,12 @@ class ToolService:
                              r"|red|yellow|orange|grey|green|빨간|노란|주황|회색|초록|안\s*좋|문제|이상|비정상|건강|만\s*보|것만|만$",
                              re.I)
 
+    def _left_out(self, request: str) -> str:
+        """목록이 보지 않은 조건 낱말을 말하는 한 마디, 없으면 "". / The remark naming the condition words a list did not look at, else ""."""
+        left = listcond.said(request)
+        left = left if len(left) <= 40 else left[:39] + "…"
+        return f" 질문의 조건('{left}')은 거르지 않았습니다(filter not applied)." if left else ""
+
     async def _kind_list_answer(self, request: str, kind: str, q, want, budget, resources_op):
         """종류 목록(이름·건강·상태)을 한국어 첫 줄 + 표로(#351). 원시 JSON 과 모델에게 하는 영문 `_note`("Tell the user
         the total …")가 그대로 나갔고, 행 수가 세 군데서 달랐다(rows 4 / _note "4 of 101" / showing "15 of 101", 158).
@@ -2235,12 +3392,12 @@ class ToolService:
         table = [{col: (r.get(key) if r.get(key) not in (None, "") else "-") for key, col in self._LIST_LABELS}
                  for r in sorted(live, key=lambda r: str(r.get("name") or "").lower())]
         total = len(table)
-        notes = (cond_note
+        notes = (cond_note + self._left_out(request)
                  + (f" 없어진 객체 {gone}개는 세지 않음(not counted: NOT_EXISTING)." if gone else "")
                  + (f" 목록을 끝까지 읽지 못함(partial{': ' + why if why else ''}) -- 개수는 읽은 것 기준."
                     if why or partial else ""))
         used = {"op_id": resources_op.op_id, "method": resources_op.method.upper(), "path": resources_op.full_path,
-                "resourceKind": kind}
+                "resourceKind": kind, **({"name_filter": list(name_cond)} if name_cond else {})}
         if not total:
             # 빈 목록은 원래 경로의 빈 답 가드(_no_bare_empty)가 "0 이라는 뜻이 아님" 으로 말한다 -- 종류 이름이 이
             # 어댑터에 없을 때도 0 이다. / An empty list keeps the raw path, whose guard does not call it zero.
@@ -2260,20 +3417,319 @@ class ToolService:
         paging.remember(f"{label} 목록", table, k, self.config.paging, unit="개", caveat=notes.strip())
         return result
 
+    # 표가 거르지 못하는 건강·색·문제 조건("안 좋은 VM", "RED 인 것만", "네트워크 문제 있어?") -- 원시 목록에는 그대로 두되 첫 줄에
+    # 거르지 않았다고 적는다(_NOT_A_LIST 의 같은 조건, QA 11-07 F3: 거르지 못한 목록을 깔끔한 전체 목록으로 선언하지 않는다).
+    # A health/colour/problem condition the table cannot apply: the raw list stays, and its first line says it was not
+    # applied (the same condition as _NOT_A_LIST, QA 11-07 F3).
+    _LIST_FILTER = re.compile(r"(?<![a-z])(?:red|yellow|orange|grey|gray|green)(?![a-z])|빨간|노란|주황|회색|초록|안\s*좋|문제|이상\s*(?:있|없|한|징후)"
+                              r"|비정상|장애|problems?|issues?|unhealthy|것만|만\s*보", re.I)
+
+    def _elsewhere_answer(self, request: str, kind: str) -> Optional[Dict[str, Any]]:
+        """원시 종류 목록 바로 앞의 판정(#1134): 다른 제품의 질문은 그 제품, 대상 없는 지시어는 되묻기, 아니면 None. 정리된 목록
+        (_kind_list_answer)이 받지 않은 뒤에만 부른다 -- 그 앞에서는 "그 VM 목록 다시 보여줘" 의 정리된 목록을 빼앗았다(#1141 QA R1).
+        The check right before the raw kind list (#1134); called only after the tidy list declined (#1141 QA R1)."""
+        from . import elsewhere
+        other = elsewhere.owner_topic(request)
+        if other is not None:
+            return topic_result(other)
+        return self._which_one(request, kind)
+
+    async def _which_unless_single(self, request: str, kind: str) -> Optional[Dict[str, Any]]:
+        """_which_one, 다만 그 종류가 하나뿐이면 묻지 않는다: "이 클러스터 스왑" 은 그 클러스터다. / Not asked when there is only one of the kind."""
+        which = self._which_one(request, kind)
+        if which is None:
+            return None
+        there, why = await scope._existing(self, kind)
+        return None if len(there) == 1 and not why else which
+
+    def _which_one(self, request: str, kind: str) -> Optional[Dict[str, Any]]:
+        """대상 없는 지시어("이 호스트 스왑 추이")면 되묻기, 아니면 None. 카탈로그의 표는 모든 호스트의 값이라 그 하나의 답이 아니다(#1188 QA).
+        The ask-back for a pointer with no object, else None: the catalogue's table holds every host, no answer for that one."""
+        from . import elsewhere
+        if elsewhere.needs_an_object(request):
+            label = topology.KIND_WORD.get(kind, kind)
+            return self._cannot_answer(
+                f"{request!r}: points at one {kind} without naming it; the {kind} list does not answer it.",
+                f"어느 {label} 인지 이름을 붙여 다시 물어봐 주세요(no object name, 예: '<{label} 이름> 상태'). "
+                f"{label} 전체를 보려면 '{label} 목록'.", prefix=False)
+        return None
+
+    # 이름 하나를 묻는 문장에 남아도 되는 말(허용 목록, 낱말 전체 일치): 종류 낱말, 묻는 말, 조사·어미. "목록·리스트" 는 없다 -- 이름 + 종류 +
+    # 목록은 그 이름 아래의 객체("esx08 VM 목록")다. / Words a one-name sentence may keep (an allow-list, whole tokens): kind words,
+    # asking words, particles. No "목록/list": a name, a kind and a list are the objects under that name ("esx08 VM 목록").
+    _NAMED_ROW_REST = re.compile(
+        r"(?:vms?|가상\s*머신|호스트|hosts?|esxi?|클러스터|clusters?|데이터\s*스토어|datastores?|상태|조회|정보|상세|현황|건강"
+        r"|알려\s*줘|알려\s*주세요|알려|보여\s*줘|보여\s*주세요|보여|줘|주세요|줄래|확인(?:해\s*줘)?|좀|뭐야|어때"
+        r"|status|state|show|info|details?|health|please|me|the|of|은|는|이|가|을|를|의|요)(?:은|는|이|가|을|를|의|요)?", re.I)
+
+    # 종류 낱말 -> 종류. 좁히는 목록의 종류와 다른 종류 낱말은 범위다("esx08 호스트의 데이터스토어", "ks-mgmt-cl01 의 VM").
+    # Kind words -> kinds. A kind word other than the list's own kind is a scope ("esx08 호스트의 데이터스토어").
+    _NAMED_ROW_KINDS = (("VirtualMachine", re.compile(r"(?<![a-z])vms?(?![a-z])|가상\s*머신", re.I)),
+                        ("HostSystem", re.compile(r"호스트|(?<![a-z])(?:hosts?|esxi?)(?![a-z])", re.I)),
+                        ("ClusterComputeResource", re.compile(r"클러스터|(?<![a-z])clusters?(?![a-z])", re.I)),
+                        ("Datastore", re.compile(r"데이터\s*스토어|(?<![a-z])datastores?(?![a-z])", re.I)))
+
+    def _only_names_asked(self, request: str, names: List[str], kind: str) -> bool:
+        """이름들을 떼면 _NAMED_ROW_REST 의 말만 남고, 말한 종류 낱말이 모두 목록의 종류인가(종류 없는 일반 목록은 좁히지 않는다 -- 이름이
+        어느 종류의 행인지 문장과 맞춰 볼 수 없다). / Whether only _NAMED_ROW_REST words are left with the names off, and every kind
+        word said is the list's own kind (a generic list without a kind is never narrowed: its rows cannot be matched to the kind said)."""
+        rest = self._without_names(request, names)
+        if not kind or any(rx.search(rest) for k, rx in self._NAMED_ROW_KINDS if k != kind):
+            return False
+        return all(self._NAMED_ROW_REST.fullmatch(tok)
+                   for tok in re.split(r"[\s,.?!·/()\[\]\"'“”‘’:;]+", rest) if tok)
+
+    def _raw_list_reply(self, out: Dict[str, Any], kind: str, budget, request: str = "") -> Dict[str, Any]:
+        """원시 종류 목록(목록을 달라고 하지 않은 문장이 떨어지는 바닥)에 첫 줄 + 표를 단다(#1134). `reply` 가 없어 게이트웨이
+        plain_text 가 None 이었고 날 JSON(`_format`·`_note` "Tell the user …")이 16K 모델에 그대로 갔다 -- "top 5 vms by memory" 는
+        화면에 한 글자도 나가지 않았다(#943 2번). 첫 줄은 무엇을 나열했는지만 말한다("Operations 의 VM 목록 -- 읽은 126개 중 10개,
+        열은 이름·건강·상태·수집 뿐"): 질문과 다른 종류가 나와도 사용자가 바로 알아채게(A 의 #1134 의견 2). 정렬·쪽 넘김은 하지 않는다 --
+        `_kind_list_answer` 가 목록 문장에만 주는 깔끔한 표와 다르게, 이 바닥은 다른 질문도 받는다(그 함수 위 주석).
+        A first line and a table for the raw kind list (#1134). Without `reply` the gateway's plain_text gave None and the raw
+        JSON reached the 16K model (#943 item 2 showed nothing on screen). The line says only what was listed, so a kind
+        other than the one asked for is seen at once (A's opinion 2). No sorting or paging: unlike _kind_list_answer's tidy
+        table for list sentences, this floor also catches other questions."""
+        if not isinstance(out, dict) or out.get("error") or not out.get("ok") or any(out.get(k) for k in self._ANSWER_KEYS):
+            return out
+        data = out.get("data")
+        total = None
+        if isinstance(data, dict) and isinstance(data.get("columns"), list) and isinstance(data.get("rows"), list):
+            cols = data["columns"]
+            rows = [dict(zip(cols, r)) for r in data["rows"] if isinstance(r, (list, tuple))]
+            total = data.get("_total_items")
+        elif isinstance(data, dict) and isinstance(data.get("items"), list):
+            rows, total = data["items"], data.get("_total_items")
+        elif isinstance(data, list):
+            rows = data
+        else:
+            return out
+        rows = [r for r in rows if isinstance(r, dict) and str(r.get("name") or "").strip()]
+        if not rows:
+            # 빈 목록은 query() 의 출구 가드(_no_bare_empty)가 "0 이라는 뜻이 아님" 으로 말한다.
+            # An empty list is left to query()'s exit guard, which does not call it zero.
+            return out
+        shown = str(out.get("showing") or "")
+        if shown.split(" of ")[-1].isdigit():
+            total = int(shown.split(" of ")[-1])
+        total = int(total) if isinstance(total, int) or str(total or "").isdigit() else len(rows)
+        total = max(total, len(rows))
+        labels = [(key, col) for key, col in self._LIST_LABELS if any(key in r for r in rows)]
+        table = [{col: (r.get(key) if r.get(key) not in (None, "") else "-") for key, col in labels} for r in rows]
+        # 종류 없이 검색이 고른 일반 목록은 모든 종류가 섞여 있다 -- 그렇다고 말한다.
+        # The search's generic list without a kind mixes every kind; say so.
+        label = topology.KIND_WORD.get(kind, kind) if kind else "객체(모든 종류, all kinds)"
+        what = "·".join(col.split("(")[0] for _, col in labels)
+        used = dict(out.get("used") or {}, **({"resourceKind": kind} if kind else {}))
+        cap = budget or self.config.max_response_chars
+        filtered = bool(self._LIST_FILTER.search(request or ""))
+        # 문장이 이름을 댔으면("web-01 VM 조회") 종류 전체 목록이 그 하나의 답처럼 나갔다(#1134 F-4). 좁히는 것은 허용 목록이다: 이름·종류
+        # 낱말을 떼면 묻는 말(상태·조회·정보 …, _NAMED_ROW_REST)만 남고, 이름(점 앞)이 모두 읽은 행에 있을 때. 그 밖에 이름을 댄 문장은
+        # 좁히지 않고 첫 줄에 이름을 거르지 않았다고 적는다 -- 이름 옆의 말이 제외("esx08 빼고")·범위("ks-mgmt-cl01 의 VM")·다른 물음
+        # ("esx08 호스트 얼마나 켜져 있었어")일 수 있어서다(1회차는 이름이 행에 있기만 하면 좁혀 "esx08 빼고 호스트 업타임" 이 esx08 하나였다).
+        # A sentence naming an object ("web-01 VM 조회") got the whole kind list as if it answered for that one (#1134 F-4).
+        # Narrowing is an allow-list: with the names and kind words off only asking words are left (_NAMED_ROW_REST), and
+        # every name (before the dot) is a row read. Any other sentence with a name is not narrowed and its first line says
+        # the name was not applied: the words beside a name may exclude it ("esx08 빼고"), scope by it ("ks-mgmt-cl01 의
+        # VM") or ask something else (round 1 narrowed whenever the name was a row: "esx08 빼고 호스트 업타임" gave esx08).
+        said = self._alert_name_tokens(request or "")
+        # 다른 물음도 떨어지는 바닥이라 목록을 달라는 문장에만. / Only for a sentence asking for a list: other questions land here too.
+        listed = self._LIST_ASK.search(request or "") and not self._NOT_A_LIST.search(request or "")
+        left_out = self._left_out(self._without_names(request, said)) if listed and not filtered else ""
+        short = first_label
+        keep = [i for i, r in enumerate(rows) if short(r.get("name")) in {short(n) for n in said}]
+        found = {short(rows[i].get("name")) for i in keep}
+        missed = [n for n in said if short(n) not in found]
+        narrowed = bool(said) and not missed and self._only_names_asked(request or "", said, kind)
+        # 목록을 다 읽지 못했으면 total 은 읽은 수가 아니라 전체 수다 -- "읽은 20개" 와 "읽은 33개 중" 이 한 줄에 나왔다(#1153 QA P3-3).
+        # With only part of the list read, total is the whole count, not what was read: one line said both "읽은 20개" and
+        # "읽은 33개 중" (#1153 QA P3-3).
+        basis = "전체" if said and len(rows) < total else "읽은"
+        if narrowed:
+            table = [table[i] for i in keep]
+            lead = (f"Operations 의 {label} 목록에서 이름 '{self._said_names(said)}' 로 좁힌 {len(table)}개입니다(narrowed to the "
+                    f"name, {basis} {total}개 중) -- ")
+            total = len(table)
+        elif said:
+            # 이름꼴 낱말이 꼭 이름은 아니다("INC-1234", "A100") -- 이름이라 부르지 않는다(#1153 QA P3-4).
+            # A name-like word need not be a name ("INC-1234", "A100"): it is not called one (#1153 QA P3-4).
+            absent = f"(읽은 {len(rows)}개에는 '{self._said_names(missed)}' 없음)" if missed else ""
+            lead = (f"Operations 의 {label} 목록입니다 -- '{self._said_names(said)}' 로 거르지 않은 전체 목록{absent}"
+                    f"(not filtered by it), ")
+        else:
+            lead = f"Operations 의 {label} 목록입니다 -- "
+
+        def render(k):
+            head = (lead + ("" if narrowed else f"{basis} {total}개 중 ") + f"{k}개 표시(showing {k} of {total}), "
+                    f"열은 {what} 뿐입니다(list only).")
+            if filtered:
+                head += (" 질문의 조건은 거르지 않았습니다(filter not applied)"
+                         + (" -- 건강(Health) 열로 확인하세요." if any(key == "health" for key, _ in labels) else "."))
+            head += left_out
+            if k < total and kind:
+                head += f" 전체는 '{label} 목록' 으로."
+            return {"status": out.get("status", 200), "ok": True, "reply": self._reply_with_table(head, table[:k]),
+                    "used": used}
+        k = len(table)
+        result = render(k)
+        while wire_len(result) > cap and k > 1:
+            k -= 1
+            result = render(k)
+        return result
+
+    # 낮은 쪽 낱말이 있는데 순위가 내림차순으로 읽혔으면 답하지 않고 되묻는다(#963, B 158 12-08): "어제 CPU 사용률 낮은 VM 5개" 가
+    # "평균 상위 5개입니다" 였다 -- 가장 안 쓰는 VM 을 물었는데 가장 많이 쓰는 VM 표이고, 첫 줄의 "상위" 말고는 알 길이 없다.
+    # 기간·클러스터 머리가 붙은 문장은 낮은 쪽 꼴(_LOW_ONLY, 문장 전체) 밖이라 main 의 내림차순 그대로였다. 여기서는 방향을
+    # 고쳐 읽지 않는다 -- 낮은 쪽 낱말을 찾아 뒤집는 것은 #952 에서 세 회차를 샜다. 이 판정이 틀려도 결과는 되묻기이거나
+    # (높은 쪽 낱말이 함께 있으면) main 의 답 그대로다. 변화("낮아진")·기준값("5% 미만")·시간대는 낮은 쪽 순위가 아니다.
+    # A low-side word with a descending ranking is asked back, not answered (#963): "어제 CPU 사용률 낮은 VM 5개" was
+    # "the top 5 by average". A period or cluster head puts the sentence outside the whole-sentence low shape, so main's
+    # descending order stood. The direction is not re-read here (finding the low word and flipping leaked for three
+    # rounds in #952): a wrong call here is an ask-back, or main's answer when a high-side word is also said.
+    # 받는 꼴은 "<아무 머리> 낮은 쪽 낱말 + 종류 낱말 + 순위 문장의 꼬리" 로 문장이 끝나는 것뿐이다. 머리(기간·클러스터)만 자유다.
+    # 꼬리를 닫지 않았을 때 값·상태를 묻는 문장이 되묻기였고 main 의 % 표가 맞는 답이었다 -- "사용률이 낮은데 정상이야?"
+    # (#966 r1 P2-1, 20문), 어순만 바꾼 "CPU 사용률 낮은 클러스터인데 왜 VM 이 느려?", "esx08 은 CPU 사용률 낮은 호스트야?"
+    # (r2 P2-A, 23문). 막는 어미를 늘리지 않는다: 꼬리는 _LOW_ONLY 의 것(top·상위, N개·대, 조사, 목록·순위, 보여줘·알려줘,
+    # ops_top_n 이 붙인 metric 인자) 그대로이고, 그 밖의 꼬리가 붙은 문장은 main 의 답 그대로다.
+    # The shape taken: any head, then the low word, a kind word and the tail of a ranking sentence, to the end. With
+    # the tail open, questions about the value or the state were asked back where main's % table was the answer
+    # ("… 낮은데 정상이야?", "… 낮은 클러스터인데 왜 VM 이 느려?", "esx08 은 … 낮은 호스트야?"). No endings are listed
+    # to block: the tail is _LOW_ONLY's, and a sentence with any other tail keeps main's answer.
+    _LITTLE = r"적게 ?(?:쓰는|쓴|사용하는|사용한)"
+    _KIND_AND_TAIL = (
+        r" ?(?:vm|가상 ?머신|호스트|host|클러스터|cluster|서버|데이터스토어|datastore)(?: ?(?:top|상위))?(?: ?\d+ ?(?:개|대)?)? ?(?:만|은|는|을|를)?"
+        r" ?(?:목록|순위)? ?(?:(?:좀 ?)?(?:보여 ?줘|알려 ?줘)|뭐야"
+        # The yes/no tail _LOW_ONLY took (manager 12-22, #956 O-58): with a cluster or host head the sentence is still not
+        # ranked ascending, and main answered "ks-mgmt-cl01 클러스터에서 CPU 사용률 낮은 VM 5개 있어?" with the top -- the
+        # opposite of what was asked (rule 1). The same tail here sends it to the ask-back.
+        r"|(?:(?:이|가) ?)?있(?:어요?|나요?|니|냐|습니까|을까요?|는지))?[ ?.!]*"
+        r"(?:(?:cpu|memory|mem|메모리)(?: ?(?:usage|사용률|사용량))?[ ?.!]*)?$")
+    # 표기·조사·개수 자리는 _LOW_ONLY 와 같게(#956 O-58) -- 머리가 붙은 같은 문장이 되묻기 대신 내림차순으로 새지 않게.
+    # Spelling, particle and count slot as in _LOW_ONLY (#956 O-58), so the headed sentence is asked back, not ranked down.
+    # 맨 "CPU 낮은"(과거형 낮았던 포함)도 같은 꼴이다 -- 머리(클러스터·호스트 이름)가 붙은 "ks-mgmt-cl01 클러스터에서 CPU 낮은 VM 5개 있어?" 는
+    # _low_canonical 이 문장 전체 꼴만 고쳐 읽어 여기 닿지 않았고, 카탈로그가 머리 객체의 속성("클러스터 1개의 CPU Demand (MHz)")으로 답했다
+    # (B, 158 12-22, #1151 병합 뒤 확인). VM 을 물었는데 클러스터의 값이 답이다(규칙 1). 맨 "메모리 낮은" 은 _LOW_ONLY 와 같은 까닭으로 받지 않는다.
+    # A bare "CPU 낮은" (and its past form) is the same shape: with a cluster or host head, _low_canonical (whole-sentence only) never
+    # saw it and the catalogue answered with the head object's attribute (B, 158 12-22, after #1151). A bare memory word stays out as in _LOW_ONLY.
+    _LOW_SAID = re.compile(r"(?:(?:사용률|사용율|사용량) ?(?:이|가|은|는)? ?(?:낮은|적은)|(?<![a-z0-9_-])cpu ?(?:이|가)? ?(?:낮은|낮았던)|"
+                           + _LITTLE + r")(?: ?\d+ ?(?:개|대) ?)?" + _KIND_AND_TAIL)
+    _HIGH_SAID = re.compile(r"높|많|highest|\bmost\b")
+
+    def _low_side_unread(self, request: str) -> bool:
+        low = re.sub(r"\s+", " ", request.lower())      # folded as _says_low_only does: one blank between words
+        if not self._LOW_SAID.search(low) or self._HIGH_SAID.search(low):
+            return False
+        # 순위 값이 사용률 수준이 아니면(기준값, 변화량, 두 기간의 차이) 낮은 대목은 수식이다 -- "지난주 대비 이번 주 CPU 사용률
+        # 낮은 호스트" 는 main 의 두 기간 표가 답이다(#966 r1 P2-2). 제품의 판정 그대로.
+        # Not a ranking by the level (a threshold, a change, two periods compared): the low part only qualifies.
+        return self._detect_threshold(request) is None and not self._detect_growth_mode(request) \
+            and _split_periods(request, self._parse_time_range) is None
+
+    def _low_side_ask_back(self) -> Dict[str, Any]:
+        # 순위가 아니라 한 대상의 값을 물은 문장도 이 꼴에 든다 -- "esx08 은 CPU 사용률 낮은 호스트?", "CPU 사용률 낮은 클러스터
+        # 메모리 사용률?" 에 "하위로 다시" 만 권하니 안내가 물음과 어긋났다(B, 158 12-08). 꼬리로는 둘을 가를 수 없어
+        # (#966 r3 P3-1·P3-2) 경로는 그대로 두고 문구가 두 경우를 다 말한다.
+        # A question about one object's value fits this shape too ("esx08 은 CPU 사용률 낮은 호스트?"); the tail cannot
+        # tell the two apart, so the route stays and the sentence names both ways to ask again.
+        return self._cannot_answer(
+            "the sentence says the low side (낮은/적은/적게) but no ascending ranking was read; refusing to answer with "
+            "the top or with a catalogue table.",
+            "낮은 쪽을 물으신 것으로 보이는데 이 문장 꼴에서는 방향을 읽지 못했습니다 -- 높은 쪽 표로 대신 답하지 않았습니다. "
+            "낮은 쪽 순위는 '하위' 나 '가장 낮은' 으로(예: \"어제 CPU 사용률 하위 5개 VM\", \"메모리 사용률 가장 낮은 호스트 3대\"), "
+            "한 대상의 값은 그 이름 뒤에 기간과 지표를 붙여(이름 + 지난 24시간 CPU 사용률) 다시 물어봐 주세요.", prefix=False)
+
+    # 머리가 붙은 "CPU 적게 쓰는 VM 5개" 는 순위 경로에 오지 않고 카탈로그의 현재값 표로 나갔다 -- "지난 24시간 CPU 적게 쓰는
+    # VM 5개" 가 VM 113개의 "CPU (Hz)" 표(B, 158 12-08; #943 1번 꼴), "ks-mgmt-cl01 메모리 적게 쓰는 VM 5개" 도 같다(#967 r1 P2-1).
+    # 받는 꼴은 한 대목이다: CPU·메모리 낱말 바로 뒤에 "적게 쓰는 + 종류 + 순위 꼬리" 로 문장이 끝남. 낱말의 일부("vCPU 적게
+    # 쓰는")와 다른 대목의 "적게"("CPU 적게 쓰는 VM 말고 디스크 적게 쓰는 데이터스토어 3개")는 main 의 경로 그대로(r1 P3-2).
+    # With a head, "… CPU 적게 쓰는 VM 5개" never reached the ranking and the catalogue's current-value table answered
+    # (113 VMs). One stretch is taken: the CPU or memory word, then "적게 쓰는", a kind and the ranking tail to the end.
+    # Part of another word ("vCPU") and a "적게" of another stretch keep main's route.
+    _LITTLE_USED = re.compile(r"(?<![a-z0-9_-])(?:cpu|메모리|memory) ?(?:를|을)? ?" + _LITTLE + _KIND_AND_TAIL)
+
+    def _little_used_unread(self, request: str) -> bool:
+        return bool(self._LITTLE_USED.search(re.sub(r"\s+", " ", request.lower()))) and self._low_side_unread(request)
+
+    # 머리가 붙은 맨 "CPU 낮은 VM 5개 (있어?)" 도 같은 자리에서 막는다 -- "cpu" 한 낱말은 지표 구절이 아니라 순위 갈래에 오지 않고 카탈로그로 내려와
+    # 머리 객체의 속성 표가 답이 됐다(B, 158 12-22, #1151 뒤). _LOW_SAID 가 맨 CPU 를 알게 됐으니 판정은 _low_side_unread 그대로.
+    # A headed bare "CPU 낮은 VM 5개 (있어?)" is stopped here too: the single word "cpu" is no metric phrase, so the sentence never
+    # reached the ranking branch and fell to the catalogue (B, 158 12-22). _LOW_SAID knows the bare CPU now; _low_side_unread decides.
+    _BARE_LOW_CPU = re.compile(r"(?<![a-z0-9_-])cpu ?(?:이|가)? ?(?:낮은|낮았던)(?: ?\d+ ?(?:개|대) ?)?" + _KIND_AND_TAIL)
+
+    def _bare_low_cpu_unread(self, request: str) -> bool:
+        return bool(self._BARE_LOW_CPU.search(re.sub(r"\s+", " ", request.lower()))) and self._low_side_unread(request)
+
+    # 과거형 "많이 쓴/썼던/쓰던/사용한/먹은 …" -- 뒤가 적·거·것·게·건·지·데 이면 다른 말("많이 쓴 적 있는", "많이 쓴 거 맞아?")이라 받지 않는다.
+    # The past "많이 쓴/썼던/…"; followed by 적·거·것·게·건·지·데 it says something else ("ever used a lot", "is it the one…").
+    _PAST_HEAVY = re.compile(r"많이\s*(?:썼던|쓰던|쓴|사용했던|사용하던|사용한|먹었던|먹던|먹은|잡아먹은|잡아먹던|차지했던|차지한)"
+                             r"(?!\s*(?:적|게|건|지|데|(?:거|것)(?!\s*(?:\d|top|상위))))(?=\s|$)")
+    # 과거형 순위는 **문장 전체가 이 꼴일 때만** 받는다(허용 목록, KOREAN-PHRASING-CHECKLIST 원칙 1·2): 과거형·지표·종류·순위·개수·
+    # 기간·범위 이름·묻는 말·조사를 떼면 아무것도 남지 않아야 한다. 과거형만 보고 받았더니 "CPU 많이 쓴 VM 의 vMotion 이력"·"… 꺼도 돼?"·
+    # "… 말고 나머지"·"… 다른 호스트로 옮기려면?" 이 순위 표였다(R996 P2-1 — main 의 지금 꼴에도 있는 누수라 과거형에는 옮기지 않는다).
+    # Past-tense rankings are taken only when the whole sentence is that shape (an allow-list): with the past form, metric,
+    # kind, rank and count words, a period, a scope name, asking words and particles taken out nothing may be left. Taking
+    # every past form turned "… vMotion 이력", "… 꺼도 돼?", "… 말고 나머지" into rank tables (R996 P2-1).
+    # 여러 낱말로 된 꼴을 먼저 떼고, 남은 낱말 하나하나가 (아는 낱말)(조사)* 이어야 한다 -- 음절로 떼면 "이력" 의 "이" 가 조사로 빠졌다.
+    # Multi-word shapes go first; then every word left must be a known stem plus particles -- stripping syllables took the
+    # "이" of "이력" for a particle.
+    _PAST_RANK_PHRASES = re.compile(
+        r"많이\s*(?:썼던|쓰던|쓴|사용했던|사용하던|사용한|먹었던|먹던|먹은|잡아먹은|잡아먹던|차지했던|차지한)"
+        r"|(?:지난|최근)\s*\d+\s*(?:시간|일|주일?|개월|달)(?:\s*(?:동안|간))?|지난\s*주|이번\s*주|지난\s*달|이번\s*달"
+        r"|가상\s*머신|많은\s*순(?:으로|서대로)?|순서\s*대로|보여\s*주세요|보여\s*줘|알려\s*주세요|알려\s*줘|뽑아\s*줘|찾아\s*줘"
+        r"|정리해\s*줘|알려\s*줄래요?|보여\s*줄래요?|확인해\s*줘|뭐\s*있어|어떤\s*거야|누구야|표로|지난\s*한\s*달|어제\s*하루"
+        r"|\d+\s*(?:개|대|건)|top\s*\d+"
+        # 범위 이름은 숫자·줄표·점이 든 객체 이름만 -- "vmotion 에서"·"nsx 에서" 를 범위로 먹고 순위가 그 조건을 말없이 버렸다(R996b P3).
+        # A scope name only when it looks like an object name (a digit, hyphen or dot): "vmotion 에서" was eaten and dropped.
+        r"|[a-z0-9][\w]*[-.\d][\w.-]*\s*(?:안에서|에서)")
+    # 때를 둘 말하면("지난주 … 이번주는?") 비교라 한 순위가 답이 아니다. / Two times said is a comparison, not one ranking.
+    _PAST_RANK_TIMES = re.compile(r"(?:지난|최근)\s*\d+\s*(?:시간|일|주일?|개월|달)|지난\s*주|이번\s*주|지난\s*달|이번\s*달|어제|오늘|그제")
+    _PAST_RANK_WORD = re.compile(
+        r"(?:cpu|씨피유|메모리|memory|ram|스토리지|storage|디스크|vms?|호스트|esxi?|클러스터|데이터스토어|상위|top|가장|제일|순위|랭킹"
+        r"|어제|그제|오늘|최근|지난|목록|리스트|좀|부탁해|뭐야|뭐지|있어|중|거|것|순|기준|\d+"
+        r")?"
+        r"(?:중에서|중에|안에서|에서|으로|로|은|는|이|가|을|를|의|들|내|도|만|요)*")
+    _PAST_RANK_METRICS = (("cpu", "씨피유"), ("메모리", "memory", "ram"), ("스토리지", "storage", "디스크"))
+    # 종류가 둘이면("CPU 많이 쓴 VM 의 호스트") 한 종류의 순위가 답이 아니다 -- 뒤 종류의 CPU 순위가 나갔다(R996b P2). "ESXi 호스트" 는 한 계열.
+    # Two kinds ("CPU 많이 쓴 VM 의 호스트") is no one-kind ranking: the second kind's CPU rank went out (R996b P2).
+    _PAST_RANK_KINDS = (re.compile(r"(?<![a-z])vms?(?![a-z])|가상\s*머신"), re.compile(r"호스트|(?<![a-z])esxi?(?![a-z])"),
+                        re.compile(r"클러스터"), re.compile(r"데이터스토어"))
+
+    def _past_rank_only(self, request: str) -> bool:
+        low = (request or "").lower()
+        if sum(1 for fam in self._PAST_RANK_METRICS if any(w in low for w in fam)) > 1 \
+                or len(self._PAST_RANK_TIMES.findall(low)) > 1 \
+                or sum(1 for k in self._PAST_RANK_KINDS if k.search(low)) > 1:
+            return False
+        rest = self._PAST_RANK_PHRASES.sub(" ", low)
+        words = [w for w in re.split(r"[\s,.?!~()]+", rest) if w]
+        return all(self._PAST_RANK_WORD.fullmatch(w) for w in words)
+
+    def _present_heavy(self, request: str):
+        """The sentence with its past-tense "많이 쓴" put in the present form ("많이 쓰는"), or None when it has none."""
+        if not self._PAST_HEAVY.search(request):
+            return None
+        return self._PAST_HEAVY.sub(lambda m: "많이 " + ("사용하는" if "사용" in m.group(0) else
+                                                        "먹는" if "먹" in m.group(0) else
+                                                        "차지하는" if "차지" in m.group(0) else "쓰는"), request)
+
     def _asks_high_usage(self, request: str) -> bool:
         low = request.lower()
-        return bool(self._HIGH_USAGE.search(low)) and not self._OTHER_SUBJECT.search(low)
+        return bool(self._HIGH_USAGE.search(low) or self._says_low_only(low)) and not self._OTHER_SUBJECT.search(low)
 
     def _ranking_count(self, request: str):
         """(N, descending) for a ranking: _detect_top_n, or the user's "N개/N대" when it saw no top word.
 
         "CPU 사용률 높은 VM 3개" has no top/상위/가장, so _detect_top_n returned None and the default 5 replaced
         the user's 3 (independent QA #54)."""
+        low = asked_shapes.counts_in_digits(request).lower()
         got = self._detect_top_n(request)
         if got is not None:
-            return got
-        m = re.search(r"(\d+)\s*(?:개(?!월)|대(?!역)|건)", request.lower())
-        return (max(1, min(int(m.group(1)), 20)) if m else 5), True
+            # "top"·"상위"·"순위" 는 방향 낱말이 아니다 -- "CPU 적게 쓰는 VM top 5" 가 가장 많이 쓰는 다섯이었다(#952 r1 P1-3).
+            # 문장이 오름차순 낱말("가장 낮은", "하위")을 말했으면 _detect_top_n 이 이미 False 다.
+            # "top"/"상위"/"순위" say no direction: "CPU 적게 쓰는 VM top 5" was the five using the most.
+            return (got[0], False) if got[1] and self._says_low_only(low) else got
+        m = re.search(r"(\d+)\s*(?:개(?!월)|대(?!역)|건)", low)
+        # 낮은 쪽만 말했으면 오름차순. / Only the low side said: ascending.
+        return (max(1, min(int(m.group(1)), 20)) if m else 5), not self._says_low_only(low)
 
     def _detect_top_n(self, request: str):
         """질문에서 Top-N 요청을 읽어 (개수, 내림차순여부)를 돌려준다.
@@ -2283,7 +3739,7 @@ class ToolService:
         Top-N 요청이 아니면 None. 개수를 못 찾으면 기본 5.
         """
         import re
-        low = request.lower()
+        low = asked_shapes.counts_in_digits(request).lower()
         top_words = ("top", "상위", "가장 높", "가장 많", "최고", "제일 높",
                      "하위", "가장 낮", "가장 적", "최저", "제일 낮",
                      "제일 많", "제일 적", "가장 큰", "제일 큰", "가장 작은", "제일 작은",
@@ -2483,6 +3939,42 @@ class ToolService:
     # "호스트의 리소스 중 메모리 사용률이 높은 VM" -- "사용률" 은 VM 자기 % 다. 호스트 기준 표현은 점유율·%에만 이긴다(QA 2차 11-04).
     _ASKS_RATE = re.compile(r"사용률|이용률|utiliz", re.I)
     _DS_USED_PCT = "capacity|usedSpacePct"
+    _DS_FREE = "diskspace|freespace"
+
+    def _free_pct_asked(self, stat_key: str, kind: Optional[str], request: str, threshold) -> bool:
+        """데이터스토어 여유의 문턱을 % 로 말했는가("여유 공간이 20% 미만인"). freespace 는 GB 라 20% 를 20 GB 와 견주어 여유 13% 인 데이터스토어가 빠졌다
+        (158 12-28). GB·TB 를 함께 말했거나 변화("20% 이상 줄어든")를 물었으면 전 그대로.
+        Whether a datastore's free space is bounded in percent. The key is in GB, so 20% was compared with 20 GB and a datastore 13% free was
+        left out. As before when GB or TB is said too, or when a change is asked."""
+        if kind != "Datastore" or stat_key != self._DS_FREE or threshold is None or not 0 <= threshold[0] <= 100:
+            return False
+        said = re.findall(r"(\d+(?:\.\d+)?)\s*(?:%|퍼센트|프로(?![가-힣])|percent)", request, re.I)
+        return ([float(n) for n in said] == [threshold[0]] and not self._ASKS_GB.search(request)
+                and not self._detect_growth_mode(request) and not self._NEVER.search(request))
+
+    # "20% 미만이었던 적 없는": 한 번이라도의 반대라 아래 집계로는 답이 뒤집힌다. 전 그대로. / Never so: the opposite of the readings below, left as it was.
+    _NEVER = re.compile(r"적(?:이|은|도)?\s*(?:한\s*번도\s*)?없|never", re.I)
+    _EVER = re.compile(r"적(?:이|은|도)?\s*(?:한\s*번이라도\s*)?있|[았었였했]던|넘은\s*적|초과한\s*적|피크|peak|\bever\b", re.I)
+    # "최대 20% 이하"·"최소 50% 이상" 의 최대·최소는 문턱의 말이다("많아야·적어도"). / At most and at least belong to the bound.
+    _AT_MOST_LEAST = re.compile(r"(?:최대|최고)(?=\s*\d[\d.]*\s*(?:%|퍼센트)\s*(?:이하|미만))|(?:최소|최저)(?=\s*\d[\d.]*\s*(?:%|퍼센트)\s*(?:이상|초과|넘))")
+    # "최대 5개만 보여줘" 는 줄 수다: 최대 여유로 읽어 지금 여유 12% 인 데이터스토어가 빠졌다(QA 12-29). / Of the rows, not of the space.
+    _MOST_ROWS = re.compile(r"(?:최대|최소)\s*(?:\d+|[한두세네]|다섯|열)\s*(?:개|대|건|줄|곳)|max(?:imum)?\s*\d+(?!\s*[%\d.])", re.I)
+    _MOST_FREE = re.compile(r"최고|최대|가장\s*(?:높았|컸|많았|넉넉했)|maximum(?!\s*\d)|highest\s*ever", re.I)
+    _LEAST_FREE = re.compile(r"최저|최소|가장\s*(?:낮았|작았|적었)|minimum(?!\s*\d)|lowest\s*ever", re.I)
+
+    def _free_pct_rollup(self, request: str, over: bool) -> str:
+        """여유 N% 를 사용률로 읽을 때의 집계. 방향이 뒤집힌다: 최대 여유는 최소 사용률이고, "50% 이상이었던 적" 은 여유가 가장 많던 때를,
+        "20% 미만이었던 적" 은 가장 적던 때를 본다. 피크를 말하지 않았으면 평균.
+        The roll-up of the used % that a free % is read from, which turns round: the most free is the least used."""
+        text = self._MOST_ROWS.sub(" ", self._AT_MOST_LEAST.sub(" ", request or ""))
+        if self._MOST_FREE.search(text):
+            return "MIN"
+        if self._LEAST_FREE.search(text):
+            return "MAX"
+        if self._EVER.search(text):
+            return "MIN" if over else "MAX"
+        return "AVG"
+
     # "사용률·%" 는 비율이다. "사용량이 가장 많은" 은 GB 가 맞다(가장 큰 vSAN 이 1위) -- 비율 낱말이 없으면 그대로 둔다.
     # 비율 낱말이 있으면 "용량 사용률", "사용량 80% 이상" 도 % 다: GB 로 두면 80% 를 80 GB 와 견줬다(독립 QA 10-25).
     # GB·TB 단위를 말했을 때만 GB.
@@ -2526,7 +4018,7 @@ class ToolService:
         """질문에 개수(Top 5, 상위 3개)가 명시됐는지. _detect_top_n 은 없어도
         기본 5 를 돌려주므로 여기서 따로 본다."""
         import re
-        low = request.lower()
+        low = asked_shapes.counts_in_digits(request).lower()
         return bool(re.search(r"(?:top|상위|하위)\s*\d+", low)
                     or re.search(r"\d+\s*(?:개(?!월)|대|건)", low))
 
@@ -2636,6 +4128,40 @@ class ToolService:
                 row["호스트"] = host_of[rid]
         return rows
 
+    # 언더사이즈 쪽 낱말과, 반대쪽·일반 낱말. "undersized VM rightsizing 권장" 은 일반 낱말 rightsizing 이, "UNDERSIZED VM (oversized 아님)"·
+    # "과다 할당 말고 할당이 부족한 VM" 은 물리친 낱말이 먼저 맞아 OVERSIZED 목록이었다(#1164: 부족한 VM 을 물었는데 과다 할당 69개).
+    # The undersized words, and the other side's and the generic ones. In "undersized VM rightsizing 권장" the generic word,
+    # in "과다 할당 말고 할당이 부족한 VM" the word turned down, was matched first and gave the OVERSIZED list (#1164).
+    _UNDERSIZED = re.compile(r"언더\s?사이즈|under-?\s?sized?|under-?provision|사이즈 증설|크기 증설|증설 권장|늘려야")
+    _OVERSIZED_SAID = re.compile(r"오버\s?사이즈|over-?\s?sized?|over-?provision|오버\s?프로비저닝|과다\s?(?:할당|배정)|과할당|사이즈 축소|크기 축소|축소 권장"
+                                 r"|다운\s?사이즈|downsize|줄여도")
+    _SIDE_REFUSED = re.compile(r"(?:드|된|한)?\s*\)?\s*(?:vm|가상\s*머신)?(?:은|는|이|가|을|를)?\s*(?:말고|빼고|제외|아니|아닌|아님)")
+    # 한국어 "할당이 부족한" 은 무엇의 할당인지가 여럿이다("라이선스·IP·vGPU 할당 부족"): VM 과 묻는 말만 남을 때만(허용 목록).
+    # "할당이 부족한" may be of licences, addresses or vGPU: taken only with a VM word and asking words left (an allow-list).
+    _ALLOCATED_SHORT = re.compile(r"(?:할당|배정)(?:된)?(?:이|량이)?\s*(?:부족|모자란|모자라)(?:한|하게|해|된)?|과소\s?(?:할당|배정)(?:된|한)?")
+    _ALLOCATED_REST = re.compile(r"(?:자원|리소스|cpu|vcpu|메모리|목록|리스트|현황|있어|있나|있는지|있습니까|몇|개|개야|대|대야|보여줘|보여|알려줘|알려|줘|좀|현재|지금"
+                                 r"|전체|것|거|대상|말고|은|는|이|가|의|과|와|요)*")
+
+    def _asks_undersized(self, low: str) -> bool:
+        """부족한 쪽만 묻는가: 부족 낱말이 있고, 과다 낱말은 없거나 물리쳤다. 둘 다 물었으면 아니다(전과 같이 과다 쪽).
+        Whether only the undersized side is asked: its word is there and the oversized word is absent or turned down."""
+        def asked(rx, text):
+            return any(not self._SIDE_REFUSED.match(text, m.end()) and not re.search(r"(?<![a-z])not\s+$", text[:m.start()])
+                       for m in rx.finditer(text))
+        if asked(self._OVERSIZED_SAID, low):
+            return False
+        if asked(self._UNDERSIZED, low):
+            return True
+        if not asked(self._ALLOCATED_SHORT, low):       # "할당이 부족한 VM 말고": 물리친 쪽이다 / the side turned down
+            return False
+        rest, short = self._ALLOCATED_SHORT.subn(" ", low)
+        rest, vm = re.subn(r"(?<![a-z])vms?(?![a-z])|가상\s*머신", " ", self._OVERSIZED_SAID.sub(" ", rest))
+        return bool(short and vm) and all(self._ALLOCATED_REST.fullmatch(t) for t in re.split(r"[\s,.?!()]+", rest))
+
+    _OVERSIZED_WORDS = ("오버사이즈", "오버 사이즈", "oversized", "사이즈 축소", "크기 축소", "축소 권장", "다운사이즈", "downsize",
+                        "rightsiz", "right-siz", "right siz", "라이트사이즈", "라이트 사이즈", "적정 크기", "줄여도", "과다 할당", "과다할당",
+                        "과할당", "과다 배정", "overprovision", "over-provision", "오버프로비저닝", "오버 프로비저닝")
+
     def _detect_optimization(self, request: str):
         """Operations 의 Reclaim / Rightsizing 판정을 묻는 질문인지.
 
@@ -2653,14 +4179,15 @@ class ToolService:
             ("reclaim", reason) / ("rightsize", reason) / None
         """
         low = request.lower()
+        if not re.search(r"데이터\s*스토어|datastore|디스크|스토리지|호스트|(?<![a-z])(?:hosts?|esxi?)(?![a-z])|클러스터|cluster", low):
+            # "과대 할당된 VM" 도 과다 할당이다. 데이터스토어·호스트의 과대 프로비저닝은 VM 권장 표가 답이 아니다. / A datastore's or host's is no matter of VM rightsizing.
+            if not re.search(r"말고|빼고|빼\s|제외|아닌|안\s*(?:된|돼)|되지\s*않|외의|뜻|의미|이란|뭐야|무엇|방법", low):
+                low = re.sub(r"과대\s?(?:할당|배정|프로비저닝)|과다\s?프로비저닝", "과다 할당", low)
+        if self._asks_undersized(low):
+            return ("rightsize", "UNDERSIZED")
         # "Right-sizing"(하이픈)·"과다 할당" 을 몰라 "회수 가능한 자원량" 만 보고 Reclaim
         # (유휴 0개)으로 갔다 -- 실제 오버사이즈는 26개(2026-10-08 질문 14).
-        if any(w in low for w in ("오버사이즈", "오버 사이즈", "oversized", "사이즈 축소",
-                                  "크기 축소", "축소 권장", "다운사이즈", "downsize",
-                                  "rightsiz", "right-siz", "right siz", "라이트사이즈",
-                                  "라이트 사이즈", "적정 크기", "줄여도", "과다 할당", "과다할당",
-                                  "과할당", "과다 배정", "overprovision", "over-provision",
-                                  "오버프로비저닝", "오버 프로비저닝")):
+        if any(w in low for w in self._OVERSIZED_WORDS):
             return ("rightsize", "OVERSIZED")
         if any(w in low for w in ("언더사이즈", "undersized", "사이즈 증설", "크기 증설",
                                   "증설 권장", "늘려야")):
@@ -2683,7 +4210,7 @@ class ToolService:
         return None
 
     @_offers("optimization")
-    async def _optimization_query(self, request: str, mode: str, reason: str):
+    async def _optimization_query(self, request: str, mode: str, reason: str, name: str = ""):
         """Reclaim / Rightsize 목록을 datacenter 마다 페이지로 모아 돌려준다."""
         op = self.index.get("getReclaimData" if mode == "reclaim" else "getRightsizeData")
         if op is None:
@@ -2691,12 +4218,18 @@ class ToolService:
                     "detail": f"{mode} 오퍼레이션이 이 Operations 스펙에 없습니다."}
         dcs = await self.invoke_api("getResources", query={"resourceKind": "Datacenter"},
                                     limit=50, budget=200000)
+        failed = self._list_read_failed(dcs, "Datacenter 목록", "datacenter list")
+        if failed is not None:
+            return failed
         dc_records = _as_records(dcs.get("data"))
         dc_ids = [(r.get("id") or r.get("identifier"), r.get("name"))
                   for r in dc_records if (r.get("id") or r.get("identifier"))]
         if not dc_ids:
             return {"error": "not_found", "detail": "Datacenter 리소스를 찾지 못했습니다."}
         items, total = [], 0
+        # 읽은 것은 내고 못 읽은 것은 첫 줄에 말한다: 하나가 실패했다고 읽은 표를 버리지 않고, 말없이 짧은 표도 내지 않는다(#1164 2회차).
+        # What was read is shown and what was not is said on the first line; only nothing read at all is a failure.
+        unread, cut = [], []
         for dc_id, dc_name in dc_ids:
             page = 0
             while True:
@@ -2704,8 +4237,13 @@ class ToolService:
                     op.op_id, path_params={"id": dc_id},
                     query={"reason": reason, "page": page, "pageSize": 100},
                     budget=500000)
+                failed = self._list_read_failed(out, "Rightsizing·Reclaim 목록", "optimization list")
                 data = out.get("data")
-                if not isinstance(data, dict):
+                if failed is not None or not isinstance(data, dict):
+                    if page == 0:
+                        unread.append((str(dc_name), failed))
+                    else:
+                        cut.append(str(dc_name))
                     break
                 got = data.get("reclaimRightsizeResources") or []
                 for it in got:
@@ -2716,6 +4254,32 @@ class ToolService:
                 if not got or len(items) >= total or page > 20:
                     break
                 page += 1
+        if len(unread) == len(dc_ids):
+            return next((f for _, f in unread if f is not None), None) or self._list_read_failed(
+                {"error": "no_body"}, "Rightsizing·Reclaim 목록", "optimization list")
+        partly = ""
+        if mode == "rightsize":
+            whose = [n for n in asked_answers.names_said(f"{request} {name}") if n not in scope.excluded(request)]
+            mine = [it for it in items if any(first_label(it.get("name")) == first_label(n) for n in whose)]
+            if mine:
+                partly += f" '{scope.few(whose)}' 만(전체 {len(items)}개 중)."
+                items = mine
+            elif whose:
+                # 목록에 없는 이름의 답이 다른 VM 72개의 표였다(159 12-29). / The table of 72 other VMs was the answer for a VM not on it.
+                held = await self._kinds_of(whose[0]) if len(whose) == 1 else set()
+                if held == {"VirtualMachine"} and not unread and len(items) >= total:
+                    said = "줄일 여유가 있다고 본" if reason == "OVERSIZED" else "늘려야 한다고 본"
+                    return {"status": "ok", "ok": True,
+                            "reply": f"{whose[0]} 은(는) Operations 가 {said} VM(Rightsizing {reason}) {len(items)}개에 없습니다(not on the list). "
+                                     f"이 VM 의 권장 크기는 읽지 않았습니다. 전체는 '{'과다 할당' if reason == 'OVERSIZED' else '할당이 부족한'} VM' 으로 물어봐 주세요.",
+                            "used": {"op_id": op.op_id, "reason": reason, "name": whose[0]}}
+                partly += f" '{scope.few(whose)}' 로 거르지 않은 전체입니다(not filtered by it)."
+        if unread:
+            partly += (f" Datacenter {len(dc_ids)}개 중 {len(unread)}개 읽지 못함(not read): "
+                       + ", ".join(n for n, _ in unread[:3]) + (" …" if len(unread) > 3 else "") + ".")
+        if cut:
+            partly += (f" {', '.join(cut[:3])}{' …' if len(cut) > 3 else ''} 목록의 뒤쪽 읽지 못함(later pages not read)"
+                       f": 전체 {total}개 중 {len(items)}개만.")
         # 답은 완성된 reply(첫 줄 + 표). 예전에는 영어 키 JSON 행이라 1,000자에 26개 중
         # 2개만 들어갔고, 권장 크기는 모델이 현재-회수량을 빼서 만들어야 했다(질문 14).
         def num(x):
@@ -2749,6 +4313,9 @@ class ToolService:
                     ("기준(Basis)", "Operations Reclaim 판정값")]
         else:
             rows = []
+            # API 는 두 판정에 같은 필드(reclaimableCpu·reclaimableMemory)를 쓴다. 부족한 VM 에서는 더할 양이라 "회수" 가 거꾸로였다(#1164).
+            # The API uses the same fields for both verdicts; for an undersized VM they are what to add, not to reclaim (#1164).
+            change = "회수 vCPU / GB(Reclaim)" if reason == "OVERSIZED" else "추가 권장 vCPU / GB(Add)"
             for it in items:
                 cpu, rcpu = it.get("allocatedCpu"), it.get("reclaimableCpu")
                 mem, rmem = it.get("allocatedMemory"), it.get("reclaimableMemory")
@@ -2763,7 +4330,7 @@ class ToolService:
                     "MEM GB Current->Recommended(현재->권장)": (
                         f"{num(mem)}->{num(mem + sign * rmem)}"
                         if isinstance(mem, (int, float)) and isinstance(rmem, (int, float)) else num(mem)),
-                    "회수 vCPU / GB(Reclaim)": f"{num(rcpu)} / {num(rmem)}",
+                    change: f"{num(rcpu)} / {num(rmem)}",
                     "_key": (rcpu or 0, rmem or 0)})
             rows.sort(key=lambda r: r["_key"], reverse=True)
             for r in rows:
@@ -2781,6 +4348,10 @@ class ToolService:
         used = {"op_id": op.op_id, "method": "GET", "path": op.full_path,
                 "reason": reason, "datacenters": [n for _, n in dc_ids]}
 
+        if partly:
+            used["partial"] = partly.strip()
+        head += partly
+
         def build(kept, dropped):
             shown = [("표시(Shown)", f"{len(kept)} / {len(rows)}")] if dropped else []
             line = head + (" " + paging.rest_note(len(kept), len(rows)) if dropped else "")
@@ -2791,8 +4362,8 @@ class ToolService:
         if not rows:
             return build([], 0)
         result = self._fit_items(rows, build)
-        paging.remember(f"Operations Rightsizing·Reclaim {reason}", rows, result.get("showing", len(rows)),
-                        self.config.paging)
+        paging.remember("Operations Rightsizing UNDERSIZED" if reason == "UNDERSIZED" else f"Operations Rightsizing·Reclaim {reason}", rows, result.get("showing", len(rows)),
+                        self.config.paging, caveat=partly)
         return result
 
     _RECLAIM_WORDS = ("회수", "reclaim", "총량", "합계", "합산", "총 vcpu", "총 메모리",
@@ -2896,8 +4467,88 @@ class ToolService:
     )
     _VSAN_RESYNC_STATUS = "vsan|resync|status"
 
+    _VSAN_USAGE_SAID = re.compile(r"사용률|사용량|usage|used|얼마나\s*찼")
+    _VSAN_USAGE_WORDS = re.compile(
+        r"v\s*san|브이샌|클러스터|cluster|데이터\s*스토어|datastore|용량|capacity|사용률|사용량|usage|used|얼마나\s*찼(?:어|나|니|는지)?"
+        r"|현재|지금|current|what\s+is|what's|show\s+me|show|the|please|percent|퍼센트"
+        r"|알려\s*(?:줘|주세요|줄래)|보여\s*(?:줘|주세요|줄래)|확인\s*(?:해\s*줘|해\s*주세요)|얼마(?:야|예요|에요|인가요|나\s*돼|나\s*되|니|지)?"
+        r"|어때|인가요|이야|예요|에요|입니까")
+    # 조사는 받은 낱말에 붙은 것만 뗀다 -- 한 글자 조사를 어디서나 떼었더니 "가용량"(가+용량)이 통과했다(#960 r2 N5).
+    # A particle is taken off only where it is attached to a word taken: stripped anywhere, "가용량" passed as 가 + 용량.
+    _VSAN_USAGE_REST = re.compile(r"\x00[은는이가의을를도]?|[\s?.!,%~()\[\]'\"-]")
+
+    def _vsan_usage_lead(self, request: str, name: str, rows: List[Dict[str, Any]], cut: bool) -> str:
+        """The usage sentence for the first line, or "" when the sentence asks anything but the vSAN usage."""
+        low = request.lower()
+        if not self._VSAN_USAGE_SAID.search(low):
+            return ""
+        # 클러스터 하나를 가리켰으면 그 클러스터의 값이다 -- 문장의 이름이든 name 인자든("ks-wld-cl02 vSAN 사용률" 과
+        # name="ks-wld-cl02" 에 다른 클러스터의 최고값이 머리였다, r1 F2·r2 N1). 이름은 모든 행의 긴 것부터, 이름 글자에 붙지
+        # 않은 자리에서만 맞춘다("mgmt" 가 "mgmt-cluster" 안에서 맞았다, N2). 같은 이름의 행이 둘이거나 가리킨 것이 둘이면
+        # 어느 것인지 모른다(N3).
+        # One cluster pointed at -- in the sentence or by `name` -- is the one answered. Names are matched longest first
+        # over all rows and never inside a longer name; two rows of one name, or two clusters pointed at, is not knowing.
+        keys: Dict[str, List[int]] = {}
+        for n, r in enumerate(rows):
+            full = str(r.get("이름") or "").lower().strip()
+            inner = re.sub(r"^vsan\s*cluster\s*\((.*)\)$", r"\1", full).strip()
+            for key in {full, inner} - {""}:
+                keys.setdefault(key, []).append(n)
+        pointed: set = set()
+
+        def only_words(text: str) -> bool:
+            return not self._VSAN_USAGE_REST.sub("", self._VSAN_USAGE_WORDS.sub("\x00", text))
+        for key in sorted(keys, key=len, reverse=True):
+            # 이름이 받는 낱말뿐이면("vSAN", "Cluster") 문장의 그 낱말은 제품·종류를 말한 것이다 -- 이름으로 읽었더니 모든 사용률
+            # 질문이 그 클러스터로 고정됐다(#960 r3 N6). 그런 클러스터는 name 인자로만 가리킨다.
+            # A name made of the words taken ("vSAN", "Cluster") is the product or the kind in a sentence, not that cluster.
+            # 낱말이 공백으로만 이어진 맨 이름일 때만 -- 이음표·괄호가 든 "vSAN-Cluster"·"vSAN Cluster(vSAN-Cluster)" 는 적힌 그대로가
+            # 이름이다(구두점을 지우고 판정했더니 그것까지 건너뛰어 지목한 클러스터 대신 최고값이 왔다, #961 r1 F1).
+            # Only a bare name of words joined by spaces: "vSAN-Cluster" written out is a name.
+            # 토큰 하나하나가 받는 낱말일 때만 -- 붙여 쓴 "vSANCluster" 도 적힌 그대로 이름이다(#961 r2 N2).
+            # Each token a word taken: "vSANCluster" written as one is a name too.
+            if all(self._VSAN_USAGE_WORDS.fullmatch(t) for t in key.split()):
+                continue
+            found = re.search(r"(?<![a-z0-9_-])" + re.escape(key) + r"(?![a-z0-9_]|-[a-z0-9])", low)
+            if found:
+                if len(keys[key]) > 1:
+                    return ""
+                pointed.add(keys[key][0])
+                # 받은 낱말의 자리로 둔다 -- 공백으로 바꿨더니 "ks-wld-cl02의 vSAN 사용률" 의 조사가 붙을 데가 없어 남았다(N7).
+                # Left as a word taken, so the particle after the name is attached to something.
+                low = low[:found.start()] + "\x00" + low[found.end():]
+        want = (name or "").lower().strip()
+        # name 이 제품·종류 낱말뿐이면("vSAN", "vSAN Cluster") 가리킨 것이 없는 것이다(N8) -- 그 이름의 클러스터가 꼭 하나일 때는 그것.
+        # A `name` of product or kind words alone points at nothing, unless one cluster has exactly that name.
+        if want and only_words(want) and len(keys.get(want, [])) != 1:
+            want = ""
+        if want:
+            if len(keys.get(want, [])) != 1:
+                return ""              # a `name` that is no one vSAN cluster here: the head line stays as it was
+            pointed.add(keys[want][0])
+        # "가용(량)" 은 조사 가 + 용량 이 아니다. 조사 뒤를 붙여 쓴 "사용률은얼마야" 까지 막던 꼴을 걷고 이 낱말만 본다(#961 r2 N1).
+        # "가용(량)" is not the particle 가 + 용량; only this word is looked at, not every particle before a word taken.
+        if len(pointed) > 1 or "가용" in low or not only_words(low):
+            return ""
+        have = [r for r in rows if isinstance(r.get("사용률(%)"), (int, float))]
+
+        def said(r):
+            gb = r.get("사용량(GB)")
+            return f"{r['사용률(%)']}%" + (f"(사용 {gb:,.0f} GB)" if isinstance(gb, (int, float)) and gb >= 1 else "")
+        if pointed:
+            one = rows[next(iter(pointed))]
+            return f"{one.get('이름')} vSAN 사용률 {said(one)}" if one in have else ""
+        if len(rows) == 1:
+            return f"vSAN 사용률 {said(have[0])}" if have else ""
+        # 여럿이면 가장 높은 것 -- 값이 없는 클러스터가 있거나 목록이 잘렸으면 "최고" 라고 단정하지 않는다(F4).
+        # Several: the highest, never over clusters unread.
+        if not have or len(have) < len(rows) or cut:
+            return ""
+        top = max(have, key=lambda r: r["사용률(%)"])
+        return f"vSAN 사용률 최고 {top.get('이름') or '(이름 없음)'} {said(top)}"
+
     @_offers("vsan")
-    async def _vsan_query(self, request: str, budget):
+    async def _vsan_query(self, request: str, budget, name: str = ""):
         """vSAN 클러스터마다 사용률·사용량·resync 상태를 한 줄로.
 
         최신값은 지표마다 따로 묻는다. 한 번에 여러 지표를 물으면 응답의
@@ -2969,6 +4620,19 @@ class ToolService:
         note = (f"vSAN 클러스터 {len(kept)}개" + (f" -- 건강(Health) {tally}" if tally else "")
                 + f", Resync 진행 중 {resyncing}개입니다."
                 + (f" 값 없는 항목(no data): {', '.join(missing)}." if missing else ""))
+        # 사용률만 물었으면 그 수가 첫 줄에 -- 모델은 첫 줄만 옮기는데 "vSAN 사용률" 의 첫 줄이 Resync 수만 말했다(#943 7번).
+        # 받는 문장은 허용 목록이다: vSAN·종류·용량·사용률 낱말과 묻는 말(과 표에 있는 클러스터 이름 하나)을 떼고 남는 글자가 없을 때만.
+        # 이 경로는 "vsan + 사용률" 이면 무엇이든 받아서, 막는 낱말 둘만 두었더니 "vSAN CPU 사용률" 의 첫 줄이 디스크 사용률
+        # 17.97% 였다(#960 r1 F1). 모르는 낱말이 남으면 머리줄은 그대로다(#350 의 상태·Resync 머리줄 포함).
+        # Asked for the usage alone, the number leads. The sentences taken are an allow-list: nothing may be left once the
+        # vSAN, kind, capacity and usage words, the asking words and one cluster name from the table are taken out --
+        # with two blocking words only, "vSAN CPU 사용률" led with the disk usage.
+        lead = self._vsan_usage_lead(request, name, kept, bool(listing.get("showing")))
+        if lead:
+            note = lead + " -- " + note
+        # "vSAN CPU 사용률" 에 이 표만 나가 디스크 사용률이 CPU 값으로 읽혔다(#1170 Q-4). 물은 자원이 표에 없으면 같은 줄에서 말한다.
+        # This table alone answered "vSAN CPU 사용률", and its disk usage read as the CPU's (#1170 Q-4): said on that line.
+        note += self._vsan_not_in_table(request)
         used = {"op_id": latest_op.op_id if latest_op else None,
                 "resourceKind": "VirtualSANDCCluster",
                 "statKeys": [k for _, k, _ in self._VSAN_STATS] + [self._VSAN_RESYNC_STATUS]}
@@ -2980,6 +4644,24 @@ class ToolService:
             return {"status": "ok", "ok": True,
                     "reply": self._reply_with_table(line, kept_rows), "used": used}
         return self._fit_items(kept, build)
+
+    # vSAN 표(용량·Resync·건강)에 열이 없는 자원. 물리친 자원("CPU 말고 vSAN 사용률")은 물은 것이 아니다.
+    # Resources the vSAN table (capacity, resync, health) has no column for. One turned down was not asked for.
+    _VSAN_NO_COLUMN = (("CPU", r"(?<![a-z])cpu(?![a-z])|씨피유"), ("메모리", r"메모리|(?<![a-z])(?:memory|ram)(?![a-z])"),
+                       ("네트워크", r"네트워크|(?<![a-z])network(?![a-z])"), ("캐시", r"캐시|(?<![a-z])cache(?![a-z])"),
+                       ("스왑", r"스왑|(?<![a-z])swap(?![a-z])"))
+    _TURNED_DOWN = re.compile(r"\s*(?:사용률|사용량|usage)?\s*(?:은|는|이|가|을|를)?\s*(?:말고|빼고|제외|아니|아닌|필요\s*없|상관\s*없)")
+
+    @classmethod
+    def _vsan_not_in_table(cls, request: str) -> str:
+        """" CPU 사용률은 이 표에 없습니다 …" for a resource the sentence asks for and the vSAN table does not hold, else ""."""
+        low = (request or "").lower()
+        asked = [word for word, rx in cls._VSAN_NO_COLUMN
+                 if any(not cls._TURNED_DOWN.match(low, m.end()) for m in re.finditer(rx, low))]
+        if not asked:
+            return ""
+        said = f" {'·'.join(asked)} 값은 이 답에 없습니다(not in this answer) -- 이 표는 vSAN 용량과 Resync 입니다."
+        return said + (f" 호스트의 값은 \"호스트별 {asked[0]} 사용률\" 로 물어보세요." if asked[0] in ("CPU", "메모리") else "")
 
     # HA / Admission Control 질문. "슬롯 방식과 퍼센트 방식 중 우리 환경에
     # 어느 쪽이 맞아?" 에 모델이 tool 을 아예 안 불렀다(2026-10-07). 사실(현재
@@ -2999,6 +4681,23 @@ class ToolService:
         ("현재 여유 메모리(%)", "configuration|dasConfig|currentMemoryFailoverResourcesPercent"),
         ("호스트 수", "summary|total_number_hosts"),
     )
+
+    # 슬롯과 퍼센트를 견주는 문장, 또는 Admission Control 의 설정. 알림·이벤트·사용률·정의·원인을 묻는 문장은 그 경로의 것이다 -- "admission
+    # control 위반 알림 있어?"·"메모리 슬롯 사용률 퍼센트" 가 설정 표였다(#1164 QA P2-5).
+    # The slot / percentage choice or the admission control setting. Alerts, events, usage, a definition or a cause keep
+    # their own routes: "admission control 위반 알림 있어?" got the settings table (#1164 QA P2-5).
+    # 거절 낱말은 따로 본다: 한 정규식의 (?!.*…) 은 search 가 그 낱말 뒤에서 다시 시작해, 앞에 온 "알림 중 admission control …" 을 놓쳤다(2회차).
+    # The refusing words are a check of their own: as a (?!.*…) in one pattern, search restarted past a word that came first.
+    _ADMISSION = re.compile(r"admission\s*control|어드미션\s*컨트롤|(?=.*(?:슬롯|slot))(?=.*(?:퍼센트|percent|퍼센티지|백분율|비율|%))", re.I | re.S)
+    _ADMISSION_NOT = re.compile(r"알림|알람|경보|경고|이벤트|사용률|사용량|이용률|정의|원인|때문|위반|실패|오류|에러|(?<![a-z])(?:alerts?|alarms?|events?"
+                                r"|usage|utili[sz]ation|definitions?|violat\w*|fail\w*|errors?)(?![a-z])", re.I)
+
+    def _asks_admission(self, request: str) -> bool:
+        return bool(self._ADMISSION.search(request)) and not self._ADMISSION_NOT.search(request)
+
+    _CLUSTER_SHAPE = re.compile(r"(?<![a-z0-9_.\-])[a-z0-9][a-z0-9_.\-]*-(?:cl|cluster)-?\d+(?:-[a-z0-9]+)*(?![a-z0-9_\-])")
+    # name 에 온 종류·판정 낱말(객체 이름이 아니다). / Kind and verdict words sent as `name`: no object's name.
+    _NOT_AN_OBJECT = re.compile(r"(?:(?:under|over)-?\s?sized?|rightsizing|언더\s?사이즈드?|오버\s?사이즈드?|vms?|가상\s*머신)(?:\s*vms?)?", re.I)
 
     def _asks_about_ha(self, request: str) -> bool:
         """HA / Admission Control 설정을 묻는 질문인지. "ha" 두 글자만으로는
@@ -3030,8 +4729,17 @@ class ToolService:
         # 을 "최후 경고" 로 적고 결론 "퍼센트 방식" 을 "슬롯 방식" 으로 뒤집었다. 영어만 주니
         # 정확했지만 사용자가 한국어를 원했다 -- 결론은 영어 낱말(PERCENTAGE/SLOT)이 기준.
         # "클러스터"·"판단" 은 render 가 찾는 내부 키라 그대로 둔다.
+        # 읽지 못한 것은 0 도 빠진 행도 아니라 "읽지 못함" 이고, 그 값에 기대는 슬롯 수와 권장은 판단 보류다(#1164 2회차).
+        # What was not read is neither 0 nor a missing row; slots and the recommendation that rest on it are held back.
+        unread = r.get("unread") or set()
+        none, absent = "읽지 못함(not read)", "값 없음(no value)"
+
+        def pct(key):
+            return f"{r[key]}%" if key in r else none if key in unread else absent
         items = [("클러스터", name)]
-        if r.get("HA") == "꺼짐":
+        if "policy" in unread:
+            items.append(("현재 설정(Current policy)", none))
+        elif r.get("HA") == "꺼짐":
             items.append(("현재 설정(Current policy)", "HA 꺼짐(disabled)"))
         elif r.get("Admission Control") == "꺼짐":
             items.append(("현재 설정(Current policy)", "Admission Control 꺼짐(disabled)"))
@@ -3041,20 +4749,50 @@ class ToolService:
             items.append(("현재 설정(Current policy)",
                           (f"PERCENTAGE (estimated), host failures tolerated: {r.get('허용 호스트 장애(대)', '?')}, "
                            f"CPU {r.get('예약 CPU(%)', '?')}% / MEM {r.get('예약 메모리(%)', '?')}% 예약(reserved)")))
-        if "현재 여유 CPU(%)" in r or "현재 여유 메모리(%)" in r:
+        elif "HA" in r:
+            items.append(("현재 설정(Current policy)", f"HA {r['HA']}, Admission Control {r.get('Admission Control', '?')}, "
+                                                       "예약 비율 값 없음(no percentage value)"))
+        elif "hosts_n" in r:
+            items.append(("현재 설정(Current policy)", absent))
+        room = [pct("현재 여유 CPU(%)"), pct("현재 여유 메모리(%)")]
+        if "현재 여유 CPU(%)" not in r and "현재 여유 메모리(%)" not in r:
+            if "hosts_n" in r:
+                items.append(("장애 후 여유(Failover headroom)", room[0] if room[0] == room[1] else f"CPU {room[0]} / MEM {room[1]}"))
+        else:
             # "여유" 만 적었더니 qwen 이 사용률로 읽었다(2026-10-07) -- "not usage" 를 값에.
             items.append(("장애 후 여유(Failover headroom)",
-                          f"CPU {r.get('현재 여유 CPU(%)', '?')}% / MEM {r.get('현재 여유 메모리(%)', '?')}% "
+                          f"CPU {room[0]} / MEM {room[1]} "
                           f"여유(free)"))
         sizes = r.get("hosts_gb") or []
         uneven = len(set(sizes)) > 1
-        if sizes:
-            items.append(("호스트(Hosts)", f"{len(sizes)}대 (MEM " + ", ".join(
-                f"{gb} GB {sizes.count(gb)}대" for gb in sorted(set(sizes), reverse=True)) + ")"))
+        n_hosts = r.get("hosts_n", len(sizes))
+        if "hosts" in unread:
+            items.append(("호스트(Hosts)", none))
+        elif n_hosts:
+            parts = [f"{gb} GB {sizes.count(gb)}대" for gb in sorted(set(sizes), reverse=True)]
+            if len(sizes) < n_hosts:
+                parts.append(f"{n_hosts - len(sizes)}대 {none if 'sizes' in unread else absent}")
+            items.append(("호스트(Hosts)", f"{n_hosts}대 (MEM " + ", ".join(parts) + ")"))
         n_vm, n_on = r.get("vms", 0), r.get("vms_on", 0)
         cpu_n, cpu_max, cpu_vm = r.get("cpu_res", (0, 0, None))
         mem_n, mem_max, mem_vm = r.get("mem_res", (0, 0, None))
-        if n_vm:
+        held = []               # 슬롯·권장이 기대는데 읽지 못한 것 / what the slots and the verdict rest on and was not read
+        if "hosts" in unread:
+            held.append("호스트 목록(hosts)")
+        if "vms" in unread:
+            held.append(f"호스트 {r.get('hosts_lost')}대의 VM 목록(VM list)")
+        if "vmprops" in unread:
+            held.append("VM 전원·예약(power, reservation)")
+        if "caps" in unread and (cpu_n or mem_n):
+            held.append("호스트 용량(host capacity)")
+        if "policy" in unread and (cpu_n or mem_n):
+            held.append("허용 호스트 장애 수(host failures tolerated)")
+        no_values = not held and r.get("no_vm_values")       # 어느 VM 에도 전원·예약 값이 없다 -- 예약 0 대가 아니다 / no VM has one
+        if no_values:
+            items.append(("VM(VMs)", f"total {n_vm}, 전원·예약(power, reservation) {absent}"))
+        elif unread & {"hosts", "vms", "vmprops"}:
+            items.append(("VM(VMs)", (f"total {n_vm}, 전원·예약(power, reservation) " if unread & {"hosts", "vms", "vmprops"} == {"vmprops"} else "") + none))
+        elif n_vm:
             items.append(("VM(VMs)", f"powered-on {n_on} / total {n_vm}, "
                                      f"예약 VM(reserved): MEM {mem_n}, CPU {cpu_n}"))
             if mem_n and cpu_n and mem_vm == cpu_vm:
@@ -3066,7 +4804,9 @@ class ToolService:
         # 슬롯 추정 -- 예약이 있을 때만(없으면 기본 최소 슬롯이라 숫자가 뜻이 없다).
         usable = None
         caps = r.get("host_caps") or []
-        if caps and (cpu_n or mem_n):
+        if held:
+            items.append(("슬롯(Slot estimate)", "판단 보류(N/A)"))
+        elif caps and (cpu_n or mem_n):
             per_host = sorted((min(int(c // cpu_max) if cpu_n else 10 ** 6,
                                    int(m // mem_max) if mem_n else 10 ** 6)
                                for c, m in caps), reverse=True)
@@ -3081,7 +4821,11 @@ class ToolService:
         reserved = max(mem_n, cpu_n)
         also = (" Host sizes differ."
                 if uneven else "")
-        if not n_vm:
+        if held:
+            verdict = f"판단 보류(N/A) -- {', '.join(held)} {none}"
+        elif no_values:
+            verdict = f"판단 보류(N/A) -- VM 전원·예약(power, reservation) {absent}"
+        elif not n_vm:
             verdict = "판단 보류(N/A) -- VM 예약 정보 0건(no data)"
         elif usable is not None and usable < n_on:
             verdict = (f"퍼센트 방식(PERCENTAGE). 슬롯 방식(SLOT)이면 VM ~{usable}대 vs powered-on VM {n_on}대."
@@ -3096,17 +4840,24 @@ class ToolService:
             verdict = ("슬롯(SLOT) 또는 퍼센트(PERCENTAGE) 둘 다 가능. 예약이 여러 VM 에 걸림."
                        + (" Host sizes differ."
                           if uneven else ""))
+        if not held and (cpu_n or mem_n) and r.get("caps_absent"):
+            verdict += f" 호스트 {n_hosts}대 중 {r['caps_absent']}대 용량 값 없음(no capacity value)."
         items.append(("판단", verdict))
         return [{"항목": k, "값": v} for k, v in items]
 
     async def _latest_props(self, ids, keys) -> dict:
+        return (await self._latest_props_checked(ids, keys))[0]
+
+    async def _latest_props_checked(self, ids, keys) -> Tuple[dict, str]:
         """id -> {속성키: 마지막 값}. 속성 응답의 statKey 는 문자열이라 redact 의
-        "key" 규칙에 안 가린다(지표 응답과 달리 여러 키를 한 번에 물어도 된다)."""
+        "key" 규칙에 안 가린다(지표 응답과 달리 여러 키를 한 번에 물어도 된다).
+        둘째는 조회가 실패한 이유 또는 "" -- 빈 dict 만으로는 실패와 값 없음이 같아 보인다.
+        The second value is why the read failed, or "": an empty dict alone looks the same for a failure and for no value."""
         prop_op = (self.index.get("queryLatestPropertiesOfResources")
                    or self.index.get("post_suite_api_api_resources_properties_latest_query"))
         got = {}
         if prop_op is None or not ids:
-            return got
+            return got, ""
         out = await self.invoke_api(prop_op.op_id,
                                     body={"resourceIds": list(ids), "propertyKeys": list(keys)},
                                     budget=500000)
@@ -3117,7 +4868,7 @@ class ToolService:
                 vals = it.get("values") or it.get("data") or []
                 if vals and isinstance(it.get("statKey"), str):
                     got.setdefault(v.get("resourceId"), {})[it["statKey"]] = vals[-1]
-        return got
+        return got, self._read_failed(out)
 
     async def _relationship(self, rid, rel: str) -> Dict[str, Any]:
         """관계 조회 하나(rel: parents/children). _REL_CACHE 범위 안이면 같은 (rid, rel) 은 한 번만 부른다.
@@ -3275,19 +5026,23 @@ class ToolService:
     @_offers("gpu")
     async def _gpu_query(self, request: str, budget):
         """GPU 호스트마다 GPU 장치·모드·GPU 메모리 예약, vGPU VM 마다 프로파일."""
-        hosts = {(r.get("id") or r.get("identifier")): r.get("name")
-                 for r in _as_records((await self.invoke_api(
-                     "getResources", query={"resourceKind": "HostSystem"}, limit=500,
-                     budget=500000)).get("data"))
+        listing = await self.invoke_api("getResources", query={"resourceKind": "HostSystem"}, limit=500, budget=500000)
+        failed = self._list_read_failed(listing, "호스트 목록", "host list")
+        if failed is not None:
+            return failed
+        hosts = {(r.get("id") or r.get("identifier")): r.get("name") for r in _as_records(listing.get("data"))
                  if r.get("id") or r.get("identifier")}
         if not hosts:
             return {"error": "not_found", "detail": "HostSystem 리소스를 찾지 못했습니다."}
+
+        unread: List[Dict[str, Any]] = []
 
         async def latest(key):
             # 지표 응답의 statKey 는 redact 가 가려서 한 번에 한 키씩 묻는다.
             out = await self.invoke_api("post_suite_api_api_resources_stats_latest_query",
                                         body={"resourceId": list(hosts), "statKey": [key]},
                                         budget=500000)
+            unread.append(self._list_read_failed(out, "호스트 GPU 지표", "host GPU metrics"))
             data = out.get("data")
             got = {}
             for v in (data.get("values") or []) if isinstance(data, dict) else []:
@@ -3298,18 +5053,24 @@ class ToolService:
             return got
 
         n_gpu = await latest("gpu|numberOfGPUs")
+        if unread[0] is not None:       # 못 읽은 것을 "GPU 가 있는 호스트 0대" 로 말하지 않는다 / unread is not "0 GPU hosts"
+            return unread[0]
         gpu_hosts = [rid for rid, n in n_gpu.items() if n and n > 0]
         n_vgpu_vms = await latest("gpu|numberOfVGpuConfiguredVms")
         total_kb = await latest("gpu|total_memory_average")
         reserved_kb = await latest("gpu|mem.reserved_latest")
+        none = "읽지 못함(not read)"        # 실패한 조회는 0 도 "-" 도 아니다 / a failed read is neither 0 nor "-"
+        vgpu_lost, total_lost, reserved_lost = (u is not None for u in unread[1:4])
 
         prop_op = (self.index.get("getResourceProperties")
                    or self.index.get("get_suite_api_api_resources_id_properties"))
         host_rows = []
         for rid in sorted(gpu_hosts, key=lambda r: hosts.get(r) or ""):
             devices, modes = {}, set()
+            props_lost = False
             if prop_op is not None:
                 out = await self.invoke_api(prop_op.op_id, path_params={"id": rid}, budget=200000)
+                props_lost = bool(self._read_failed(out))
                 data = out.get("data")
                 for p in (data.get("property") or []) if isinstance(data, dict) else []:
                     name, value = str(p.get("name") or ""), p.get("value")
@@ -3321,29 +5082,31 @@ class ToolService:
             for model in devices.values():
                 models[model] = models.get(model, 0) + 1
             total, reserved = total_kb.get(rid), reserved_kb.get(rid)
-            mem = "-"
-            if total:
+            mem = none if total_lost else "-"
+            if total and reserved_lost:
+                mem = f"{none} / {total / 1048576:.0f} GB"
+            elif total:
                 gb = lambda kb: f"{kb / 1048576:.1f}".rstrip("0").rstrip(".")
                 mem = f"{gb(reserved or 0)} / {gb(total)} GB ({(reserved or 0) / total * 100:.0f}%)"
             host_rows.append({
                 "호스트(Host)": hosts.get(rid),
                 "GPU": ", ".join(f"{m} x{c}" for m, c in models.items())
                        or f"{int(n_gpu.get(rid, 0))}개",
-                "모드(Mode)": ", ".join(sorted(modes)) or "-",
+                "모드(Mode)": ", ".join(sorted(modes)) or (none if props_lost else "-"),
                 "GPU 메모리 예약(Reserved, host)": mem,
-                "vGPU VM": int(n_vgpu_vms.get(rid, 0))})
+                "vGPU VM": none if vgpu_lost else int(n_vgpu_vms.get(rid, 0))})
 
         # VM 의 vGPU 프로파일. 장치가 여럿이면 vgpu:0, vgpu:1 ... 로 온다.
-        vms = {(r.get("id") or r.get("identifier")): r.get("name")
-               for r in _as_records((await self.invoke_api(
-                   "getResources", query={"resourceKind": "VirtualMachine"}, limit=2000,
-                   budget=500000)).get("data"))
+        listing = await self.invoke_api("getResources", query={"resourceKind": "VirtualMachine"}, limit=2000, budget=500000)
+        vms_lost = bool(self._read_failed(listing))
+        vms = {(r.get("id") or r.get("identifier")): r.get("name") for r in _as_records(listing.get("data"))
                if r.get("id") or r.get("identifier")}
         # 프로파일 이름은 여러 대상 속성 조회(properties/latest/query)로는 빈 값이 온다
         # (실서버 확인). vGPU 메모리 예약은 오므로 그것으로 vGPU VM 을 고르고, 그
         # VM 들만 속성 전체(GET /resources/{id}/properties)를 읽는다.
-        props = await self._latest_props(list(vms), ["vgpu|vgpu_total_mem_reserved",
-                                                     "summary|parentHost"])
+        props, why = await self._latest_props_checked(list(vms), ["vgpu|vgpu_total_mem_reserved",
+                                                                  "summary|parentHost"])
+        vms_lost = vms_lost or bool(why)
         vm_rows = []
         for rid, p in props.items():
             if p.get("vgpu|vgpu_total_mem_reserved") in (None, "", 0, 0.0):
@@ -3358,6 +5121,8 @@ class ToolService:
                     if str(x.get("name") or "").startswith("vgpu:")
                     and str(x.get("name")).endswith("|vgpu_profile_name") and x.get("value"))
                 profiles = [v for _, v in profiles]
+                if self._read_failed(out):
+                    profiles = [none]
             if not profiles:
                 profiles = ["-"]
             fb = p.get("vgpu|vgpu_total_mem_reserved")
@@ -3384,7 +5149,7 @@ class ToolService:
         # 2026-10-13: 첫 줄은 결론만(프로파일 개수는 아래 VM 표에 있다).
         # "GPU 호스트 1/4대" 를 gemma 가 "GPU 1/4개 중" 으로 옮겼다(2026-10-15 랩) -- 분수를 풀어 쓴다.
         head = (f"GPU 가 있는 호스트 {len(host_rows)}대(전체 호스트 {len(hosts)}대), "
-                f"vGPU VM {len(vm_rows)}개.")
+                + (f"vGPU VM 목록 {none}." if vms_lost else f"vGPU VM {len(vm_rows)}개."))
         used = {"host_stats": ["gpu|numberOfGPUs", "gpu|numberOfVGpuConfiguredVms",
                                "gpu|total_memory_average", "gpu|mem.reserved_latest"],
                 # 꺾쇠(<n>) 없이. 이 답에서만 gemma 가 한국어를 \uXXXX 로 썼다(2026-10-12 캡처 15번
@@ -3415,7 +5180,7 @@ class ToolService:
     # (PAIS 관리 팩 mpb_pais_http 에는 World 객체만 있다). 없는 것은 0건이라고 적는다.
     _GPU_IDLE_PCT = 5      # "유휴" 기준. 질문에 기준이 없어 정한 값이라 열 이름에 적는다.
 
-    async def _shared_routes(self, request: str, name: str = "", budget=None):
+    async def _shared_routes(self, request: str, name: str = "", budget=None, disconnect_declined: bool = False):
         """질문 종류가 정해진 전용 경로. 세 tool(ops_query·ops_top_n·ops_get_metric)이 여기를
         같이 쓴다 -- gemma 가 고른 tool 에 따라 같은 질문의 답이 달랐다(2026-10-14: "GPU 사용률
         90% 이상 서버" 를 ops_top_n 으로 불러 GPU 경로를 건너뛰었고, 표현 시험 29개 중 4개가
@@ -3424,9 +5189,15 @@ class ToolService:
         name(대상 이름)이 있으면 그 대상의 지표 질문일 수 있어 목록형 경로(GPU 장치 표,
         vSAN 지연 순위)는 보지 않는다."""
         low = request.lower()
-        if (self._asks_about_disconnect(request)
+        # disconnect_declined: query() 가 같은 요청으로 이미 호스트 목록을 읽고 끊김이 아니라고 정했다 -- 다시 읽지 않는다(#1119 QA F4:
+        # 목록 조회가 0→2 번, Ops 가 멈추면 시간 초과도 두 번이었다). / query() already read the host list for this request
+        # and declined: it is not read again (the read went 0 -> 2, and a stalled Ops timed out twice).
+        if (not disconnect_declined and self._asks_about_disconnect(request)
                 and not any(w in low for w in ("방법", "절차", "how to", "kb"))):
-            return await self._disconnect_query(request, name, budget)
+            # None: a glued device name that is no host -- main's routes below answer it.
+            out = await self._disconnect_query(request, name, budget)
+            if out is not None:
+                return out
         # "db-01 어제 15시부터 느려졌어": 그 대상의 지표가 T 전후로 달라졌는지(slowdown.py, 이슈 #98 1단계,
         # 2026-10-27 관리자). 시점이 없으면 되묻고, "모르겠어" 면 30일에서 변화점을 찾는다.
         # "db-01 slow since 15:00 yesterday": which of its metrics changed around T (slowdown.py, #98 stage 1).
@@ -3536,7 +5307,7 @@ class ToolService:
         # 이름이 온 호출은 한 시계열을 묻는 문장일 때만 -- name + "vSAN 지연 알림 보여줘" 가 알림 길 대신 지연 시계열로 갔다(QA R2-1).
         # With a name only a one-series sentence: name + "vSAN 지연 알림 보여줘" went to the latency series, not the alerts.
         if self._asks_vsan_latency(request) and (not name or (
-                self._SERIES_ASK.search(request) and not self._NOT_ONE_SERIES.search(request))):
+                self._asks_one_series(request))):
             out = await self._vsan_latency_query(request, budget, name or "")
             if out is not None:
                 return out
@@ -4153,9 +5924,74 @@ class ToolService:
         return (f" 이 클러스터의 vSAN 객체 '{beside['name']}' 에는 {scope}알람이 따로 {n} 있습니다"
                 f"({detail}위 건수에 넣지 않음, not in the count above).")
 
+    @staticmethod
+    def _alerts_without(request: str, names: List[str], every: bool = False) -> str:
+        """"esx08 말고 알림" 의 머리말, 빼는 이름이 없으면 "". 그 esx08 만 답했다. `every`: 말한 이름이 모두 빼는 이름일 때만. "esx08 외 2대"·"esx08 제외 없이" 는 빼는 말이 아니다.
+        The lead for alerts asked for without an object, else "": the alerts of that very object were given. `every`: only when every name said is left out. "esx08 외 2대" (and two more) and
+        "esx08 제외 없이" leave nothing out."""
+        # 빼는 말 바로 앞 이름 하나만 보던 때 "esx08이랑 esx09 빼고 알림" 이 바로 그 둘의 알림이었다(#1195 T-18). / With only the name right before the word seen, the
+        # alerts of those very two were given.
+        listed = scope.listed_out(request, names)
+        out = [n for n in names if n.lower() in listed or re.search(rf"(?<![A-Za-z0-9_.\-]){re.escape(n)}\s*(?:을|를|은|는|만)?\s*(?:말고|빼고|빼면|뺀|제외(?!\s*없이|하지)|이?외(?:의|에|에는)?(?![가-힣])(?!\s*(?:\d+|한|두|세|네|몇|여러)\s*(?:대|개|곳))|아닌)", request)]
+        if not out or every and len(out) < len(names):
+            return ""
+        # "esx09 빼고 라이선스 알림": 라이선스로도 거르지 않은 전체다. / Nor were they filtered by the licence.
+        also = "라이선스로도 거르지 않음(license filter not applied) -- " if re.search(r"라이[선센]스", ToolService._without_names(request, names)) else ""
+        return f"'{ToolService._said_names(out)}' 을(를) 빼는 조건은 적용하지 않았습니다(exclusion not applied) -- {also}"
+
+    def _alerts_instead(self, request: str, name: str) -> Tuple[str, str]:
+        """"esx08 말고 esx09 알림" 의 문장과 `name` 에서 esx08 을 뗀 것(scope.instead). / The sentence and `name` with the one said to be set aside taken off."""
+        request, gone = scope.instead(request, self._alert_name_tokens(request))
+        return request, "" if (name or "").strip().lower() in gone else name
+
+    def _alerts_within(self, request: str, name: str) -> Optional[Tuple[str, str, str]]:
+        """"ks-mgmt-cl01에서 esx08 빼고 알림" 의 (빼지 않았다는 머리말, 뺀 이름을 뗀 문장, `name`), 그런 꼴이 아니면 None: 뺄 esx08 의 알림만 나갔다(#1195 T-20).
+        (The lead that nothing was left out, the sentence without the exclusion, `name`), else None: the alerts of the very host to leave out were given."""
+        asked, gone = scope.out_of_scope(request, self._alert_name_tokens(request))
+        if not gone:
+            return None
+        return (f"'{self._said_names(gone)}' 을(를) 빼는 조건은 적용하지 않았습니다(exclusion not applied) -- ", asked,
+                "" if (name or "").strip().lower() in {n.lower() for n in gone} else name)
+
+    def _argument_left_out(self, request: str, name: str) -> bool:
+        """모델이 `name` 에 넣은 이름이 문장이 빼라는 이름이고, 문장의 다른 이름도 모두 그런가. / Whether the name the model put in `name` is one the sentence leaves out, as is every other name in it."""
+        said = self._alert_name_tokens(request)
+        return name.strip().lower() in {n.lower() for n in said} and bool(self._alerts_without(request, said, every=True))
+
+    async def _alert_sentence_names(self, request: str) -> Tuple[List[str], str, Dict[str, list], List[str]]:
+        """문장 속 대상 이름, 그 이름으로 고쳐 쓴 문장, 이미 조회한 것, 조회가 실패한 이름. / The names in the sentence, the sentence written with them, what was looked up, and the names whose lookup failed."""
+        found = self._alert_name_tokens(request)
+        # `name` 없이 온 "vSAN Cluster(ks-mgmt-cl01) 알림 보여줘" 는 괄호 안 낱말(컴퓨트 클러스터)에 'vsan' 조건으로
+        # 읽혔다(R447-5, #581). vSAN 안내 줄의 칩이 바로 이 문장이라, `name` 이 올 때(#617 A-2)와 같은 판정을 여기도
+        # 쓴다: 문장에 "<낱말 1~3개>(<읽은 이름>)" 꼴이 있을 때만 한 번 조회하고, 그 이름의 객체가 있으면 그것이 대상.
+        # 괄호 앞이 종류 낱말·군말뿐이면("호스트(esx08)") 조회하지 않는다. 이름이 괄호 밖에도 따로 있으면 둘 다 대상이다.
+        # Without `name`, "vSAN Cluster(ks-mgmt-cl01) 알림 보여줘" read as the word in the brackets (the compute
+        # cluster) plus a 'vsan' filter (R447-5, #581). The vSAN remark's chip is this very sentence, so the
+        # judgement used when `name` comes (#617 A-2) applies here too: only with "<1-3 words>(<the name
+        # read>)" in the sentence is there one lookup, and an object so named is the target. Kind words and
+        # filler before the bracket ("호스트(esx08)") mean no lookup. A name also written outside stays a target.
+        asked_as, known_w = request, {}
+        failed_w: List[str] = []
+        for tok in list(found):
+            lost: List[Tuple[str, str]] = []
+            long_name, got_w, written = await self._alert_wrapped_name(asked_as, tok, lost)
+            if lost:
+                # 조회가 실패한 괄호 꼴 이름을 대상 자리에 두고 "확인 실패" 로 넘긴다(QA 619-3) -- 다시 묻지 않는다.
+                # The bracketed name whose lookup failed takes the target's place, marked as failed (QA 619-3).
+                long_name, written = lost[0]
+                failed_w.append(long_name)
+            if not long_name:
+                continue
+            alone = tok in self._alert_name_tokens(asked_as.replace(written, " "))
+            asked_as = asked_as.replace(written, long_name)
+            found = [x for t in found for x in ([long_name, tok] if t == tok and alone else
+                                               [long_name] if t == tok else [t])]
+            known_w.update(got_w)
+        return found, asked_as, known_w, failed_w
+
     async def _alert_scoped(self, request: str, alert_op, alert_body, budget, names: List[str],
                             known: Optional[Dict[str, list]] = None,
-                            argument: str = "", failed: Optional[List[str]] = None):
+                            argument: str = "", failed: Optional[List[str]] = None, fix: bool = False):
         """이름으로 좁힌 알림 답(문장 속 이름과 `name` 인자가 같이 쓴다). 답할 것이 없으면 None.
         - 종류 낱말이 확인된 객체와 다른 종류를 가리키면("esx08 호스트의 데이터스토어 알림") 그 종류 + 이름 부분 일치(QA L11) --
           이름 경로가 종류를 버려 호스트 자신의 알림을 답했다(관리자 2차 QA #447 1번).
@@ -4178,7 +6014,7 @@ class ToolService:
         kindish = [n for n in names if self._alert_kind_only(n)]
         names = [n for n in names if n not in kindish]
         if kindish and not names:
-            return await self._alert_summary(request, alert_op, alert_body, budget,
+            return await self._alert_summary(request, alert_op, alert_body, budget, fix=fix,
                                              kind=self._alert_kind(" ".join(kindish)))
         # 이름은 3개까지 확인한다(이름마다 객체 조회 한 번). 넘는 이름은 첫 줄에 적는다 -- "esx08, esx09, esx10, edge01 알림" 의
         # edge01 이 말없이 빠졌다(관리자 QA #447 F1). / Up to 3 names are checked (one lookup each); the rest are named on
@@ -4209,16 +6045,19 @@ class ToolService:
             # 객체 0건" 이 됐다(R447-2 와 같은 뿌리). / The kind word is looked for outside the names: "host" inside the VM
             # name "web-host-proxy" read as the kind and answered "0 host objects holding …" (same root as R447-2).
             asked = self._alert_kind(self._without_names(request, list(names) + list(who)))
+            # "esx08 라이선스 알림": 라이선스로 거르지 않은 esx08 의 알림이면 그렇다고 말한다(#1195 T-14). / All of esx08's alerts, not those about its licence: said.
+            if re.search(r"라이[선센]스", self._without_names(request, list(names) + list(who))):
+                lead = "질문의 라이선스 조건은 거르지 않음(filter not applied) -- " + lead
             beside = None
             if asked and kinds and not (kinds & set(self._ALERT_KIND_SET.get(asked, (asked,)))):
-                out = await self._alert_summary(request, alert_op, alert_body, budget, name=who, kind=asked,
+                out = await self._alert_summary(request, alert_op, alert_body, budget, fix=fix, name=who, kind=asked,
                                                 maybe=self._alert_topic_words(request, who), lead=lead)
             else:
                 # 대상이 컴퓨트 클러스터 하나일 때만 그 클러스터의 vSAN 객체를 찾는다(호스트·VM·이름 여럿은 호출 +0).
                 # Only for one compute cluster is its vSAN object looked for (hosts, VMs, several names: no extra call).
                 if len(names) == 1 and who == names:
                     beside = await self._vsan_object_beside(who[0], seen.get(who[0]) or [])
-                out = await self._alert_summary(request, alert_op, alert_body, budget, name=who,
+                out = await self._alert_summary(request, alert_op, alert_body, budget, fix=fix, name=who,
                                                 maybe=self._alert_topic_words(request, who), lead=lead, vsan_obj=beside)
             # 칩은 물은 이름으로 -- 노드 셋을 "과" 로 이은 칩은 읽을 수 없다. / Chips use the asked names, not three node names.
             out = self._scoped_next(out, request, shown, alert_body)
@@ -4297,7 +6136,7 @@ class ToolService:
             # The lead says "all", so the answer is all: with the names left in the sentence a word inside one (Cluster)
             # was read again as a kind and a name filter, and one line said both "all alerts" and "4 on clusters named …".
             out = await self._alert_summary(self._without_names(request, list(unread) + list(missing)),
-                                            alert_op, alert_body, budget, lead=lead)
+                                            alert_op, alert_body, budget, lead=lead, fix=fix)
         elif missing:
             # `name` 인자가 객체가 아니고 그 낱말에 종류 낱말이 있으면 종류로 답한다(_alert_argument_kind, QA 616-R2-5).
             # A `name` argument that is no object but holds a kind word as a word is answered as that kind.
@@ -4312,7 +6151,7 @@ class ToolService:
                       "ClusterComputeResource": "클러스터"}.get(arg_kind, "")
                 lead = (f"'{self._said_names([argument.strip()])}' 이름의 객체는 없어 {ko}({arg_kind}) 전체로 답함"
                         f"(no object by that name; answered for the kind) -- ")
-                out = await self._alert_summary(request, alert_op, alert_body, budget, kind=arg_kind, lead=lead)
+                out = await self._alert_summary(request, alert_op, alert_body, budget, fix=fix, kind=arg_kind, lead=lead)
                 # 부른 단계가 0건인 답("… 중 CRITICAL 0건입니다")은 머리말 없이 한 줄만 낸다 -- 거기에도 붙인다.
                 # The "named level has 0" answer is one line built without the lead: it gets the remark too.
                 if (isinstance(out, dict) and out.get("ok") and isinstance(out.get("reply"), str)
@@ -4321,7 +6160,7 @@ class ToolService:
                 return out
             # 객체가 아닌 낱말은 알림 이름에 들어 있으면 이름 조건이고, 어디에도 없으면 "객체 0개" 머리말 + 전체(_alert_summary).
             # A word that is no object is an alert-name filter when some alert name holds it; otherwise the lead + all.
-            out = await self._alert_summary(request, alert_op, alert_body, budget, unknown=missing)
+            out = await self._alert_summary(request, alert_op, alert_body, budget, fix=fix, unknown=missing)
             if isinstance(out, dict) and out.get("ok") and (out.get("used") or {}).get("no_object"):
                 # 이름을 못 찾은 답에는 이름을 찾을 수 있는 칩 -- 일반 칩(개선 항목·용량 남은 기간)은 엉뚱했다(관리자 2차 QA #447 3번).
                 # Chips that help find a name; the generic ones (improvements, runway) were beside the point.
@@ -4599,12 +6438,11 @@ class ToolService:
         n = len(devices)
         tables, used = [], {"host_stats": [], "host_property": []}
         if mode == "overview":
-            want = (name or "").lower().split(".")[0] or self._host_token(request.lower())
+            want = first_label(name) or self._host_token(request.lower())
             note = ""
             if want:
                 # 짧은 이름이 정확히 같은 호스트만: "esx1" 이 esx10 을 가져갔다(QA 2026-10-15).
-                def short(h):
-                    return str(h or "").lower().split(".")[0]
+                short = first_label
                 picked = [d for d in devices if short(d["host"]) == want]
                 if not picked:
                     got = await self.invoke_api("getResources", query={"resourceKind": "HostSystem"},
@@ -5019,29 +6857,195 @@ class ToolService:
 
     # "지난달 대비 용량, 성능, 장애 추이를 비교해줘" -- 전에는 "장애" 만 보고 지난달
     # 알림 197건 중 2행 목록이 나갔다(2026-10-08 질문 18). 두 기간을 나란히 센다.
-    _COMPARE_WORDS = ("대비", "비교", "compare", "compared", " vs", "전월", "전주")
+    # "어제랑 달라진점?"·"뭐가 바뀌었어?"·"차이 있어?" 는 같은 비교인데 아래 낱말만 받아 no_match 로 떨어졌다(#1138, 159 12-21).
+    # 아래 bare 정규식은 이미 "변화·차이" 를 비교 서술어로 떼어 내고 있었다 -- 들어오는 문만 좁았다.
+    # "어제랑 달라진점?", "뭐가 바뀌었어?", "차이 있어?" are the same comparison but only the words below let a sentence in,
+    # so they fell to no_match (#1138, 159 2026-12-21). The bare regex below already stripped 변화·차이 as predicates.
+    _COMPARE_WORDS = ("대비", "비교", "compare", "compared", "전월", "전주")
+    # 바뀜 낱말(달라진·바뀐·변한·차이·변화)은 주제 낱말이라 위 목록에 두면 기간이 든 모든 문장을 가로챘다: "어제 심각도 바뀐 알림 보여줘"·
+    # "오늘 경고 변화 있어?" 가 알림 목록 대신, "어제 바뀐 비밀번호" 가 계정 표 대신 기간 비교 표였고, "ks-mgmt-cl01 어제랑 달라진 거 있어?" 는
+    # 이름을 버린 전체 표였다(#1140 QA F1). 그래서 꼴로 받는다(허용 목록): 기준 때 + 견주는 말(랑·와·보다·에 비해)이 있고, 바뀜 낱말이 있고,
+    # 그것들을 뗀 나머지가 아래 낱말(인프라·상태·뭐가·있어 …)과 조사뿐일 때만. 낱말 하나라도 남으면 main 의 길이다.
+    # The change words are topic words: in the list above they took every sentence with a period -- "어제 심각도 바뀐 알림 보여줘"
+    # and "오늘 경고 변화 있어?" lost the alert list, "어제 바뀐 비밀번호" the account table, and "ks-mgmt-cl01 어제랑 달라진 거 있어?"
+    # became the whole table with its name dropped (#1140 QA F1). They are taken by shape, an allow-list: a base time joined by
+    # 랑·와·보다·에 비해, a change word, and nothing left but the words below and particles. One word left and it is main's route.
+    _CHANGE_WORD = r"달라진|달라졌(?:어요?|나요|습니까|니)?|바뀐|바뀌었(?:어요?|나요|습니까|니)?|변한|변했(?:어요?|나요|습니까|니)?|차이|변화"
+    _CHANGE_BASE = (r"(?:그저께|그제|어제|오늘|지난\s?주|저번\s?주|지난\s?달|저번\s?달|(?:지난|최근)\s*\d+\s*(?:시간|일|주|개월|달)"
+                    r"|yesterday|today)")
+    _CHANGE_JOINED = re.compile(_CHANGE_BASE + r"\s*(?:이랑|랑|와|과|하고|보다|에\s?비해)")
+    _CHANGE_SHAPE = re.compile(
+        _CHANGE_BASE + r"|이랑|랑|하고|보다|에\s?비해서?|" + _CHANGE_WORD +
+        r"|우리|인프라|상황|상태|환경|전체|전반|뭐가|무엇이|뭐|무엇|게|거|것|점"
+        r"|있어요?|있나요|있습니까|있니|없어요?|없나요|알려\s*(?:줘요?|주세요)|보여\s*(?:줘요?|주세요)|정리\s*해\s*(?:줘요?|주세요)|좀|혹시")
+    _CHANGE_LEFT = re.compile(r"[\s?.!,~·:;'\"()\[\]/-]+|[은는이가을를의에도와과만]")
+
+    def _change_since(self, low: str) -> bool:
+        """"어제랑 달라진점?"·"지난주랑 변화 있어?": 비교 틀의 문장인가(위 주석). / Whether the sentence is the comparison frame above."""
+        return bool(re.search(self._CHANGE_WORD, low) and self._CHANGE_JOINED.search(low)
+                    and not self._CHANGE_LEFT.sub("", self._CHANGE_SHAPE.sub(" ", low)))
+    # "vs" only as a word of its own: the old " vs" substring also matched the head of "vSAN"/"vSphere"/"VSS", so
+    # "지난 24시간 vSAN 알림" became the period comparison table instead of the alert list (#956 O-61). The same
+    # boundaries as the vMotion refusal's comparison-word strip in _compare_periods.
+    _COMPARE_VS = re.compile(r"(?<![a-z0-9_.-])vs\.?(?![a-z0-9_-])")
 
     def _asks_to_compare(self, request: str) -> bool:
         """종류를 특정하지 않은 "기간 대비 비교" 질문인지."""
         low = request.lower()
-        return (any(w in low for w in self._COMPARE_WORDS)
+        return ((any(w in low for w in self._COMPARE_WORDS) or self._COMPARE_VS.search(low) or self._change_since(low))
                 and self._parse_time_range(request) is not None
                 and self._detect_resource_kind(request) is None)
+
+    # "작년 상반기 대비 올해 상반기": 문장의 첫 해만 읽어 뒤 기간이 앞 기간 끝부터 지금까지였다(#1195 T-12). / The first year alone was read, and the second period ran from the end of the first up to now.
+    # 분기와, 뒤쪽 해를 줄인 꼴("작년 상반기 대비 하반기")도 같았다(12-28). / So it was for quarters, and with the second year left unsaid.
+    _PART_OF_A_YEAR = re.compile(r"(?:(재작년|작년|지난해|올해|금년|(?<!\d)\d{4}\s*년)\s*(?:도\s*|의\s*)?)?(?:([상하])반기|(?<![\w-])([1-4])\s*분기)")
+
+    def _two_halves(self, request: str, now: int):
+        """견주는 두 반기나 분기, 아니면 None(전처럼 읽는다). 해가 없는 뒤쪽은 앞쪽보다 늦을 때만 같은 해다: "작년 하반기 대비 상반기" 는 어느 해인지 모른다. 아직 오지 않은 것이 있어도 None.
+        Two halves or quarters that are compared, else None: read as before. The second one with no year is of the first's year only when it comes later in it; None too with one
+        still to come."""
+        found = list(self._PART_OF_A_YEAR.finditer(request))
+        if len(found) != 2 or len(phrases.times(request)) != 2 or re.search(r"부터|까지|[~∼〜]", request):
+            return None
+        this, spans, before = int(self._kst(now)[:4]), [], None
+        for m in found:
+            first, months = (1 if m[2] == "상" else 7, 6) if m[2] else (3 * int(m[3]) - 2, 3)
+            if m[1]:
+                year = int(m[1][:4]) if m[1][0].isdigit() else this - {"재작년": 2, "작년": 1, "지난해": 1}.get(m[1], 0)
+            elif before is None:
+                year = this
+            elif first >= before[1]:
+                year = before[0]
+            elif found[0][1] and first == before[2]:
+                year = this                                 # "작년 3분기 대비 3분기"
+            else:
+                return None
+            if year <= 1970 or year > this:
+                return None
+            end = (year, first + months) if first + months <= 12 else (year + 1, 1)
+            a, b = (int(timeofday._dt.datetime(y, month, 1, tzinfo=timeofday.KST).timestamp() * 1000) for y, month in ((year, first), end))
+            if a >= now:
+                return None
+            before = (year, first + months, first)
+            spans.append((a, min(b, now)))
+        return tuple(sorted(spans)) if spans[0] != spans[1] else None
+
+    _DAY_WORD = re.compile(r"그저께|그제|어제|오늘|yesterday|today")
+    _DAY_OFFSET = {"그저께": -2, "그제": -2, "어제": -1, "yesterday": -1, "오늘": 0, "today": 0}
+    _CLOCK_OR_SPAN = re.compile(r"\d\s*시|\d\s*분|\d:\d|오전|오후|아침|새벽|저녁|정오|자정|(?<![가-힣])밤|(?<![가-힣])낮(?![은아게추춰았을])"
+                                r"|\d\s*(?:am|pm)(?![a-z])|(?<![a-z])(?:am|pm)(?![a-z])|부터|까지|~|에서|사이")
+
+    def _compare_windows(self, request: str, now: int):
+        """비교 표의 앞 기간(p1)과 뒤 기간(p2), epoch ms.
+
+        "어제 대비 오늘"·"어제랑 오늘 비교"·"그제 대비 어제" 처럼 날 낱말이 둘이면 각각 하루다. `_parse_time_range` 는 날 낱말
+        둘을 한 구간(어제 0시 ~ 지금, 이틀)으로 읽고, 아래 "그 앞 같은 길이" 갈래가 그 앞 이틀과 견줘 "그저께·어제 대 어제·오늘"
+        이 됐다 -- 표의 값은 Operations 값 그대로라 틀리지 않았지만 기간이 말없이 바뀌었다(#1138, 158 12-21). "어제 6시부터
+        오늘 8시까지" 처럼 잇는 말(부터·까지·~·에서·사이)로 한 구간을 적은 문장은 지금처럼 한 구간이다.
+
+        The table's before (p1) and after (p2) windows. Two day words ("어제 대비 오늘", "그제 대비 어제") are one day
+        each: `_parse_time_range` reads them as one span (yesterday 0:00 to now, two days) and the "same length before"
+        branch then compared the two days before that -- the values were right, the period silently wrong (#1138, 158
+        2026-12-21). A span joined by 부터·까지·~·에서·사이 ("어제 6시부터 오늘 8시까지") stays one span.
+        """
+        low = (request or "").lower()
+        words = [m for m in self._DAY_WORD.finditer(low)]
+        # 날 낱말 둘 갈래는 날만 말한 문장의 것이다. 시각을 적었거나("어제 오후 3시 대비 오늘 오후 3시", "어제 밤이랑 오늘 낮") 한 구간의
+        # 잇는 말이 어디에든 있으면("어제 18시와 오늘 8시 사이의 …" -- 둘째 날 낱말 뒤의 "사이") main 처럼 문장 전체를 읽는다. 사이의 글만
+        # 보던 1판은 그 시각을 버리고 0시 기준 하루 대 하루로 답했다(#1140 QA F2, Codex).
+        # The two-day branch is for sentences that say days only. With a clock time written or a span word anywhere -- the "사이"
+        # after the second day word in "어제 18시와 오늘 8시 사이의 …" -- the whole sentence is read as on main. The first cut looked
+        # only between the two words, dropped the hours and answered midnight to midnight (#1140 QA F2, Codex).
+        if (len(words) == 2 and self._DAY_OFFSET[words[0].group()] != self._DAY_OFFSET[words[1].group()]
+                and not re.search(r"-", low[words[0].end():words[1].start()])
+                and not self._CLOCK_OR_SPAN.search(self._DAY_WORD.sub(" ", low))):
+            a = self._parse_time_range(words[0].group(), now)
+            b = self._parse_time_range(words[1].group(), now)
+            if a and b:
+                return (a, b) if a[0] <= b[0] else (b, a)
+        halves = self._two_halves(request, now)
+        if halves is not None:
+            return halves
+        months = trend.split_periods(request, lambda text: self._parse_time_range(text, now)) if trend.months_compared(request) else None
+        if months is not None:
+            return months[1], months[3]
+        # "월요일 대비 화요일": 뒤 기간이 화요일 하루가 아니라 화요일부터 지금이었다. / Its second period ran from Tuesday up to now.
+        said = [] if phrases.LEARNT_OFF.get() else list(phrases._TOKEN.finditer(request))
+        if len(said) == 2 and all(m.lastgroup == "weekday" and not m[0].startswith(("다음", "next")) for m in said) and not phrases._TO.fullmatch(request[said[0].end():said[1].start()]) and not any(self._NOT_THE_DAY.match(request, m.end()) for m in said):
+            week = re.match(r"(?:지지난|저저번|지난|저번|이번)\s*주\s*", said[0][0])          # "지난주 월요일 대비 화요일": 그 주의 화요일이다 / of the same week
+            second = said[1][0] if week is None or "주" in said[1][0] else week[0] + said[1][0]
+            a, b = self._parse_time_range(said[0][0], now), self._parse_time_range(second, now)
+            if a and b and a[1] <= b[0]:                # 목요일에 물은 "수요일 대비 목요일" 의 목요일은 오늘이지 지난주가 아니다: 전처럼 읽는다 / asked on a Thursday, "목요일" is today, not last week's: read as it was
+                return a, b
+        p1 = self._parse_time_range(request, now)
+        if p1[1] < now - 3_600_000:        # 지난달·지난주: 그 다음부터 지금까지와 비교
+            return p1, (p1[1], now)
+        # 지난 7일 대비: 그 앞 같은 길이와 비교
+        return (p1[0] - (p1[1] - p1[0]), p1[0]), p1
+
+    # "화요일부터", "월요일 이전", "화요일 esx08 패치 후": 그 하루가 아니다. 사이에 낱말이 몇이든 전처럼 읽는다. / Not that one day; however many words stand between, it is read as it was.
+    _NOT_THE_DAY = re.compile(r"\s*(?:에|의)?\s*(?:부터|까지|이후|이전|뒤|후|전(?![가-힣])|다음|지나|넘|쯤|경(?![가-힣]))|\s.*?(?:이후|이전|뒤|후|전|다음|나서|(?<![\d\s]시)(?:부터|까지))(?![가-힣])")
+
+    def _mask_pair(self, rest: str):
+        """시간대 말을 뗀 문장의 두 기간. "지난주 업무 시간과 이번 주 업무 시간 비교" 는 견주는 말이 끝에 있어 나뉘지 않았고, 두 주를 이은 값이 나갔다.
+        The two periods of a sentence with its hours taken out. With the comparing word at its end it was not split, and the two weeks were answered as one."""
+        pair = trend.split_periods(rest, self._parse_time_range)
+        if pair is None and "비교" in rest:
+            joined = re.sub(r"\s*(?:과|와|이랑|랑|하고)\s+(?=(?:이번|지난|저번|오늘|어제|그제)(?![가-힣]*사용))", " 대비 ", re.sub(r"비교\S*", " ", rest), count=1)
+            pair = trend.split_periods(joined, self._parse_time_range) if "대비" in joined else None
+        return pair
 
     @_offers("compare")
     async def _compare_periods(self, request: str, budget):
         """앞 기간과 뒤 기간의 용량·성능·장애를 한 표로. 값은 모두 Operations 값."""
+        if not phrases.LEARNT_OFF.get() and self._month_to_come(request):
+            return self._end_unread(request)
+        # 이 표는 시각을 거르지 않는다: 열한 번 조회한 뒤 버리거나("지난 7일 9시부터 18시까지 … 비교") 말없이 온 주를 견줬다. / This table filters by no hour: it was read
+        # eleven times and thrown away, or whole weeks were compared with no word of the hours.
+        mask = self._time_mask(request)
+        if mask is not None and (mask[1] is not None and timeofday.filters_hours(request) or mask[2] == timeofday.WEEKDAYS and mask[1] is None):
+            return self._time_of_day_refusal(mask, request)               # "지난주와 이번 주 평일" 의 평일을 버렸다 / the weekdays were dropped
+        # 받는 문장은 허용 목록이다(리뷰 R980 P2-1·P2-2): vMotion 낱말이 있고, 비교 낱말을 뗀 나머지가 vMotion 경로의 허용 목록
+        # (vmotion._left_over — 이름·기간·묻는 말)뿐일 때만 거절한다. 1회차는 "표가 세는 낱말" 목록으로 막아 "vMotion 말고 지난주 대비 전체 비교"·
+        # "vMotion 지난주 대비 경고/사용률/부하 비교" 같은 표의 질문을 거절했다.
+        # Accepted sentences are an allow-list (review R980 P2-1, P2-2): refused only with a vMotion word and nothing
+        # left beyond the vMotion route's allow-list (vmotion._left_over) once the comparison words are off. Round 1's
+        # "words the table counts" list refused table questions ("vMotion 말고 … 비교", "… 경고/사용률/부하 비교").
+        # 비교 서술어("대비 늘었어?"·"줄었어"·"증가"·"차이"·"몇 번 더 했어"·"비교하면")도 비교 낱말로 뗀다(R980b P2) -- vMotion 경로의 음절
+        # 집합은 일부러 늘·줄·증·감·더 를 받지 않으므로(추세 비교는 합계가 답이 아님) 그쪽은 건드리지 않고 여기서만 뗀다. vSAN·NSX·데이터스토어
+        # 낱말이 있으면 표의 행이 답할 수 있어 거절하지 않는다(R980b P3-1).
+        # Comparison predicates are taken off as comparison words too (R980b P2); the vMotion route's syllable set keeps
+        # refusing them on purpose, so only here. A vSAN / NSX / datastore word may be answered by the table: no refusal.
+        bare = re.sub(r"대비|비교\S*|(?<![a-z])(?:compared?|vs\.?)(?![a-z])|전월|전주|(?:얼마나|너무|좀)\s*"
+                      r"|(?<![가-힣])(?:늘|줄)(?:었|어|은|을|지)\S*|(?:증가|감소|차이|변화|변동|달라|바뀌|바뀐|변한|변했)\S*|(?:많|적)아(?:졌|진|지)\S*"
+                      r"|더\s*(?:했|한|많|적|늘|줄)\S*", " ", request, flags=re.I)
+        # 랑·와·과 는 vMotion 경로의 음절 집합이 이미 받는다 -- 여기서 떼면 "결과" 가 "결" 로 깨졌다(R980c P3-1). "늘/줄" 은 낱말 머리에서만
+        # ("오늘은" 의 늘은, P3-2), datastore 는 이름 밖의 낱말로만(P3-3).
+        # 랑·와·과 are taken by the vMotion syllable set already; removed here they broke "결과" (R980c P3-1). 늘/줄 only at a
+        # word's start ("오늘은", P3-2); "datastore" only as a word of its own, not inside a name (P3-3).
+        if (vmotion._WORD.search(request) and not vmotion._left_over(bare)
+                and not re.search(r"(?<![a-z0-9_.-])(?:vsan|nsx|datastores?)(?![a-z0-9_.-])|데이터\s*스토어", bare, re.I)):
+            # 이름은 하나일 때만 칩에 싣는다 -- 둘 이상이면 어느 것인지 모른다(R980 P3-1). / A chip only for a single name (R980 P3-1).
+            names = list(dict.fromkeys(sum(scope.candidates(request), [])))
+            nm = names[0] if len(names) == 1 else ""
+            out = self._cannot_answer(
+                "the period comparison table does not count vMotions",
+                "기간 비교 표(용량·성능·장애)는 vMotion 횟수를 세지 않아 이 질문의 답이 아닙니다. 두 기간의 vMotion 횟수는 "
+                + (f"'{nm} vMotion 지난 14일 추이'(날짜별 표) 나 '{nm} vMotion 횟수 지난주' 로 물어 주세요."
+                   if nm else "'<클러스터 이름> vMotion 지난 14일 추이'(날짜별 표) 로 물어 주세요."), prefix=False)
+            if nm:
+                out["next"] = [f"{nm} vMotion 지난 14일 추이", f"{nm} vMotion 횟수 지난주"]
+            return out
         import time as _time
         DAY = 86_400_000
         now = int(_time.time() * 1000)
-        p1 = self._parse_time_range(request)
-        if p1[1] < now - 3_600_000:        # 지난달·지난주: 그 다음부터 지금까지와 비교
-            p2 = (p1[1], now)
-        else:                               # 지난 7일 대비: 그 앞 같은 길이와 비교
-            p1, p2 = (p1[0] - (p1[1] - p1[0]), p1[0]), p1
+        p1, p2 = self._compare_windows(request, now)
+
+        # 올해가 아닌 날이 있으면 해도 적는다: "작년 11월 대비 올해 11월" 이 "11-01 ~ 11-30 대비 11-01 ~ 11-30" 이었다. / The year too, where a day is not of this one.
+        cut = 5 if all(self._kst(t)[:4] == self._kst(now)[:4] for p in (p1, p2) for t in (p[0], p[1] - 1)) else 0
 
         def label(p):
-            return f"{self._kst(p[0])[5:10]}~{self._kst(p[1] - 1)[5:10]}"
+            return f"{self._kst(p[0])[cut:10]}~{self._kst(p[1] - 1)[cut:10]}"
 
         async def ids(kind):
             out = await self.invoke_api("getResources", query={"resourceKind": kind},
@@ -5143,7 +7147,7 @@ class ToolService:
             if f is None:
                 return "0일"
             start = max(p[0], f)
-            return (f"{self._kst(start)[5:10]}~{self._kst(p[1] - 1)[5:10]} "
+            return (f"{self._kst(start)[cut:10]}~{self._kst(p[1] - 1)[cut:10]} "
                     f"{max(1, round((p[1] - start) / DAY))}일치")
         # 데이터 범위·대상 수도 표의 행으로. 첫 줄에 두었더니 gemma 가 "… 비교 결과입니다." 로 줄여
         # 썼다(2026-10-13 자동 대조 18번) -- 첫 줄을 그 모양으로 두고 세부는 표에.
@@ -5160,6 +7164,13 @@ class ToolService:
         rows.insert(2, {"항목(Item)": self._DAY_SPAN[0], h1: self._DAY_SPAN[1], h2: self._DAY_SPAN[1],
                         "변화(Change)": "-"})
         head = f"{label(p1)} 대비 {label(p2)} 비교 결과입니다."
+        # "어젯밤 esx08 CPU 사용률 전주와 비교" 에 환경 전체의 표를 내면서 이름을 버렸다고 말하지 않았다(#1195 T-15). 라우팅은 그대로 두고 여기서만 말한다: 앞에서 막으면
+        # 느려짐 분석과 히트맵의 문장까지 걸렸다. / The table of the whole environment, with the name dropped unsaid. Said here only, after every other route has passed: refused earlier it
+        # took the sentences of the slowdown analysis and the heatmap as well.
+        left = scope.kept_in(request) | {x.lower() for x in scope.excluded(request)}
+        alone = list(dict.fromkeys(x for x in sum(scope.candidates(request), []) if re.search(r"[A-Za-z]", x) and re.search(r"\d", x) and x.lower() not in left and not uptime.is_product_version(x) and not re.fullmatch(r"(?:vcf|vsphere|vcenter|nsx|vsan)[\d.]+", x, re.I)))
+        if alone:
+            head += f" 환경 전체의 값이며 {scope.few(alone)} 만의 비교는 하지 않았습니다(whole environment, not narrowed to the name)."
         return {"status": "ok", "ok": True, "reply": self._reply_with_table(head, rows),
                 "used": {"interval": "1일 평균(CPU 최대는 1일 최대)", "alerts": "startTime 기준"}}
 
@@ -5266,7 +7277,8 @@ class ToolService:
         tot = rs.get("totals") if isinstance(rs, dict) else None
         if tot and tot.get("vms"):
             items.append(((4, 0, 0), "Rightsizing: OVERSIZED VM", f"VM {tot['vms']}대",
-                          f"reclaim vCPU {tot['vcpu']}, MEM {tot['memGB']:g} GB"))
+                          f"reclaim vCPU {tot['vcpu']}, MEM {tot['memGB']:g} GB"
+                          + (" (일부 Datacenter 읽지 못함, partly read)" if (rs.get("used") or {}).get("partial") else "")))
 
         items.sort(key=lambda x: x[0])
         # "순위" 를 "선위" 로, "진행 중 알림" 을 "진급 중 알람"·"긴급 알람" 으로 옮겼다(2026-10-12·13) --
@@ -5726,7 +7738,7 @@ class ToolService:
     # 계정(ESX·vCenter·NSX·SDDC Manager·Operations ...)의 상태(ACTIVE/EXPIRING/
     # EXPIRED)와 만료일을 준다 -- 비밀번호 값은 이 응답에 없다. 감지가 없을 때는
     # 검색이 사용자 목록 API(점수 43)를 골라 "처리 못함" 으로 나갔다(2026-10-08).
-    _PASSWORD_WORDS = ("패스워드", "비밀번호", "password", "암호", "자격 증명", "자격증명",
+    _PASSWORD_WORDS = ("패스워드", "비밀번호", "비번", "password", "암호", "자격 증명", "자격증명",
                        "credential")
 
     @classmethod
@@ -5735,7 +7747,9 @@ class ToolService:
         표("만료 임박 계정 0개")로 답했다: 숫자는 사실이지만 물은 것의 답이 아니다(#517, 159 에서 재현).
         A password word, not the "암호" inside "암호화": "is vSAN encryption on?" got the expiring-accounts table --
         true numbers that answer nothing asked (#517, reproduced on 159)."""
-        return any(w in low for w in cls._PASSWORD_WORDS if w != "암호") or bool(re.search(r"암호(?!화)", low))
+        # "비번" inside "장비번호"·"설비번호" is no password either (A's review of #1087).
+        return (any(w in low for w in cls._PASSWORD_WORDS if w not in ("암호", "비번"))
+                or bool(re.search(r"암호(?!화)|비번(?!호)", low)))
 
     @_offers("password")
     async def _password_query(self, request: str, budget):
@@ -5763,12 +7777,21 @@ class ToolService:
         no_expiry = len(accts) - len(dated)
         # 만료 임박·만료는 Operations 가 매긴 상태가 기준. 숫자로 적어 모델이 그대로
         # 옮기게 한다(부정문 대신 "EXPIRING 0개").
-        expiring = status.count("EXPIRING")
-        expired = status.count("EXPIRED")
+        # The lab's Operations says EXPIRING_30 (159, 12-15: NSX Edge admin, 4 days left) -- an exact "EXPIRING" count
+        # answered "만료 임박 계정 0개" right above that row.
+        expiring = sum(1 for one in status if str(one).upper().startswith("EXPIRING"))
+        expired = sum(1 for one in status if str(one).upper().startswith("EXPIRED"))     # read as the line above
 
         def row(a):
             days = (a["expiryDate"] - now) // 86_400_000
-            return (f"| {self._kst(a['expiryDate'])[:10]} | {days}일 | "
+            # 내림이라 0 은 몇 시간 남은 것 -- "0일" 은 남은 것이 없다고 읽혔다(#1074 QA P3-3).
+            # Floored: 0 is some hours left, and "0일" read as nothing left.
+            # 단, Operations 가 이미 EXPIRED 로 매겼으면 "1일 미만" 은 남았다는 말이라 옆 열과 어긋난다 -- Operations 는
+            # 만료를 날짜로 친다(158, 12-15: expiryDate 가 그날 09:00 KST 인 다섯 계정이 03:14 에 이미 EXPIRED, B 의 리뷰).
+            # But once Operations says EXPIRED, "1일 미만" (some left) contradicts the next column: Operations expires
+            # an account by the date (158: five accounts due 09:00 KST were EXPIRED at 03:14).
+            word = ("오늘 만료됨" if str(a.get("status") or "").upper() == "EXPIRED" else "1일 미만") if days == 0 else f"{days}일"
+            return (f"| {self._kst(a['expiryDate'])[:10]} | {word} | "
                     f"{a.get('displayApplianceType') or a.get('appliance') or '-'} | "
                     f"{a.get('applianceFqdn') or '-'} | {a.get('userName') or '-'} | {a.get('status') or '-'} |")
         # 한국어 + 괄호 영어. "VCF 비밀번호 계정 27개" 를 gemma 가 "VCF 만료 임박 계정 27개" 로
@@ -5776,9 +7799,12 @@ class ToolService:
         # 처럼 보였다(2026-10-12). 결론(EXPIRING 0개)을 첫머리에, 표는 상태와 무관함을 적는다.
         # 첫 줄은 결론만, 나머지는 세부 표(2026-10-13 자동 대조 12번: 첫 문단에서 결론만 남기고 뺐다).
         head = f"만료 임박 계정 {expiring}개, 만료된 계정 {expired}개입니다."
+        # Asked for the expired ones, the first number is read as the answer (QA P3-1 on #1087): those first.
+        if re.search(r"만료\s*(?:된|됐|되었|돼)|expired", request or "", re.I) and not re.search(r"임박|expiring|soon", request or "", re.I):
+            head = f"만료된 계정 {expired}개, 만료 임박 계정 {expiring}개입니다."
         info = [("전체 계정(Accounts)", f"VCF 비밀번호 계정 {len(accts)}개"),
                 ("상태(Status)", counts),
-                ("만료일 미설정(No expiry date)", f"{no_expiry}개"),
+                ("만료일 미설정(No expiry date)", f"총 {no_expiry}개"),
                 ("계정 유형(Type)", ", ".join(types)),
                 ("출처(Source)", "Operations Fleet 비밀번호 관리")]
         cap = budget or self.config.max_response_chars
@@ -5833,12 +7859,35 @@ class ToolService:
             certs = [c for c in certs if c.get("displayApplianceType") in scope]
         if name and not scope:
             certs = [c for c in certs if name.lower() in str(c.get("applianceFqdn") or "").lower()]
+        # 문장에만 있는 이름("ks-vcs9-mgmt 인증서 만료일")은 보지 않아 전체 61개의 표였다(159 12-29). 문장 전체가 그 꼴일 때만: "… 빼고 다른 인증서" 에 뺀 것만 냈다.
+        # A name only in the sentence was not read. Only a whole sentence of that shape: for "all but X" X alone was given.
+        said, beside, every = asked_shapes.certificate_of(request) if not name and not scope else "", "", len(certs)
+        if said:
+            mine = [c for c in certs if first_label(c.get("applianceFqdn")) == first_label(said)]
+            named = re.search(r"[-.]", said) or re.fullmatch(r"esxi?-?\d+", said, re.I)          # "VCF9", "MACHINE_SSL" name no appliance
+            beside = (f" 전체 {every}개 가운데 '{said}' 의 것만입니다(this name only)." if mine else "" if not named
+                      else f" '{said}' 이름의 인증서는 이 목록에 없어 거르지 않은 전체입니다(no such name on the list, not filtered).")
+            certs, said = (mine, said) if mine else (certs, "")
+        elif not name and not scope:
+            # 그 꼴이 아닌 문장의 이름은 거르지 않고 그렇다고 말한다. / A name in any other sentence filters nothing, and that is said.
+            others = [n for n in asked_answers.names_said(request) if re.search(r"[a-z].*[-.]|[-.].*[a-z]|^esxi?-?\d+$", n, re.I)]
+            out = asked_answers.scope.excluded(request)
+            beside = "" if not others else (f" '{', '.join(others[:3])}' " + ("을(를) 빼지 않은 전체입니다(not left out)." if set(others) <= set(out) else "(으)로 거르지 않은 전체입니다(not filtered by it)."))
+        certs = _fold_chain_roots(certs)
 
         def left(c):
             d = c.get("daysToExpire")
             return d if isinstance(d, (int, float)) else 10 ** 9
         certs.sort(key=left)
-        within = [c for c in certs if left(c) <= days]
+        # "만료된 인증서 몇 개야?" 에 30일 이내 만료될 것을 세었다(159 12-29). / Those already expired were asked; those due within 30 days were counted.
+        gone = asked_shapes.certificates_expired(request)
+        now = int(time.time() * 1000)
+
+        def over(c):
+            # 남은 일수 0 은 오늘이다: 만료 시각이 지났는지로 가른다. / Zero days left is today: the hour of expiry tells.
+            e = c.get("expiryDate")
+            return left(c) < 0 or left(c) == 0 and isinstance(e, (int, float)) and 0 < e <= now
+        within = [c for c in certs if (over(c) if gone else left(c) <= days)]
         status = {}
         for c in certs:
             status[c.get("displayStatus") or "-"] = status.get(c.get("displayStatus") or "-", 0) + 1
@@ -5848,19 +7897,31 @@ class ToolService:
             return self._kst(e)[:10] if isinstance(e, (int, float)) and e > 0 else "-"
 
         def row(c):
-            return (f"| {when(c)} | {left(c)} | {c.get('displayApplianceType') or '-'} | "
-                    f"{c.get('applianceFqdn') or '-'} | {c.get('categoryDisplayName') or '-'} | "
+            # daysToExpire 가 없으면 정렬용 값(10**9)이 칸에 그대로 찍혔다(#1075 리뷰 P3-5) -- 모르는 것은 "-".
+            # With no daysToExpire the sort value (10**9) was printed in the cell: unknown is "-".
+            return (f"| {when(c)} | {left(c) if left(c) < 10 ** 9 else '-'} | {c.get('displayApplianceType') or '-'} | "
+                    f"{c.get('applianceFqdn') or '-'} | {_cert_kind(c)} | "
                     f"{c.get('displayStatus') or '-'} |")
         # 한국어 + 괄호 영어(2026-10-12 사용자 선택). 0 도 숫자로 적는다(부정문 대신).
         # 첫 줄은 결론만, 나머지는 세부 표(2026-10-13 자동 대조 21번: 첫 문단을 한 문장으로 바꿔 썼다).
         # 구성요소를 말했으면(scope) 첫 문장에 -- 항목 표의 "(vCenter)" 를 없애면서(2026-10-20) "0개" 가 무엇의
         # 0개인지 문장에서 보이게 한다.
         head = f"{days}일 이내 만료되는 {'·'.join(scope) + ' ' if scope else ''}인증서 {len(within)}개입니다."
+        unread_days = sum(1 for c in certs if left(c) >= 10 ** 9)
+        if gone:
+            head = (f"이미 만료된 {'·'.join(scope) + ' ' if scope else ''}인증서 {len(within)}개입니다(already expired)."
+                    + (f" 남은 일수를 읽지 못한 {unread_days}개는 세지 않았습니다." if unread_days else ""))
+        elif said and left(certs[0]) < 10 ** 9:
+            n = left(certs[0])
+            far = "이미 만료(expired)" if over(certs[0]) else "오늘 만료(today)" if n == 0 else f"{n}일 후"
+            far = f"{-n}일 전, {far}" if n < 0 else far
+            head = f"{certs[0].get('applianceFqdn')} 인증서 {len(certs)}개 중 가장 빠른 만료일은 {when(certs[0])} 입니다({far})."
+        head += beside
         info = [("전체 인증서(Certificates)", f"{len(certs)}개" + (f" ({', '.join(scope)})" if scope else "")),
                 ("상태(Status)", ", ".join(f"{k} {v}" for k, v in status.items()))]
         if certs:
             info.append(("가장 빨리 만료(Soonest)", f"{left(certs[0])}일 후 (~{when(certs[0])}) "
-                         f"{certs[0].get('displayApplianceType')} {certs[0].get('categoryDisplayName')}"))
+                         f"{certs[0].get('displayApplianceType')} {_cert_kind(certs[0])}"))
         info.append(("출처(Source)", "Operations Fleet 인증서 관리"))
         cap = budget or self.config.max_response_chars
         listed = within if within else certs
@@ -5868,11 +7929,22 @@ class ToolService:
         def render(n):
             # 표 제목·표시 개수·출처를 첫 문단 끝에 붙인다 -- 따로 두면 gemma 가 빼서 "0개" 바로
             # 아래 표가 만료 목록처럼 보였다(2026-10-12 캡처 21번, 비밀번호 12번과 같음).
-            title = (f"{days}일 이내 만료 인증서 {n}개" if within
+            title = (f"만료된 인증서 {n}개" if within and gone else f"{days}일 이내 만료 인증서 {n}개" if within
                      else f"만료일 가까운 순 {n}개")
             table = ["| 만료일(Expiry) | 남은 일수(Days) | 구성 요소(Component) | FQDN | "
                      "종류(Type) | 상태(Status) |", "|---|---|---|---|---|---|"]
-            more = info + [("표 내역(Table)", f"{title} / 전체 {len(listed)}개")]
+            # 접은 수와 원본 레코드 수를 함께 적는다 -- Operations 화면의 개수(레코드 수)와 맞춰 볼 수 있게(#968). 첫 줄 끝에
+            # 남는 항목(표 내역)에 둔다: "전체 인증서" 항목은 첫 줄에 붙지 않는다.
+            # Both the folded count and the record count, so it can be matched with the Operations page (#968); on the
+            # table line, which stays on the first line ("전체 인증서" does not).
+            # 수는 표가 가리키는 목록(listed)의 것이다: 필터 앞 전체 수를 적었더니 아무것도 접지 않은 "30일 이내 1개" 표에
+            # "원본 레코드 5개" 가 붙었다(리뷰 #974 P2-1).
+            # The count is of the listed rows: the whole count before the N-day filter put "원본 레코드 5개" under a
+            # one-row table that folded nothing.
+            extra = sum(c.get("_folded", 0) for c in listed)
+            folded = (f" -- 같은 루트 인증서를 체인마다 따로 적은 레코드 {extra}개를 접음(원본 레코드 {len(listed) + extra}개)"
+                      if extra else "")
+            more = info + [("표 내역(Table)", f"{title} / 전체 {len(listed)}개{folded}")]
             return {"status": "ok", "ok": True,
                     "reply": "\n\n".join([self._reply_with_info(head, more, []),
                                           "\n".join(table + [row(c) for c in listed[:n]])]),
@@ -5885,19 +7957,35 @@ class ToolService:
         return result
 
     @_offers("ha")
-    async def _ha_query(self, request: str, budget):
-        """클러스터마다 HA·Admission Control 현재 설정과 여유, 호스트 메모리 구성."""
+    async def _ha_query(self, request: str, budget, name: str = ""):
+        """클러스터마다 HA·Admission Control 현재 설정과 여유, 호스트 메모리 구성. name 이면 그 클러스터만.
+        HA / admission control settings and room per cluster; with `name` that cluster only."""
         listing = await self.invoke_api(
             "getResources", query={"resourceKind": "ClusterComputeResource"},
-            limit=50, budget=200000)
+            limit=500, budget=500000)
+        failed = self._list_read_failed(listing, "클러스터 목록", "cluster list")
+        if failed is not None:
+            return failed
         clusters = {(r.get("id") or r.get("identifier")): r.get("name")
                     for r in _as_records(listing.get("data"))
                     if (r.get("id") or r.get("identifier")) and r.get("name")}
+        # 이름을 댔으면 그 클러스터만, 없는 이름이면 없다고 -- "legacy7-cl01 HA …" 에 다른 클러스터의 표를 냈다(#1164 QA P2-3).
+        # A cluster named is that cluster only, and one that is not there is said so: another cluster's table was the answer.
+        said = [name.lower()] if name else self._CLUSTER_SHAPE.findall(request.lower())
+        said += [str(n).lower() for n in clusters.values() if not name
+                 and re.search(r"(?<![a-z0-9_.\-])" + re.escape(str(n).lower()) + r"(?![a-z0-9_\-])", request.lower())]
+        if said and clusters:
+            mine = {rid: n for rid, n in clusters.items() if str(n).lower() in said}
+            if not mine:
+                have = ", ".join(sorted(map(str, clusters.values()))[:10])
+                return {"error": "not_found", "detail": f"'{said[0]}' 클러스터(cluster): Operations 0개(not found).",
+                        "suggested_reply": f"'{said[0]}' 클러스터(cluster): Operations 0개(not found). 있는 클러스터(clusters): {have}."}
+            clusters = mine
         if not clusters:
             return {"error": "not_found", "detail": "클러스터를 찾지 못했습니다."}
         prop_op = (self.index.get("queryLatestPropertiesOfResources")
                    or self.index.get("post_suite_api_api_resources_properties_latest_query"))
-        props_of = self._latest_props
+        props_of = self._latest_props_checked
 
         def plain(v):
             """속성 값 정리: true/Enabled -> 켜짐, "25.0" -> 25."""
@@ -5913,10 +8001,16 @@ class ToolService:
                 return s
         # 값을 먼저 다 모으고(raw), 마지막에 행을 짧게 만든다. 열이 11개였을 때
         # 작은 모델이 표를 옮기며 값을 섞었다(HA "켜짐" -> "클러스터", 2026-10-07).
-        raw = {rid: {} for rid in clusters}
-        got = await props_of(clusters, [k for _, k in self._HA_PROPS])
+        # unread: 읽지 못한 것의 이름. 0 이나 빠진 행으로 두면 "예약 VM 0대 -> 퍼센트 방식" 처럼 못 읽은 값에서 권장이 나왔다(#1164 2회차).
+        # unread names what could not be read. Left as 0 or as a missing row, a failed read became a recommendation.
+        raw: Dict[Any, Dict[str, Any]] = {rid: {"unread": set()} for rid in clusters}
+        # 조회가 성공했는데 값이 없는 것은 못 읽은 것이 아니다(꺼진 HA 의 여유, 유지보수 중인 호스트의 용량) -- "값 없음" 으로 적는다.
+        # A read that came back without a value is not an unread one (headroom with HA off, a host in maintenance): "값 없음".
+        got, why = await props_of(clusters, [k for _, k in self._HA_PROPS])
         for rid in clusters:
             p = got.get(rid, {})
+            if why:
+                raw[rid]["unread"].add("policy")
             for col, key in self._HA_PROPS:
                 if key in p:
                     raw[rid][col] = plain(p[key])
@@ -5927,6 +8021,9 @@ class ToolService:
             out = await self.invoke_api(latest_op.op_id,
                                         body={"resourceId": list(clusters), "statKey": [key],
                                               "currentOnly": True}, budget=200000)
+            if self._read_failed(out):
+                for rid in clusters:
+                    raw[rid]["unread"].add(col)
             data = out.get("data")
             for v in (data.get("values") or []) if isinstance(data, dict) else []:
                 for st in (v.get("stat-list", {}).get("stat") or []):
@@ -5934,6 +8031,7 @@ class ToolService:
                     if nums and v.get("resourceId") in raw:
                         raw[v["resourceId"]][col] = plain(nums[-1])
         for rid in clusters:
+            unread = raw[rid]["unread"]
             # 호스트 메모리 -- 크기가 다르면 퍼센트 값이 가장 큰 호스트 기준으로
             # 잡힌다(ks-mgmt-cl01: 1024 GB 1대 + 768 GB 3대 -> 메모리 31%).
             ch = await self.invoke_api("getRelationship",
@@ -5941,22 +8039,32 @@ class ToolService:
                                        budget=200000)
             hosts = {(h.get("id") or h.get("identifier")): h.get("name")
                      for h in _as_records(ch.get("data")) if h.get("kind") == "HostSystem"}
-            mem = await props_of(hosts, ["hardware|memorySize"])
+            if self._read_failed(ch):
+                unread.add("hosts")
+            mem, why = await props_of(hosts, ["hardware|memorySize"])
+            if why:
+                unread.add("sizes")
             sizes = [round(float(m["hardware|memorySize"]) / 1024 / 1024)
                      for h, m in mem.items() if h in hosts and "hardware|memorySize" in m]
             # VM 예약값 -- 슬롯 방식은 "가장 큰 예약" 으로 슬롯 하나의 크기를 정한다.
             # 이게 이 질문의 결정적 근거다(ks-mgmt-cl01: VM 100대 중 메모리 예약
             # 8대, CPU 예약 2대, 최대 64 GB / 28.8 GHz -- AI 모델 VM).
             vms = {}
+            lost = 0                # VM 목록을 읽지 못한 호스트 수 / hosts whose VM list was not read
             for hid in hosts:
                 kids = await self.invoke_api("getRelationship",
                                              path_params={"id": hid, "relationshipType": "children"},
                                              budget=500000)
+                lost += bool(self._read_failed(kids))
                 vms.update({(v.get("id") or v.get("identifier")): v.get("name")
                             for v in _as_records(kids.get("data")) if v.get("kind") == "VirtualMachine"})
-            res = await props_of(vms, ["config|cpuAllocation|reservation",
+            if lost:
+                unread.add("vms")
+            res, why = await props_of(vms, ["config|cpuAllocation|reservation",
                                        "config|memoryAllocation|reservation",
                                        "summary|runtime|powerState"])
+            if why:
+                unread.add("vmprops")
             # 슬롯은 켜진 VM 만 차지하고, 슬롯 크기도 켜진 VM 의 예약으로 정해진다.
             on = {v for v, p in res.items()
                   if str(p.get("summary|runtime|powerState", "")).lower() == "powered on"}
@@ -5975,6 +8083,8 @@ class ToolService:
                 out = await self.invoke_api(latest_op.op_id,
                                             body={"resourceId": list(hosts), "statKey": [key],
                                                   "currentOnly": True}, budget=200000)
+                if self._read_failed(out):
+                    unread.add("caps")
                 data = out.get("data")
                 for v in (data.get("values") or []) if isinstance(data, dict) else []:
                     for st in (v.get("stat-list", {}).get("stat") or []):
@@ -5982,6 +8092,8 @@ class ToolService:
                         if nums and v.get("resourceId") in caps:
                             caps[v["resourceId"]][key] = nums[-1]
             raw[rid].update({
+                "hosts_n": len(hosts), "hosts_lost": lost, "caps_absent": sum(len(c) < 2 for c in caps.values()),
+                "no_vm_values": bool(vms) and not any("summary|runtime|powerState" in p for p in res.values()),
                 "hosts_gb": sizes, "vms": len(vms), "vms_on": len(on),
                 "host_caps": [(c["cpu|totalCapacity_average"] / 1000,
                                c["mem|totalCapacity_average"] / 1024 / 1024)
@@ -6054,46 +8166,584 @@ class ToolService:
                          "disconnect", "lost connection", "연결 해제", "응답이 없",
                          "끊어진", "끊어졌", "호스트 다운", "호스트가 다운", "host down",
                          "통신 두절", "통신이 끊")
+    _DOMAIN_TAIL = re.compile(r"(?!\.(?:vmk|vmnic|vmhba|nic|gpu|bmc|ipmi|idrac|ilo|xcc|mgmt|log|txt)\d*(?![a-z0-9.\-]))(?:\.[a-z][a-z0-9\-]*)+")
     _HOST_LOST_ALERTS = ("lost connection to vcenter", "not responding", "disconnected")
     _DISCONNECT_DEFAULT_DAYS = 30
 
-    def _asks_about_disconnect(self, request: str) -> bool:
-        """호스트가 끊겼던 일을 묻는 질문인지."""
+    # 문장 맨 앞(때 낱말 뒤)에서 끊김 낱말의 주어로 선 이름 하나. 이름과 끊김 낱말 사이에는 닫힌 목록의 말만 온다 -- 다른 자리의 이름("호스트가
+    # vcenter 10.0.0.5 와 연결 끊긴 적")은 끊긴 대상이 아닐 수 있어 main 그대로다. 숫자·점·줄표가 든 낱말만 이름이다.
+    # One name at the head of the sentence as the subject of the disconnect word, with only a closed list of words between; a name
+    # anywhere else may not be what was lost, so main's answer stays. A name holds a digit, a dot or a hyphen.
+    _LOST_SUBJECT = re.compile(
+        r"(?:" + _LOW_WHEN + r")?(?P<n>[1-9]\d{1,2}(?:\.\d{1,3}){3}|(?=[a-z0-9._-]*[0-9._-])[a-z][a-z0-9._-]*[a-z0-9])(?![a-z0-9._-])(?! ?vcenter)"
+        r"(?: ?(?:호스트|서버|노드|장비|host|server))?(?:은|는|이|가|의|도)? ?(?:" + _LOW_WHEN + r")?(?:(?:언제|왜|혹시|몇 ?번) ?)?"
+        r"(?:vcenter ?(?:와|과|에서|랑)?(?:의)? ?)?(?:(?:연결|통신|접속)(?:이|은)? ?)?"
+        r"(?:끊|응답 ?없|응답이 ?없|응답하지|(?:is |was )?(?:not responding|disconnected)|disconnect|lost connection|해제|두절|다운)"
+        # "ks-vcs9 (vCenter) 연결 끊긴 호스트": the hosts are what was lost and the name is the other end (#1202 QA). / 이름은 상대다.
+        r"(?!\S{0,4} ?(?:esxi? ?)?(?:호스트|서버|노드|장비|hosts?|servers?)(?![a-z]))")
+    _NOT_A_SUBJECT = re.compile(r"(?:vmk|vmnic|vmhba|nic|gpu|disk|port|vlan)-?\d+|(?:vcenter|nsx|vsan|vcf|vcsa|esxi?)[\d.u-]*(?:-?(?:t|server|manager|edge))?")
+
+    # "GPU is not responding" 은 Operations 알림 이름이고 호스트가 끊긴 일이 아니다 -- 장치 낱말 바로 뒤의 영어 "not responding" 이
+    # 알림 낱말과 함께 있으면 그 알림을 묻는 말이라 끊김 경로가 받지 않는다(#944: "esx08 GPU is not responding 알림 원인" 이 호스트
+    # 끊김 표였다). 알림 낱말이 없거나 한국어로 풀어 쓴 꼴은 main 그대로 -- 어디로 갈지 본 문장만 옮긴다.
+    # "GPU is not responding" is an Operations alert name, not the host dropping off vCenter. Only the English phrase right
+    # after a device word, in a sentence that says alert, leaves this route; everything else stays as it was.
+    # 장치 낱말 목록은 하나 -- 이름에 붙은 꼴(_NAME_ENDING_IN_DEVICE)이 사본을 두면 한쪽만 고쳐져 어긋난다(#1119 QA F3).
+    # One device-word list: a copy for the glued-name form would drift when only one side is edited.
+    _DEVICE_WORDS = r"(?:v?gpus?|v?nics?|vmnic\d*|vmhba\d*|hba|disks?|adapters?|datastores?|storage|devices?|sensors?|fans?|psu)"
+    _DEVICE_NOT_RESPONDING = re.compile(
+        r"(?<![a-z0-9])" + _DEVICE_WORDS + r"\s+(?:(?:is|are)\s+)?not\s+responding")
+    _SAYS_ALERT = re.compile(r"알림|알람|경보|얼럿|(?<![a-z])(?:alerts?|alarms?)(?![a-z])")
+    # 한국어로 풀어 쓴 장치 무응답("esx08 디스크 응답 없음 알림 원인")은 끊김 경로에 남긴다 -- 다른 경로로 보내면 not_found·
+    # onset_unknown 이 나왔다(#944 가 옮기지 않은 이유). 대신 끊김 답 첫 줄에 "장치 알림은 여기서 세지 않음" 을 적는다(#956 O-56:
+    # "끊김 0건" 만 나가 장치가 멀쩡하다고 읽혔다). 장치 낱말 바로 뒤(조사 하나 사이), 알림 낱말이 있는 문장만.
+    # The Korean device-not-responding sentence stays on this route (elsewhere it got not_found or onset_unknown), and the
+    # first line says the device alert is not what was counted -- a bare "0 disconnects" read as the device being fine.
+    _DEVICE_NOT_RESPONDING_KO = re.compile(
+        r"(?:디스크|스토리지|데이터스토어|어댑터|센서|팬|전원\s?공급\s?장치|장치|(?<![a-z0-9._/:\-])(?:v?gpus?|v?nics?|vmnic\d*|vmhba\d*|hba|disks?|psu))"
+        r"\s?(?:의|이|가|은|는)?\s?(?:응답\s?없음|응답이\s?없|응답하지)")
+    # 명사 "끊김" 은 **문장 전체가** "<esx 호스트 이름 또는 '호스트'> 끊김 <묻는 말>" 일 때만 호스트 끊김이다 -- "ks-esx110 끊김 원인"·
+    # "esx11 끊김 원인" 이 끊김 경로에 닿지 않았다(#1003 B 확인). 낱말 앞부분만 보던 1·2회차는 매번 샜다: 이름 꼴만 보니
+    # "web01·edge01·vlan100 끊김" 이 다른 호스트의 끊김 표였고(#1004 r1 P1), esx 로 시작하는 꼬리 이름("esx11-holodeck-911"·
+    # "esx08-bmc")이 그 호스트의 "0건" 이었으며(r2 P2-A), "있·발생·된·원인" 이 "있을 때 HA 동작"·"발생하면 어떻게"·"된 VM 목록"·
+    # "원인 해결" 을 받았다(r2 P2-B). 그래서 이름은 [접두어-]esx[i][-]번호[.도메인] 꼴만, 묻는 말은 닫힌 목록, 그 뒤는 문장 끝이다.
+    # 도메인은 두 토막 이상만 -- 한 토막("esx08.vmnic1"·"esx08.bmc")은 장치·관리 보드였다(r3 P2-1).
+    # The noun "끊김" is a host disconnect only when the whole sentence is "<esx host name | 호스트> 끊김 <asking phrase>":
+    # prefix-matching names and tails leaked VM, BMC and how-to sentences into another host's disconnect table.
+    _HOST_KKEUNKIM = re.compile(
+        r"(?:(?:최근|지난)\s*\d+\s*(?:일|주|시간|개월)\s*(?:동안\s*)?|어제\s*|오늘\s*|지난\s*주\s*|이번\s*주\s*)?"
+        r"(?:(?:[a-z0-9]+-)*esxi?-?\d+(?:(?:\.[a-z][a-z0-9\-]*){2,})?\s?(?:호스트\s?)?|호스트\s?|host\s?)"
+        r"(?:의|이|가)?\s?끊김(?:이|은)?\s?"
+        r"(?:원인(?:\s*(?:알려\s*줘|분석|뭐야|은|이\s*뭐야))?|이력(?:\s*보여\s*줘)?|기록|내역|여부|횟수|몇\s*번|"
+        r"언제(?:야|였어|였나|있었어)?|있었어|있었나|있었는지|있어|있나|있는지|발생했어|발생했나|발생\s*이력|"
+        r"났어|됐어|보여\s*줘|알려\s*줘|확인(?:해\s*줘)?)?(?:요)?"
+        r"\s?[?.!]*")
+
+    # 장치 낱말이 줄표·밑줄·점으로 이름에 붙어 끝나는 꼴("ks-gpu is not responding 알림 원인")은 장치가 아니라 이름일 수 있다 --
+    # 호스트 ks-gpu 의 끊김을 물었는데 알림 경로가 "이름에 'gpu' 포함된 알람 0건" 으로 답했다(#956 O-56, #950 리뷰 P3).
+    # 그 이름이 인벤토리의 호스트일 때만 끊김으로 읽고, 아니면 main 그대로 둔다(_disconnect_query 가 None 을 돌려준다).
+    # A device word glued to a name by -, _ or . may end a host's name: host ks-gpu's disconnect was answered as
+    # "0 alerts named 'gpu'". It is read as a disconnect only when the name is a host the inventory has.
+    _NAME_ENDING_IN_DEVICE = re.compile(
+        r"(?<![a-z0-9._\-])([a-z0-9][a-z0-9._\-]*[._\-]" + _DEVICE_WORDS + r")\s+(?:(?:is|are)\s+)?not\s+responding")
+
+    # "<호스트> not responding 알림 <꼬리>" 에서 끊김 낱말은 알림의 이름일 뿐이다 -- 꼬리가 무엇을 묻는지가 질문이다. 방법·설정·정의
+    # ("… 알림 뜨면 어떻게 해?", "… 알림 정의가 뭐야?", "… alert threshold 바꾸려면")가 그 호스트의 끊김 표로 갔다(#1119 QA F1, main 도
+    # 같음). 세 번째 고침이라 낱말 목록이 아니라 꼴로 막는다: 받는 꼬리 목록(1회차)은 사실 질문 86 중 64 를 뺐고(#1124 QA F1), 꼬리
+    # 어디서든 막음 낱말을 찾던 2회차는 "알림 설정 말고 실제 발생 시각"·"알림 뜰 때 CPU 임계치 넘었어?"·"알림 어떻게 처리됐어?" 처럼
+    # 막음 낱말이 든 사실 질문 23줄의 끊김 표를 잃었다(#1124 QA 2회차 N1). 그래서 꼬리 **전체**가 아래 닫힌 꼴 하나일 때만 막는다 --
+    # [조사] [동사 조건 어미 절("뜨면"·"뜰 때"·"발생하는 경우")] + 방법·설정·정의 머리 + 묻는 어미. 꼬리에 그 밖의 낱말(사실 머리,
+    # "X 말고", 명사 "…면", 과거 어미 "됐어"·"뭐였어")이 하나라도 있으면 main 그대로 끊김 표다(점검표 원칙 1·2, 꼴 12).
+    # In "<host> not responding 알림 <tail>" the disconnect phrase only names the alert; the tail is the question. Third fix
+    # of the same shape, so it is a shape, not a word list: an accepted-tail list dropped 64 of 86 fact questions, and a
+    # blocked word searched anywhere in the tail dropped 23 more ("알림 설정 말고 실제 발생 시각", "알림 뜰 때 CPU 임계치
+    # 넘었어?"). The sentence leaves only when the WHOLE tail is one closed form -- [particle] [a verb's condition clause]
+    # + a how-to / setting / definition head + an asking ending; any other word keeps main's disconnect table.
+    _ALERT_TAIL_COND = (r"(?:(?:만약|혹시)\s?)?(?:뜨면|뜰\s?때(?:는)?|뜰\s?경우(?:에)?|뜨는\s?경우(?:에)?|떴을\s?때(?:는)?|"
+                        r"오면|올\s?때|나면|날\s?때|생기면|울리면|발생하면|발생할\s?때|발생하는\s?경우(?:에)?|발생했을\s?때|"
+                        r"발생\s?시|트리거되면|(?:if|when)\s+it\s+(?:fires|triggers|comes\s+up))\s?")
+    # 묻는 동사의 꼴 -- 현재·의무·허락·목적만. 과거("했어"·"됐어")는 일어난 일을 묻는 사실 질문이라 넣지 않는다. 동사마다 어미를 손으로
+    # 적던 때는 하다에만 있던 꼴("하면 되나요"·"해도 되죠")이 끄다·막다에는 없어 "알림은 어떻게 끄면 되나요?"·"무시해도 되죠?" 가
+    # 끊김 표로 샜다(#1124 QA 3회차 P3-1). 그래서 어미 묶음 하나를 모든 동사의 활용형(아·어형, 어간, ㄹ형, 면형, 려면형, 는형)에 붙인다.
+    # Asking forms of a verb -- present, must, may and purpose only: a past form ("처리됐어?") asks what happened. Endings
+    # written per verb left "끄면 되나요"/"해도 되죠" to 하다 alone and those tails leaked into the disconnect table (#1124
+    # QA r3 P3-1), so one set of endings goes on every verb's forms.
+    _ALERT_TAIL_BE = r"(?:돼요|돼|되나요|되나|될까요|될까|되지요|되지|되죠|됩니까|되는지)"
+
+    @staticmethod
+    def _alert_tail_verb(a: str, stem: str, l: str, myeon: str, ryeomyeon: str, neun: str, be: str) -> str:
+        """한 동사의 묻는 꼴 전부. a=아·어형(해·꺼), stem=어간(하·끄), l=ㄹ형(할·끌), myeon=면형, ryeomyeon=려면형, neun=는형.
+        Every asking form of one verb, from its conjugated stems."""
+        return (rf"(?:{a}(?:요)?|{stem}(?:나요|나|지요|지|죠)|{l}까(?:요)?"
+                rf"|{a}야\s?(?:{be}|해요|해|하나요|하나|할까|하지|합니까)"
+                rf"|{myeon}\s?{be}|{a}도\s?(?:{be}|괜찮아|괜찮나|괜찮을까(?:요)?|괜찮죠)"
+                rf"|{ryeomyeon}|{neun}\s?(?:법|방법)|{neun}지)")
+
+    _ALERT_TAIL_HA = "(?:합니까|" + _alert_tail_verb.__func__("해", "하", "할", "하면", "하려면", "하는", _ALERT_TAIL_BE) + ")"
+    _ALERT_TAIL_VERB_FREE = (  # 그 자체로 설정·대처를 뜻하는 동사 -- "어떻게" 없이도 막는다 / verbs that are a setting or remedy by themselves
+        r"(?:설정|세팅|변경|비활성화|해제|무시|수정|조정|방지)\s?" + _ALERT_TAIL_HA
+        + "|" + _alert_tail_verb.__func__("꺼", "끄", "끌", "끄면", "끄려면", "끄는", _ALERT_TAIL_BE)
+        + "|" + _alert_tail_verb.__func__("없애", "없애", "없앨", "없애면", "없애려면", "없애는", _ALERT_TAIL_BE)
+        + "|" + _alert_tail_verb.__func__("막아", "막", "막을", "막으면", "막으려면", "막는", _ALERT_TAIL_BE)
+        + "|" + _alert_tail_verb.__func__("바꿔", "바꾸", "바꿀", "바꾸면", "바꾸려면", "바꾸는", _ALERT_TAIL_BE))
+    # "어떻게"·"어디서"·"뭐" 와 함께일 때만 방법이 되는 동사("알림 확인해줘"·"알림 처리됐어?" 는 사실) / only a how-to with an adverb
+    _ALERT_TAIL_VERB_ADV = (r"(?:해결|대응|대처|조치|처리|확인)?\s?" + _ALERT_TAIL_HA
+                            + "|" + _alert_tail_verb.__func__("봐", "보", "볼", "보면", "보려면", "보는", _ALERT_TAIL_BE))
+    _ALERT_TAIL_ADV = r"(?:어떻게|어떤\s?식으로|어디서|어디에서|어디서는|뭐|뭘|무엇을)\s?"
+    _ALERT_TAIL_OBJ = r"(?:(?:알림|알람|설정|임계치|임계값|기준|threshold)\s?(?:을|를|은|는)?\s?)?"
+    _ALERT_TAIL_NOUN = (r"(?:정의|의미|뜻|설정|세팅|심각도|임계치|임계값|발생\s?조건|조건|기준|"
+                        r"(?:대응|대처|조치|해결|처리|확인|설정|변경)?\s?(?:방법|절차)|해결책|가이드|매뉴얼)"
+                        r"(?:\s?(?:이|가|은|는|을|를))?"
+                        # "좀" 은 묻는 말 앞 어디에나("정의 좀 알려줘"), 값을 묻는 "몇이야"·"어떻게 돼" 도 정의·설정의 물음이다("임계치
+                        # 몇이야?", "심각도가 어떻게 돼?") -- 셋 다 끊김 표로 샜다(#1124 QA 3회차 P3-1). 과거 "어떻게 됐어" 는 사실이라 받지 않는다.
+                        # "좀" before any asking ending, and "몇이야"/"어떻게 돼" asking a setting's value (#1124 QA r3 P3-1).
+                        r"(?:\s?(?:좀\s?)?(?:뭐야|뭐지|뭔데|뭐예요|뭔가요|뭐임|뭐|알려\s?줘(?:요)?|알려\s?주세요|알려\s?줄래|있어|있어요|있나|있나요|"
+                        r"보여\s?줘|어디서\s?(?:봐|바꿔|바꾸나|확인해)|어디야|어디에\s?있어"
+                        r"|몇\s?(?:이야|야|이에요|예요|인가요|이죠|이지|임)?|어떻게\s?" + _ALERT_TAIL_BE + r"))?")
+    _ALERT_TAIL_EN = (r"(?:definition|meaning|severity|threshold(?:\s+settings?)?|settings?|config(?:uration)?"
+                      r"|what\s+(?:is|does)\s+(?:it|this|that|the\s+alert)(?:\s+mean)?|what\s+should\s+i\s+do"
+                      r"|how\s+(?:to|do\s+i|do\s+you|can\s+i|should\s+i)\s+(?:disable|turn\s+off|silence|suppress|mute|configure|"
+                      r"change|adjust|set|tune|fix|resolve|handle|respond\s+to|clear|stop|remove)"
+                      r"(?:\s+(?:it|this|that|the\s+alert|the\s+threshold))?)")
+    _ALERT_NOT_FACT_TAIL = re.compile(
+        r"(?:(?:이|가|은|는|을|를|의)\s?)?"
+        r"(?:" + _ALERT_TAIL_COND + r"어떻게\s?(?:돼|돼요|되나|되나요|될까|되지|됩니까)"   # "뜨면 어떻게 돼?" -- 조건 절 뒤에서만
+        r"|(?:" + _ALERT_TAIL_COND + r")?(?:"
+        + _ALERT_TAIL_ADV + _ALERT_TAIL_OBJ + r"(?:" + _ALERT_TAIL_VERB_FREE + r"|" + _ALERT_TAIL_VERB_ADV + r")"
+        + r"|" + _ALERT_TAIL_OBJ + r"(?:" + _ALERT_TAIL_VERB_FREE
+        + r"|(?:해결|대응|대처|조치|처리|확인)\s?(?:하려면|하는\s?(?:법|방법))|보려면|보는\s?(?:법|방법))"
+        + r"|" + _ALERT_TAIL_NOUN
+        + r"|(?:무슨|어떤)\s?(?:뜻|의미)(?:이야|야|이에요|예요|인가요|이지|임)?"
+        + r"|" + _ALERT_TAIL_EN + r")"
+        # 알림 바로 뒤 "뭐야" 는 알림이 무엇인지(정의)다 -- "뭐가 문제야"·"원인이 뭐야"·"떴는데 뭐야" 는 사실이라 막지 않는다.
+        # "뭐야" right after the alert word asks what the alert is; "뭐가 문제야" or "원인이 뭐야" ask for facts.
+        r"|(?:(?:이|가|은|는)\s?)?(?:뭐야|뭐지|뭔데|뭐예요|뭔가요|뭐임)"
+        r")\s?(?:요)?\s?[?.!？~]*")
+    # "A 아니고 B"·"A 가 아니라 B" 는 B 에 호스트 이름이 있으면 B 를 묻는다(_disconnect_subject) -- "ks-gpu is not responding 알림 아니고
+    # esx08 끊김 원인" 이 뺀 ks-gpu 의 끊김 표였다(#1119 QA F1). "뿐(만) 아니라" 는 "A 도 B 도" 라서 가르지 않는다.
+    # "Not A but B" asks about B when B names a host: the host set aside became the answer. "뿐 아니라" is "both A and B".
+    # "아니라면" is a condition, not "not A but B" (#1124 QA r3 P3-3).
+    _NOT_A_BUT_B = re.compile(r"(?:아니고|아니구|아니라(?!면))")
+    # "A 뿐(만)(이) 아니라 B", "A 만(이) 아니라 B" add B to A -- the particle-bearing forms were split as a correction and
+    # esx08 dropped out (#1124 Codex P2, QA r3 P3-4). / 더하는 말이지 정정이 아니다.
+    _ADDITIVE_BEFORE = re.compile(r"(?:뿐|만)(?:만)?\s?(?:이|은)?\s*$")
+
+    @classmethod
+    def _disconnect_subject(cls, request: str, names: Sequence[str] = ()) -> str:
+        """"A 아니고 B" 에서 B 에 호스트 이름(esx 꼴, 또는 names 의 짧은 이름)이 있으면 B, 아니면 문장 그대로.
+
+        B 에 호스트가 없으면 A 가 물리친 것은 호스트가 아니라 원인·말("원인이 네트워크 아니고 전원이야?", "원인 아니고 이력 보여줘")이다 --
+        1회차는 라우팅만 B 로 가르고 이름 찾기는 문장 전체로 되돌려 둘이 어긋났다(#1124 QA F2). 라우팅(_asks_about_disconnect,
+        names 없음)과 이름 찾기(_disconnect_query, 인벤토리 이름)가 이 함수 하나를 쓴다.
+        B only when it names a host (an esx-shaped name, or a short name from names); otherwise what A set aside was a cause
+        or a wording, not a host. Routing and name finding both go through here so they cannot disagree again."""
+        cut = None
+        for m in cls._NOT_A_BUT_B.finditer(request):
+            if not cls._ADDITIVE_BEFORE.search(request[:m.start()]):
+                cut = m
+        if cut is None:
+            return request
+        # The polite ending of the correction goes with it: "아니고요 esx09 끊김 원인" left "요 …" and B was no question (#1124
+        # Codex P2). / 정정의 높임 어미 "요" 까지 떼어 낸다.
+        b = re.sub(r"^\s*요(?![가-힣])[\s,.]*", "", request[cut.end():]).strip()
+        named = cls._hosts_named(b, names)
+        # A cause set aside after the last host A names, with B offering a cause ("원인이 네트워크가 아니라 esx09 유지보수
+        # 때문이야?"), names another cause, not another target: A is the question (#1124 Codex P2). / A 의 마지막 호스트 뒤에서
+        # 원인을 물리치고 B 도 원인을 대면 B 의 호스트는 다른 원인이지 다른 대상이 아니다 -- A 가 질문이다.
+        a = request[:cut.start()]
+        ends = [m.end() for m in cls._ESX_SHAPE.finditer(a.lower())]
+        ends += [m.end() for n in names if n
+                 for m in re.finditer(r"(?<![a-z0-9.\-])" + re.escape(n) + r"(?![a-z0-9\-])", a.lower())]
+        cause = re.compile(r"원인|이유|탓|때문|\bcause\b|\breason\b", re.I)
+        if ends and cause.search(a[max(ends):]) and cause.search(b):
+            return a
+        # B 의 호스트가 모두 A 에도 있으면 A 가 물리친 것은 호스트가 아니라 말이다 -- "esx08 not responding 알림 원인 아니고 esx08 발생
+        # 이력 보여줘" 가 B("esx08 발생 이력")만 보고 끊김 경로를 떠났다(#1124 QA 2회차 N1). / When every host B names is
+        # already in A, A set aside a wording about the same host, not the host.
+        if not named or named <= cls._hosts_named(request[:cut.start()], names):
+            return request
+        return b
+
+    _ESX_SHAPE = re.compile(r"(?<![a-z0-9.\-])(?:[a-z0-9]+-)*esxi?-?\d+(?![a-z0-9])")
+    # 호스트 이름을 뺀 나머지가 조사·말끝뿐인 B("esx09 아니고 esx08"·"아니고요 esx09 은요?")는 말줄임이다 -- 묻는 말은 A 에 있다.
+    # A B that is nothing but host names and particles is an ellipsis: the question is in A.
+    # 이름을 가리키는 명사("쪽·거·서버·호스트·경우")와 "말이야" 도 묻는 말이 아니다 -- 조사만 받던 때 "esx09 쪽은?"·"esx09 서버는?"·"esx09 아니고
+    # esx08 말이야" 가 no_match 였다(#1124 QA 3회차 P3-2). 받는 명사는 닫힌 목록이다: 목록 밖 낱말("CPU 는?", "괜찮아?")은 B 의 새 질문이라
+    # 말줄임으로 읽지 않는다 -- 다른 질문에 끊김 표로 시작하는 것이 막히는 것보다 나쁘다.
+    # A noun that only points at the named host ("쪽", "거", "서버", "호스트", "경우") and "말이야" ask nothing either: with
+    # particles alone "esx09 쪽은?" was no_match (#1124 QA r3 P3-2). The nouns are a closed list -- any other word
+    # ("CPU 는?", "괜찮아?") is a new question in B, never an ellipsis.
+    _ONLY_PARTICLES = re.compile(r"[\s?.!？,~]*(?:(?:쪽|편|거|것|건|서버|호스트|노드|장비|경우|host|server|node"
+                                 r"|요|은요|는요|이요|이야|야|은|는|이|가|도|랑|하고|와|과|이에요|예요|입니다"
+                                 r"|말이야|말이에요|말입니다|말야|말이요)[\s?.!？,~]*)*")
+
+    @classmethod
+    def _hosts_named(cls, text: str, names: Sequence[str] = ()) -> Set[str]:
+        """text 에 든 호스트 이름(esx 꼴, 또는 names 의 짧은 이름) -- 소문자."""
+        low = text.lower()
+        found = set(cls._ESX_SHAPE.findall(low))
+        found |= {n for n in names if n and re.search(r"(?<![a-z0-9.\-])" + re.escape(n) + r"(?![a-z0-9\-])", low)}
+        return found
+
+    @classmethod
+    def _names_only_hosts(cls, text: str, names: Sequence[str] = ()) -> bool:
+        # The domain goes with the name: "아니고 esx09.rainbow.lab" left ".rainbow.lab" and was no ellipsis (#1124 Codex P2).
+        # 도메인까지 이름이다 -- 짧은 이름만 지우면 ".rainbow.lab" 이 남아 말줄임이 아니었다.
+        domain = r"(?:\.[a-z][a-z0-9\-]*)*"
+        low = re.sub(cls._ESX_SHAPE.pattern + domain, " ", text.lower())
+        for n in names:
+            if n:
+                low = re.sub(r"(?<![a-z0-9.\-])" + re.escape(n) + r"(?![a-z0-9\-])" + domain, " ", low)
+        return bool(cls._ONLY_PARTICLES.fullmatch(low))
+
+    def _asks_about_disconnect(self, request: str, glued_as_name: bool = True) -> bool:
+        """호스트가 끊겼던 일을 묻는 질문인지. glued_as_name=False 면 이름에 붙은 장치 낱말도 장치로 읽는다(main 의 읽기)."""
+        subject = self._disconnect_subject(request)
+        # 말줄임 B 는 A 의 질문을 그대로 B 에 묻는다 -- 판정은 문장 전체(main 의 읽기), 대상은 _disconnect_query 가 B 에서 찾는다.
+        # "esx09 not responding 알림 몇 번 떴어? esx09 아니고 esx08" 이 B("esx08")만 보고 no_match 였다(#1124 QA 2회차 N2).
+        # An ellipsis B asks A's question of B: judged on the whole sentence as main does; the target still comes from B.
+        if subject != request and not self._names_only_hosts(subject):
+            request = subject
         low = request.lower()
-        return any(w in low for w in self._DISCONNECT_WORDS)
+        if self._SAYS_ALERT.search(low):
+            # 이름에 붙은 장치 낱말("ks-gpu")은 지우지 않는다 -- 호스트 이름인지는 인벤토리를 읽은 뒤에 가른다.
+            # A device word glued to a name stays: whether it is a host is settled once the inventory is read.
+            def device(m):
+                glued = (glued_as_name and m.start() >= 2 and low[m.start() - 1] in "-_."
+                         and bool(re.match(r"[a-z0-9]", low[m.start() - 2])))
+                return m.group(0) if glued else " "
+            low = self._DEVICE_NOT_RESPONDING.sub(device, low)
+        # 공백을 하나로 줄여서 본다 -- 긴 공백 덩어리에서 정규식이 수 초 백트래킹했고 그동안 게이트웨이 전체가 멈췄다(#1004 r3 P2-2).
+        # Whitespace runs are squeezed first: a long run made the pattern backtrack for seconds and stall the gateway loop.
+        if self._HOST_KKEUNKIM.fullmatch(" ".join(low.split())):
+            return True
+        last = max((low.rfind(w) + len(w) for w in self._DISCONNECT_WORDS if w in low), default=-1)
+        if last < 0:
+            return False
+        # 끊김 낱말 뒤에 알림 낱말이 오면 그 낱말은 알림 이름이고, 마지막 알림 낱말 뒤 꼬리가 막는 목록(정의·설정·방법 …)에 걸릴 때만
+        # 받지 않는다. 알림 낱말 뒤에 끊김 낱말이 다시 오는 꼴("… 알림인데 호스트 연결 끊긴 거야?")은 끊김을 직접 묻는 것이라 main 그대로.
+        # A disconnect phrase followed by an alert word names the alert: the sentence leaves only when the tail after the last
+        # alert word is on the non-fact list. A disconnect phrase after the alert word asks about the disconnect itself.
+        # Only the alert word right after the disconnect phrase names its alert: "… 원인 알려줘 그리고 CPU 알림 정의가 뭐야?" took
+        # the later CPU alert's definition clause as this alert's tail and left the route (#1124 Codex P2). / 끊김 낱말 바로
+        # 뒤(조사만 사이)의 알림 낱말만 그 알림의 이름이다 -- 뒤 절의 다른 알림 꼬리로 끊김 질문을 버렸다.
+        alert = self._SAYS_ALERT.search(low, last)
+        if alert is None or not re.fullmatch(r"[\s\"'’”)\]]*(?:(?:이|가|의|은|는)\s*)?", low[last:alert.start()]):
+            return True
+        return not self._ALERT_NOT_FACT_TAIL.fullmatch(" ".join(low[alert.end():].split()))
 
     @_offers("disconnect")
     async def _disconnect_query(self, request: str, name: str, budget):
         """호스트 연결 끊김의 시각·지속·재부팅 여부·직전 지표·앞뒤 알림을 한 번에."""
         import re
         import time as _time
-        low = request.lower()
+        whole = request
         listing = await self.invoke_api(
             "getResources", query={"resourceKind": "HostSystem"}, limit=500, budget=500000)
         hosts = [h for h in _as_records(listing.get("data"))
                  if (h.get("id") or h.get("identifier")) and h.get("name")]
         hid = {h["name"]: (h.get("id") or h.get("identifier")) for h in hosts}
 
-        def short(n):
-            return n.lower().split(".")[0]
+        short = first_label
+        # 이름은 "A 아니고 B" 의 B 에 호스트가 있을 때 B 에서 -- 라우팅과 같은 함수, 여기서는 인벤토리 이름까지 본다. 기간은 문장 전체에서.
+        # Names come from B when B names a host (the routing's own function, here with the inventory); the period from all.
+        request = self._disconnect_subject(whole, [short(h) for h in hid])
+        low = request.lower()
+        # 이름에 붙은 장치 낱말 때문에만 여기 왔고 그 이름이 호스트가 아니면 main 의 경로로 돌려보낸다(None) -- "vm-gpu is not
+        # responding 알림" 은 main 처럼 알림 경로가 답한다. 목록 조회가 실패했으면 호스트인지 모르므로 역시 main 이다.
+        # Here only because a glued device word was kept as a name, and that name is no host: back to main's route.
+        # 온전한 이름으로 맞은 호스트는 그 호스트만 대상이다 -- 아래 고르기는 짧은 이름으로 찾아 dgx-a100.nic 을 물으면
+        # dgx-a100.disk 까지 대상이 됐고, 더 최근에 끊긴 .disk 가 .nic 의 답이었다(#1119 Codex 리뷰 P2).
+        # A host matched by its full name is the only target: the picker below goes by the short name, so asking for
+        # dgx-a100.nic took dgx-a100.disk too, and its later disconnect answered for .nic.
+        exact: List[str] = []           # glued names that are a host's full name, lowercased
+        # 판정은 문장 그대로 -- 호출부가 본 것과 같게(B 가 인벤토리 이름만 대면 B 홀로는 끊김 질문이 아닐 수 있다:
+        # "esx08,esx09 not responding 아니고 ks-gpu 원인"). / Judged on the sentence as the caller judged it: a B naming only
+        # an inventory host may not be a disconnect question on its own.
+        if not self._asks_about_disconnect(whole, glued_as_name=False):
+            names = {h.lower() for h in hid} | {short(h) for h in hid}
+            glued = self._NAME_ENDING_IN_DEVICE.findall(whole.lower())
+            if not glued or not all(g in names for g in glued):
+                return None
+            full = {h.lower() for h in hid}
+            # Every full host name said counts, not only the one glued to the predicate: in "dgx-a100.nic and
+            # dgx-a100.disk are not responding" only .disk is glued, and .nic was then dropped as its twin (#1119 Codex P2).
+            # 술어에 붙은 이름만이 아니라 말한 온전한 이름 모두 -- 안 그러면 "A and B are not responding" 의 A 가 쌍둥이로 빠졌다.
+            said = [f for f in full if re.search(r"(?<![a-z0-9_.\-])" + re.escape(f) + r"(?![a-z0-9_\-]|\.[a-z0-9])", low)]
+            exact = list(dict.fromkeys([g for g in glued if g in full] + sorted(said)))
+        failed = self._list_read_failed(listing, "호스트 목록", "host list")
+        if failed is not None:
+            return failed
         # 대상 호스트: name 인자 -> 문장 속 호스트 이름 -> "esx-03" 같은 낱말.
         # 이름을 댔는데 없는 호스트면 지어내지 않고 있는 호스트를 알려 준다.
         # 이름을 안 댔으면 모든 호스트에서 찾는다.
         wanted = (name or "").strip().lower()
+        missing: List[str] = []
         if wanted:
             picked = [h for h in hid if h.lower() == wanted or short(h) == short(wanted)]
+            # A full host name given as `name` is that host only, as in the sentence (#1119 Codex 4th P2): name="dgx-a100.nic"
+            # took dgx-a100.disk by the short name. / name 인자로 온 온전한 이름도 그 호스트만.
+            picked = [h for h in picked if h.lower() == wanted] or [
+                h for h in picked if "." not in wanted or "." not in h]
         else:
-            picked = [h for h in hid if short(h) in low]
+            # 더 긴 호스트 이름의 일치 안에 든 것만 뺀다 -- "esx10" 을 물으면 esx1 도 대상이 됐고 esx1 의 끊김이 답이었다(#950 r1
+            # P2-2). 글자 모양의 경계로 가르면 "node01-vmk0"·"rack-node01" 의 이름을 놓쳐 전체 호스트 답이 됐다(#951 r1 P1).
+            # Only a name lying inside a longer host name's match is dropped ("esx1" in "esx10"); a boundary by character
+            # shape lost the name in "node01-vmk0" and answered for every host.
+            # 이름 바로 뒤에 숫자가 이어지면 다른 번호의 이름이다 -- 인벤토리에 없는 "esx110" 을 물었는데 esx11 의 끊김이
+            # 답이었다(#956 O-56). 더 긴 호스트 이름이면 아래 포함 검사가 이미 가르므로, 여기서 빠지는 것은 인벤토리에 없는
+            # 이름과 이름에 붙여 쓴 수("esx1110일" — esx1110 이라는 호스트일 수도 있다)이고, 그것은 다른 호스트의 끊김 대신
+            # not_found 로 되묻는다.
+            # A host name followed by another digit is a different number ("esx110" is not esx11). A longer host that
+            # exists is already handled by the containment check below, so what is dropped here is a name the inventory
+            # lacks or a count glued to the name ("esx1110일" may be a host esx1110); either is asked back with not_found
+            # rather than answered with another host's disconnects.
+            # IP 로 등록된 호스트는 온전한 주소로만 찾는다 -- 짧은 이름 "10" 이 "최근 10일"·"10.0.0.9" 에 맞아 그 호스트들이
+            # 대상이 됐다(#956 O-56). / An IP-named host is found by its whole address only: its short "10" matched
+            # "최근 10일" and "10.0.0.9" and made those hosts targets.
+            def finds(h):
+                if re.search(r"[a-z]", short(h)):
+                    return [(m.start(), m.end()) for m in re.finditer(re.escape(short(h)), low)
+                            if not low[m.end():m.end() + 1].isdigit()]
+                return [(m.start(), m.end())
+                        for m in re.finditer(r"(?<![0-9.])" + re.escape(h.lower()) + r"(?![0-9]|\.\d)", low)]
+            spans = {h: finds(h) for h in hid}
+            # 도메인까지 적은 이름은 온전한 이름끼리 견준다 -- "esx08.kr7.lab" 에 esx08.rainbow.lab 의 끊김을 답했다(#1164 2회차). 점 뒤가
+            # 장치·파일 낱말 하나("esx08.vmnic1")면 도메인이 아니고, 도메인 없이 등록된 호스트는 견줄 것이 없어 전과 같다.
+            # A name asked with its domain is compared whole. One device or file word after the dot is no domain, and a host
+            # registered without one has nothing to compare.
+            other_fqdn: List[str] = []
+            for h in hid:
+                kept = []
+                for b, e in spans[h]:
+                    tail = self._DOMAIN_TAIL.match(low, e)
+                    if (tail and re.search(r"[a-z]", short(h)) and "." in h
+                            and not re.match(re.escape(h.lower()) + r"(?![a-z0-9]|\.[a-z0-9])", low[b:])):
+                        other_fqdn.append(low[re.search(r"[a-z0-9\-]*$", low[:b]).start():tail.end()])
+                    else:
+                        kept.append((b, e))
+                spans[h] = kept
+            other_fqdn = [n for n in dict.fromkeys(other_fqdn) if n not in {h.lower() for h in hid}]
+            # esx 꼴 이름은 앞 토막까지가 이름이다 -- "vc7-esx08" 은 esx08 이 아니다. 인벤토리에 없는 그 이름에 esx08 의 끊김을 답했다
+            # (#1164 QA P2-3). esx 꼴이 아닌 이름("rack-node01")과 뒤의 장치 꼬리("esx11-vmk0")는 전과 같다(#951).
+            # An esx-shaped name includes its leading segments: "vc7-esx08", which the inventory lacks, was answered with
+            # esx08's disconnects (#1164 QA P2-3). Other shapes and a trailing device part stay as they were (#951).
+            other_esx = [m for m in self._ESX_SHAPE.finditer(low)
+                         if "-" in m.group(0) and m.group(0) not in {short(h) for h in hid}
+                         and any(m.start() < b and e <= m.end() and short(h) != m.group(0) and re.match(r"esxi?-?\d", short(h))
+                                 for h in hid for b, e in spans[h])]
+            for h in hid:
+                spans[h] = [(b, e) for b, e in spans[h] if not any(m.start() < b and e <= m.end() for m in other_esx)]
+            # 글자가 든 이름만 -- IP 로 등록된 호스트의 짧은 이름은 숫자 토막("10")이라 "최근 100일" 이 이어 붙인다.
+            # Only a name with a letter: the short form of an IP-named host is a bare number ("10") that "100일" extends.
+            # 물은 이름 그대로 되묻는다 -- 앞 토막("ks-esx110")은 이름의 일부이고 뒤의 장치 꼬리("esx110-vmk0")는 아니다(#1002 리뷰 P3-3).
+            # The asked name as typed: a leading segment is part of it, a trailing device part is not.
+            longer_number = next((m.group(0) for h in hid if re.search(r"[a-z]", short(h))
+                                  for m in re.finditer(r"[a-z0-9\-]*" + re.escape(short(h)) + r"\d[a-z0-9]*", low)), "")
+            picked = [h for h in hid if any(
+                not any(len(short(o)) > len(short(h)) and any(a <= b and e <= c for a, c in spans[o]) for o in hid)
+                for b, e in spans[h])]
             token = re.search(r"esx[\w\-]*\d", low)
-            if not picked and token:
+            shorts = {short(h) for h in hid}
+            # 범위·목록 꼴("esx08~11", "esx08-11", "esx08 부터 esx11 까지", "esx08, 09, 10", IP 의 "10.0.0.1~3")은 가운데 호스트까지 --
+            # 앞 이름 하나만 대상이 되어 나머지가 말없이 빠졌다(#956 O-56, 규칙 1). 접두어는 인벤토리 이름의 번호 앞 부분(IP 는 앞 세
+            # 자리)만이고, 끝 수 뒤에 올 수 있는 말은 허용 목록이다: 공백 뒤 문장 끝·문장부호·까지·사이·호스트·host·끊·연결·조사 하나.
+            # 막는 낱말 목록이던 1회차는 "esx08에서 100ms"·"esx08에서 25G"·"esx08 ~ 11 오전"·"esx08~11 제외하고" 를 범위로 읽어 대상과
+            # 지어낸 "없는 이름" 수십 개를 늘렸다(#1019 리뷰 P1·P2). "에서"·to·through 는 뒤에 같은 접두어 이름이 다시 올 때만 구분자다.
+            # Range and list forms take the hosts between: only the first name was a target and the rest went in silence.
+            # Prefixes come from the inventory (an IP's first three parts), and what may follow the end number is an
+            # allow-list; the block-list of round 1 read "esx08에서 100ms" and "esx08~11 제외하고" as ranges.
+            # 때·대상 머리말(어제·최근·서버·모두·중 …)도 받는다 -- 수량이 될 수 없는 낱말이고, 이름 바로 뒤에 기간을 붙이는 것이
+            # 가장 흔한 꼴이라 막으면 가운데가 다시 말없이 빠졌다(#1019 2회차 P2-b). "번" 은 뒤에 호스트가 붙을 때만(P3-d).
+            # Time and target heads are allowed too: they cannot be quantities, and blocking them left the middle silent.
+            after = (r"(?=\s*(?:$|[?.!,)]|까지|사이|호스트|hosts?(?![a-z])|끊|연결|응답|(?:is |are )?not responding|서버|노드|모두|전부|중|disconnect|vcenter"
+                     r"|어제|오늘|그제|그저께|지난|최근|이번|금일|\d{1,2}\s*월|번\s*(?:호스트|host)"
+                     r"|(?:의|이|가|은|는|을|를|에서|에|와|과|랑)(?=\s|$|[?.!,])))")
+            ip_hosts = {h.lower() for h in hid if not re.search(r"[a-z]", short(h))}
+            named_prefixes: Dict[str, Tuple[int, int]] = {}
+            for x in shorts:
+                m = re.fullmatch(r"([a-z][a-z0-9\-]*?)(\d+)", x)
+                if m:
+                    lo, hi = named_prefixes.get(m.group(1), (99, 0))
+                    named_prefixes[m.group(1)] = (min(lo, len(m.group(2))), max(hi, len(m.group(2))))
+            # 빼는 말이 있으면 펴지 않는다 -- "esx08~11 제외하고"·"esx08 ~ 11, esx12 는 빼고" 가 뺀 호스트까지 대상이 됐다
+            # (#1019 리뷰 P2-2). 무엇을 빼는지는 읽지 않으므로 main 의 읽기 그대로 둔다.
+            # A sentence that leaves hosts out is not spread: what it leaves out is not read, so main's reading stays.
+            leaves_out = re.search(r"빼고|빼서|제외|말고|아니고|except|excluding|other than|but not", scope.without_kept_in(low))
+            ip_prefixes = {m.group(1) for m in (re.fullmatch(r"(\d+\.\d+\.\d+\.)(\d+)", x) for x in ip_hosts) if m}
+            spread: List[str] = []
+            for p in ([] if leaves_out else sorted(set(named_prefixes) | ip_prefixes, key=len, reverse=True)):
+                pe = re.escape(p)
+                ip = p in ip_prefixes
+                lead = r"(?<![0-9.])" if ip else r"(?<![a-z0-9.\-])"
+                # 번호 자릿수는 인벤토리의 것 안에서만 -- "esx08, 2026" 의 해, "esx08~250" 이 지어낸 이름 수백 개가 됐다(P3-2).
+                # Number widths stay within the inventory's: a year in "esx08, 2026" and "esx08~250" made hundreds of names.
+                width, widest = (1, 3) if ip else named_prefixes[p]
+
+                def fill(x, a):
+                    return x if ip else x.zfill(len(a))
+                # 끝이 온전한 이름("esx08 ~ esx11 어제")이면 수량일 수 없어 뒤를 보지 않는다(2회차 P2-b). "to" 는 vMotion 의
+                # 출발지→도착지 짝("vMotion esx08 to esx11")이라 구분자가 아니다(P3-a).
+                # A full name as the end cannot be a quantity, so what follows is not checked; "to" pairs a vMotion's
+                # source and destination, so it is no separator.
+                for m in re.finditer(rf"{lead}{pe}(\d+)\s*(~|〜|～|-|–|—|부터|에서|through)\s*(?:({pe})(\d+)(?![\d:/]|\.\d)|(\d+)(?![\d:/]|\.\d){after})", low):
+                    a, sep, again, b = m.group(1), m.group(2), m.group(3), m.group(4) or m.group(5)
+                    # 줄표 양쪽에 온전한 이름("node01-node03")은 두 호스트로 읽어 온 그대로 둔다(#951); "에서"·through 는
+                    # 장소·영어 낱말이라 뒤에 이름이 다시 올 때만("esx08에서 esx11까지").
+                    # Full names around a dash stay the two hosts of #951; "에서" and through need the name again.
+                    if (sep == "-" and again) or (sep in ("에서", "through") and not again):
+                        continue
+                    # "에서" 는 이름이 다시 와도 뒤를 본다 -- "esx08 에서 esx11 로 vMotion" 은 출발지→도착지 짝이다.
+                    # After "에서" what follows is checked even with the name again: "esx08 에서 esx11 로" is a vMotion pair.
+                    if sep == "에서" and not re.match(after, low[m.end():]):
+                        continue
+                    # 수의 길이를 먼저 본다 -- 4,300자리 수의 int() 가 ValueError 로 도구를 죽였다(#1019 리뷰 P3-1).
+                    # Lengths first: int() of a 4,300-digit number raised ValueError.
+                    if len(a) > widest or len(b) > widest or len(a) < width or len(b) < len(a):
+                        continue
+                    if f"{p}{a}-{b}" not in shorts and int(a) < int(b) <= int(a) + 1000:
+                        spread += [f"{p}{fill(str(i), a)}" for i in range(int(a), int(b) + 1)]
+                for m in re.finditer(rf"{lead}{pe}(\d+)((?:\s*(?:[,/·ㆍ]|및)\s*(?:{pe})?\d+(?![\d:/]|\.\d)(?:(?=\s*(?:[·ㆍ]|및))|{after}))+)", low):
+                    a = m.group(1)
+                    rest = re.findall(rf"(?:[,/·ㆍ]|및)\s*(?:{pe})?(\d+)", m.group(2))
+                    # 목록의 수는 앞 이름의 자릿수 이상만 -- "esx08, 3" 의 3 은 번호가 아닐 수 있다(IP 는 자릿수를 보지 않는다).
+                    # List numbers need the first name's digits (not for an IP's last part).
+                    if width <= len(a) <= widest and all(len(x) <= widest and (ip or len(x) >= len(a)) for x in rest):
+                        spread += [f"{p}{a}"] + [f"{p}{x}" for x in rest]
+            picked += [h for h in hid if (short(h) in spread or h.lower() in spread) and h not in picked]
+            # 인벤토리 이름과 같은 꼴(번호 자리만 다른)인데 없는 이름도 적는다 -- "ks-esx-05"·"node07"·"10.0.0.9" 가 말없이
+            # 빠졌다(#956 O-56). 번호 자리는 인벤토리의 자릿수 이상만(esx08 꼴에서 "esx8" 은 버전일 수 있다).
+            # Names shaped like the inventory's (only the number differs) that are absent are named too; the number has
+            # at least the inventory's digits ("esx8" may be a version where hosts are esx08).
+            shapes = sorted({re.sub(r"\d+", lambda d: r"\d{%d,}" % len(d.group()), re.escape(x))
+                             for x in shorts if re.search(r"[a-z]", x) and re.search(r"\d", x)}, key=len, reverse=True)
+            shaped = ([m.group(0) for m in re.finditer(r"(?<![a-z0-9.\-])(?:" + "|".join(shapes) + r")(?![a-z0-9\-]|\.\d)", low)]
+                      if shapes else [])
+            ips = ip_hosts
+            if ips:
+                # 넷마스크 꼴과 바로 앞에 장치·망 낱말(vmk·gw·게이트웨이·서브넷·vcenter·dns·ntp …)이 붙은 주소는 호스트가 아니다
+                # (#1019 리뷰 P3-4). 대역으로 거르던 2회차는 다른 /24 의 호스트("172.16.0.21 끊긴 적")를 전체 호스트 답으로
+                # 되돌렸다(2회차 P2-a) -- 관리·워크로드 도메인이 다른 대역인 것은 흔하다.
+                # A netmask shape or an address right after a device or network word is no host; filtering by /24 sent
+                # a host on another subnet back to an every-host answer.
+                mask = re.compile(r"(?:0|128|192|224|240|248|252|254|255)(?:\.(?:0|128|192|224|240|248|252|254|255)){3}")
+                # "주소"·"IP 주소" 는 호스트의 주소를 묻는 가장 흔한 말이라 넣지 않는다(3회차 P2), 낱말은 경계에서만("mgmt-vc").
+                # "주소" is how a host's address is asked, so it is not here; the words match at a word boundary only.
+                not_host = re.compile(r"(?<![a-z0-9\-])(?:vmk\d*|vmnic\d*|gw|gateway|게이트웨이|서브넷|subnet|netmask|넷마스크|vcenter|vc"
+                                      r"|dns|ntp|vlan|대역|mtu)\s*[:=]?\s*$")
+                seen_ips = [m for m in re.finditer(r"(?<![0-9.])\d{1,3}(?:\.\d{1,3}){3}(?![0-9]|\.\d)", low)
+                            if m.group(0) not in ips and int(m.group(0).split(".")[0]) >= 10 and not mask.fullmatch(m.group(0))
+                            and not m.group(0).endswith(".0")]
+                shaped += [m.group(0) for m in seen_ips if not not_host.search(low[max(0, m.start() - 16):m.start()])]
+                # 장치·망 낱말 앞이라 뺀 주소라도 그것밖에 없으면 전체 호스트로 답하지 않고 되묻는다(3회차 P2: "vc 10.0.0.9 끊긴 적"
+                # 이 호스트 전체였다). / An address set aside after a device word still asks back when it is all there is.
+                if not shaped and seen_ips and not picked:
+                    shaped.append(seen_ips[0].group(0))
+            unknown = [n for n in dict.fromkeys([m.group(0) for m in other_esx] + other_fqdn + spread + shaped) if n not in shorts and n not in ips]
+            # 이름을 여럿 말했는데 그중 없는 이름이 있으면 그 이름을 말없이 빼지 않고 첫 줄에 적는다 -- "esx08, esx110 끊긴 적"
+            # 이 esx08 만 답해 모델이 "esx110 끊김 없음" 으로 옮길 수 있었다(#1002 리뷰 P2, 규칙 1). 없는 이름은 둘뿐이다:
+            # 있는 짧은 이름 뒤에 숫자가 이어진 이름("esx110")과 홀로 선 esx 번호("esx12"). 장치 꼬리("esx11-vmk0")는 그 호스트다.
+            # When several names are asked and one is not in the inventory, it is named on the first line instead of being
+            # dropped in silence -- the model could carry "esx08 only" over as "esx110 had none".
+            if picked:
+                said = [m.group(0) for h in hid if re.search(r"[a-z]", short(h))
+                        for m in re.finditer(r"[a-z0-9\-]*" + re.escape(short(h)) + r"\d[a-z0-9]*", low)]
+                # 뒤에 줄표가 오면 더 긴 이름("esx-wld01-host12")이나 장치 꼬리라 토막을 이름으로 읽지 않고, 한 자리
+                # esx/esxi 번호("esxi8", "esx8.0u3")는 버전일 수 있어 뺀다(#1003 리뷰 P3-1·P3-2).
+                # A trailing "-" means a longer name or a device part; a one-digit esx/esxi number may be a version.
+                # 인벤토리가 한 자리 번호(esx1·esx2)를 쓰면 "esx3" 은 버전이 아니라 이름이다(#1003 2회차 P3-b).
+                # Where the inventory itself uses one-digit names, "esx3" is a name, not a version.
+                # 같은 접두어(esx 대 esxi)일 때만 -- esx1 인벤토리에서 "esxi8 업그레이드" 는 버전이다(#1003 3회차 P3-1).
+                # Only with the inventory's own prefix: in an esx1 inventory, "esxi8" is still a version.
+                one_digit = {x[:-1] for x in shorts if re.fullmatch(r"esxi?\d", x)}
+                said += [n for n in re.findall(r"(?<![a-z0-9.\-])esx[a-z\-]*\d+(?![a-z0-9\-]|\.\d)", low)
+                         if not re.fullmatch(r"esxi?\d", n) or n[:-1] in one_digit]
+                missing = list(dict.fromkeys([n for n in said if n not in shorts] + unknown))
+            if not picked and other_fqdn and not other_esx:
+                wanted = other_fqdn[0]
+            elif not picked and longer_number:
+                wanted = longer_number
+            elif not picked and other_esx:
+                wanted = other_esx[0].group(0)
+            elif not picked and token:
                 wanted = token.group(0)
+            elif not picked and unknown:
+                wanted = unknown[0]
+            elif not picked:
+                # 끊김의 주어로 선 이름인데 호스트가 아니면 모든 호스트의 표로 답하지 않는다(#956 O-64·O-65). 클러스터 이름은 main 그대로.
+                # A name standing as the subject of the disconnect that is no host is not answered with every host's table
+                # (#956 O-64, O-65). A cluster's name keeps main's answer.
+                m = self._LOST_SUBJECT.match(" ".join(low.split()))
+                other = m.group("n") if m and not self._NOT_A_SUBJECT.fullmatch(m.group("n")) else ""
+                if other and not (await scope.find_all(self, [other]))["found"]:
+                    seen = (f"읽은 호스트 목록 {listing['showing']} 안에 없음(not in hosts read)" if listing.get("showing")
+                            else "Operations 호스트 0개(not found)")
+                    return {"error": "not_found",
+                            "detail": f"'{other}' 호스트(host): {seen}. 다른 호스트의 끊김으로 대신 답하지 않았습니다.",
+                            "next_step": ("있는 호스트(" + ", ".join(sorted(hid)[:10])
+                                          + ") 중에서 다시 물어봐 달라고 안내.")}
+            # 짧은 이름이 같은 다른 호스트는 빼고 물은 온전한 이름만 남긴다(위 exact 참고). 쌍둥이 둘을 다 온전한 이름으로
+            # 물었으면 둘 다 남긴다 -- 서로를 빼면 picked 가 비어 전 호스트를 물었다(#1119 Codex 2차 P2).
+            # Hosts that only share the short name of a full name asked for are not targets (see exact above); a host
+            # whose own full name was asked stays, or two named twins removed each other and every host was queried.
+            if exact:
+                picked = [h for h in picked if h.lower() in exact
+                          or not any(short(h) == short(g) and h.lower() != g for g in exact)]
         if wanted and not picked:
             return {"error": "not_found",
                     "detail": f"'{name or wanted}' 호스트(host): Operations 0개(not found).",
                     "next_step": ("있는 호스트(" + ", ".join(sorted(hid)[:10])
                                   + ") 중에서 다시 물어봐 달라고 안내.")}
+        # "esx08 빼고 호스트 끊긴 적" 에 esx08 의 끊김을 답했다 -- 뺄 이름이 대상이 됐다(O-70 과 같은 꼴). 뺄 호스트를 빼고 남은 이름이 있으면 그
+        # 이름만, 없으면 거절한다. "A 아니고 B" 의 정정은 _disconnect_subject 의 몫이다.
+        # The host to leave out became the target (the shape of O-70). With other hosts named those stay; with none it is refused.
+        # A correction ("A 아니고 B") is _disconnect_subject's.
+        # "esx08-11" stands for a range as well: its first host is one to leave out. / 줄표 범위의 앞 호스트도 뺄 이름이다.
+        gone = [t.lower() for t in scope.excluded(request)]
+        out_of = [h for h in picked if any(t in (h.lower(), short(h)) or re.fullmatch(re.escape(short(h)) + r"-\d+", t) for t in gone)]
+        if picked and scope.ranged_out(request):
+            left = self._hosts_named(scope.without_range_out(request), [short(h) for h in picked])
+            picked = [h for h in picked if short(h) in left]
+            if not picked:
+                return scope.unread_refusal(self, request)
+            out_of = [h for h in out_of if h in picked]
+        if out_of and len(out_of) < len(picked):
+            picked = [h for h in picked if h not in out_of]
+        elif out_of:
+            return self._cannot_answer(
+                f"exclusion of {', '.join(out_of)} is not applied to every host's disconnects",
+                f"'{', '.join(short(h) for h in out_of[:3])}' 을(를) 뺀 나머지 호스트의 끊김은 이 서버가 아직 가려 답하지 못합니다. 뺀 호스트의 끊김으로 "
+                "대신 답하지 않았습니다 -- 보고 싶은 호스트 이름을 말하거나 \"호스트 끊긴 적 있어?\" 로 전체를 물어봐 주세요.", prefix=False)
+        elif picked and not scope.ranged_out(request) and not scope.unread_exclusion(request)[1].startswith(("아니", "아닌")):
+            refused = scope.unread_refusal(self, request)
+            if refused is not None:
+                return refused
         targets = picked or sorted(hid)
-        span = self._parse_time_range(request)
+        # 목록이 잘렸으면 "없음" 이 아니라 읽은 목록 안에 없다는 것뿐이다(#1003 리뷰 P2-1, 규칙 1). 이름은 셋까지, 40자까지.
+        # A cut host list only says the name is not among those read. Three names, 40 characters each, at most.
+        # 자를 때는 꼬리를 남긴다 -- 앞 40자만 두면 번호만 다른 긴 이름이 같아 보였다(#1003 2회차 P3-c).
+        # Cut names keep their tail: the first 40 characters made names differing only in the number look the same.
+        def clip(n):
+            return n if len(n) <= 40 else n[:12] + "…" + n[-27:]
+        named = ", ".join(f"'{clip(n)}'" for n in missing[:3]) + (f" 외 {len(missing) - 3}개" if len(missing) > 3 else "")
+        squeezed = " ".join(low.split())
+        said = " ".join(request.split())
+        # 바로 뒤가 부정("아님·아니")이나 되물음("?")이면 그 장치를 물리친 말이다(#1008 리뷰 P3-1). 인용은 운영자가 쓴 대소문자로(P3-2).
+        # A device phrase followed by a negation or a question mark is being ruled out; the quote keeps the user's case.
+        # 조사가 끼거나("응답 없음은 아니고"·"을 제외하고"·"만 빼고") "아닌·아냐·말고·빼고·제외" 로 물리친 꼴도 같다 -- 그 장치를
+        # 세지 않는다고 적으면 운영자가 아니라고 한 장치를 답이 다시 짚는다(#956 O-56 남은 것). "아닌지·아닌가" 는 의심하는 말이고
+        # "제외 규칙" 은 다른 뜻이라 덧말을 남긴다(#1027 QA P3-2).
+        # 장치 대목이 동사 가운데서 끝나는 꼴("응답하지 않는 게 아니라", "응답이 없는 건 아니고")도 그 뒤의 부정을 본다(#1027 QA P3).
+        # A device phrase ending mid-verb ("응답하지 않는 게 아니라") has its negation looked at past the verb too.
+        # A particle in between ("…은 아니고", "…을 제외하고") or 아닌·아냐·말고·빼고·제외 rules the device out just the same;
+        # the note would otherwise point back at the device the operator just set aside. 아닌지/아닌가 suspect the device
+        # and "제외 규칙" means something else, so those keep the note.
+        device_ko = next((m for m in self._DEVICE_NOT_RESPONDING_KO.finditer(squeezed)
+                          if not re.match(r"\s?(?:\?\s?)?(?:\s?않?(?:는|은)\s?(?:게|건|거|것(?:은|이|도)?)\s?)?(?:(?:은|는|이|가|도|을|를|만)\s?)?(?:아님|아니|아닙|아냐(?!\s?\?)|아닌(?!지|가|감)|말고(?!도)|빼(?:고(?!도)|면)|뺀|외에(?!도)|제외(?=\s?(?:[하한할해했]|시키|[,.]|$)))",
+                                          squeezed[m.end():]))
+                         if self._SAYS_ALERT.search(squeezed) else iter(()), None)
+        # 원문 조각이 소문자 조각과 맞지 않으면(İ 처럼 lower() 가 길이를 바꾸는 글자) 소문자 조각을 쓴다(#1008 2회차 P2).
+        # If the original slice does not lower to the match (İ lengthens under lower()), quote the lowered match.
+        quoted = (said[device_ko.start():device_ko.end()] if device_ko else "")
+        if device_ko and quoted.lower() != device_ko.group(0):
+            quoted = device_ko.group(0)
+        devnote = (f" ('{quoted}' 장치 알림은 세지 않음, device alert not counted)" if device_ko else "")
+        absent = ("" if not missing else
+                  f" ({named}: 읽은 호스트 목록 {listing['showing']} 안에 없음 -- 나머지는 확인 못 함, not in hosts read)"
+                  if listing.get("showing") else f" ({named}: Operations 에 없는 호스트 이름, not found)")
+        # 호스트 목록이 잘렸으면 읽지 못한 호스트의 끊김은 모른다 -- "0건" 옆에 그렇다고 적는다(#950 r1 P2-1).
+        # A cut host list leaves the hosts past it unread: said beside the count.
+        cut = (f" (호스트 목록 {listing['showing']} 만 읽음 -- 나머지 호스트는 확인 못 함, host list cut)"
+               if listing.get("showing") and not picked else "")
+        span = self._parse_time_range(whole)
+        ended = timeofday.until(whole, int(_time.time() * 1000)) if span is None else None
+        if ended is not None and ended[1] is None:
+            # 끝을 읽지 못한 주("지난주부터 수요일까지", "지난주 수요일 14시부터 16시까지")는 기본 30일이 아니라 되묻는다:
+            # 묻지 않은 때의 끊김이 그 시각의 답처럼 나갔다(#1176 QA).
+            # A week whose end was not understood asks back; the 30-day default answered with a disconnect of another time.
+            refused = self._unread_time(whole)
+            if refused is not None:
+                return refused
         if span is None:
             now = int(_time.time() * 1000)
             span = (now - self._DISCONNECT_DEFAULT_DAYS * 86400 * 1000, now)
@@ -6111,31 +8761,80 @@ class ToolService:
                   "alertCriticality": ["CRITICAL", "IMMEDIATE"],
                   "startTimeRange": {"startTime": span[0], "endTime": span[1]}},
             budget=5_000_000)
+        # 조회가 실패했으면 그렇게 답한다 -- 403·500·시간 초과가 "disconnect 알람 0건입니다" 로 나갔다(#1017 리뷰 P2-1).
+        # A failed query is said as such: 403, 500 and timeouts went out as "0 disconnect alarms".
+        failed = self._alert_read_failed(out)
+        if failed is not None:
+            return failed
+        # Operations 는 resourceId 필터에 그 객체에 "영향" 으로 묶인 다른 객체의 알림까지 돌려준다(158: esx08 을 물어 93건,
+        # esx08 것은 1건). 물은 호스트의 알림만 남긴다 -- 남의 끊김이 물은 호스트의 답이 됐다(#944: esx08 → esx11 의 끊김).
+        # Operations answers the resourceId filter with alerts of other objects too; another host's disconnect became
+        # the answer for the host asked about.
+        asked_ids = {hid[h] for h in targets}
+        # 쪽이 가득 찼으면(1,000건) 그 밖에 끊김이 더 있을 수 있다 -- 0건은 단정이 아니고 횟수는 하한, "가장 최근" 도 읽은 것 안에서다
+        # (#956 O-56). 다른 객체의 알림까지 돌아오므로(아래) 물은 호스트의 알림이 적어도 쪽은 찰 수 있다.
+        # A full page (1,000) may leave disconnects unread: a zero is no verdict, the count is a lower bound and "the
+        # latest" is the latest read. Other objects' alerts come back too (below), so the page can fill for a quiet host.
+        page_full = len(_as_records(out.get("data"))) >= self._ALERT_PAGE
+        full = " (알림 1,000건 상한 -- 더 있을 수 있어 전체는 확인 못 함, alert page full)" if page_full else ""
+        # 표의 다른 횟수도 하한이다(#1017 리뷰 P2-2). / The table's other counts are lower bounds too.
+        more = " 이상" if page_full else ""
         lost = sorted((a for a in _as_records(out.get("data"))
-                       if any(w in (a.get("alert") or "").lower() for w in self._HOST_LOST_ALERTS)
+                       if a.get("resourceId") in asked_ids
+                       and any(w in (a.get("alert") or "").lower() for w in self._HOST_LOST_ALERTS)
+                       # "GPU is not responding" 은 호스트에 달린 장치 알림이지 끊김이 아니다(#950 r1 P2-5).
+                       # A device alert on the host, not the host's disconnect.
+                       and not self._DEVICE_NOT_RESPONDING.search((a.get("alert") or "").lower())
                        and isinstance(a.get("startMs"), (int, float))),
                       key=lambda a: a["startMs"])
         who = targets[0] if len(targets) == 1 else f"호스트 {len(targets)}대"
         used = {"op_id": alert_op.op_id, "hosts": targets if len(targets) <= 4 else len(targets),
                 "period": period}
+        if missing:
+            # used 도 상한 안에 -- 전체 목록을 실었더니 이름 15개에 상한 1,000 을 넘었다(#1003 2회차 P2-1).
+            # used stays within the cap too: the full list of fifteen names went past 1,000.
+            used["not_found"] = [clip(n) for n in missing[:3]] + ([f"+{len(missing) - 3}"] if len(missing) > 3 else [])
+        if page_full:
+            used["alerts_read"] = f"{self._ALERT_PAGE} (page full)"
         # 완성된 답(한국어 + 괄호 영어, 0 은 숫자로). "알림이 없습니다" 처럼 부정문으로
         # 나갔다(2026-10-12 캡처 8번) -- gemma 가 부정문을 뒤집을 수 있다.
         if not lost:
             # reply 만 -- data·note 의 "없음"/"없다" 를 gemma 가 뒤집을 수 있다(2026-10-12 정리).
             # 항목/값 표 없이 한 문장(2026-10-20 사용자 요청) -- 호스트·0건은 문장에 이미 있고, 기간과 확인할 곳만 붙인다.
-            return {"status": "ok", "ok": True,
-                    "reply": _md_safe(f"{who} vCenter disconnect 알람 0건입니다. 기간(Period) {period} · "
-                                      "확인할 곳(Where to check) vCenter Events, ESXi logs (vpxa, hostd)"),
-                    "used": used}
+            def zero(note):
+                return {"status": "ok", "ok": True,
+                        "reply": _md_safe(f"{who} {'읽은 알림 1,000건 안에서 ' if page_full else ''}vCenter disconnect 알람 0건입니다{full}{cut}{absent}{note}. 기간(Period) {period} · "
+                                          "확인할 곳(Where to check) vCenter Events, ESXi logs (vpxa, hostd)"),
+                        "used": used}
+            # 0건 답에는 사다리가 없어 덧말이 상한을 넘길 수 있다 -- 짧은 꼴, 그다음 덧말 없이(#1008 2회차 P3-4).
+            # The zero answer has no ladder, so the note shortens and then goes rather than overflow.
+            zcap = budget or self.config.max_response_chars
+            answer = zero(devnote)
+            for shorter in ((" (장치 알림은 세지 않음)", "") if devnote else ()):
+                if wire_len(answer) <= zcap:
+                    break
+                answer = zero(shorter)
+            return answer
         ev = lost[-1]
         s, e = ev["startMs"], ev.get("cancelMs")
-        rid = ev.get("resourceId") or hid[targets[0]]
+        rid = ev["resourceId"]
         host = next((h for h, i in hid.items() if i == rid), who)
+        # 횟수와 "다른 끊김" 은 이 호스트 것만 -- 여러 호스트를 물으면 남의 끊김까지 "esx09 … 3회" 로 세었다(#950 r1 P2-3).
+        # The count and the other disconnects are this host's own; the rest are named beside it.
+        others: Dict[str, int] = {}
+        for a in lost:
+            if a["resourceId"] != rid:
+                other = next((h for h, i in hid.items() if i == a["resourceId"]), "?")
+                others[other] = others.get(other, 0) + 1
+        lost = [a for a in lost if a["resourceId"] == rid]
 
         def hm(ms):
             return self._kst(ms)[11:16]
+        # 복구가 다른 날이면 끝에도 날짜 -- "11-18 10:37 ~ 10:18 (4301분)" 은 사흘 뒤 복구가 같은 날로 읽혔다(#944).
+        # A recovery on another day carries its date: the end read as the same day.
+        end = (hm(e) if e and self._kst(e)[:10] == self._kst(s)[:10] else self._kst(e)[:16]) if e else ""
         data = {"호스트": host,
-                "연결 끊김": (f"{self._kst(s)[:16]} ~ " + (f"{hm(e)} ({round((e - s) / 60000)}분)"
+                "연결 끊김": (f"{self._kst(s)[:16]} ~ " + (f"{end} ({round((e - s) / 60000)}분)"
                                                        if e else "아직 복구 안 됨"))}
         # 직전 1시간과 끊긴 동안의 지표. 끊기면 수집도 멈추므로 공백이 생기고,
         # 가동시간(uptime)이 처음부터 다시 시작하면 재부팅이다.
@@ -6160,12 +8859,20 @@ class ToolService:
         boot = next((t - x * 1000 for (t0, x0), (t, x) in zip(up, up[1:]) if x < x0), None)
         # 결론은 영어 낱말로. "있음 -- 13:31 경 부팅(가동시간이 처음부터 다시 셈)" 을 gemma 가
         # "없음 -- … (가장 최근이 채점자 다드시 선수)" 로 뒤집어 옮겼다(2026-10-12 캡처 8-1).
-        data["재부팅"] = (f"YES (rebooted) {hm(boot)} 재부팅(boot, uptime reset)" if boot
+        # 끊긴 날과 다른 날이면 재부팅·공백(#956 O-56)과 직전 네트워크 최대·주변 알림(#1007 리뷰 P3)에 날짜 -- 시:분만 있어 자정을 넘긴
+        # 일이 끊긴 날로 읽혔고, 같은 23:45 가 한 칸에는 날짜와 다른 칸에는 날짜 없이 나왔다.
+        # A reboot, gap, network peak or nearby alert on another day than the disconnect carries its date: bare HH:MM read
+        # as the same day, and one 23:45 read with a date in one cell and without in another.
+        def when(ms):
+            return hm(ms) if self._kst(ms)[:10] == self._kst(s)[:10] else self._kst(ms)[:16]
+        data["재부팅"] = (f"YES (rebooted) {when(boot)} 재부팅(boot, uptime reset)" if boot
                          else "NO (uptime kept rising)" if len(up) > 1 else "NO DATA (uptime metric)")
         stamps = [t for t, _ in series.get(self._CPU_CAPACITY_USAGE, [])]
         gap = max(zip(stamps, stamps[1:]), key=lambda p: p[1] - p[0], default=None)
         if gap and gap[1] - gap[0] > 10 * 60000:
-            data["지표 공백"] = f"{hm(gap[0])} ~ {hm(gap[1])} (no data)"
+            data["지표 공백"] = (f"{when(gap[0])} ~ "
+                                 f"{hm(gap[1]) if self._kst(gap[1])[:10] == self._kst(gap[0])[:10] else self._kst(gap[1])[:16]}"
+                                 " (no data)")
         for key, label in ((self._CPU_CAPACITY_USAGE, "직전 1시간 CPU(%)"),
                            ("mem|usage_average", "직전 1시간 메모리(%)")):
             before = [x for t, x in series.get(key, []) if t < s]
@@ -6174,7 +8881,7 @@ class ToolService:
         net = [(t, x) for t, x in series.get("net|usage_average", []) if t < s]
         if net:
             t_max, x_max = max(net, key=lambda p: p[1])
-            data["직전 1시간 네트워크 최대"] = f"{x_max / 1024:.0f} MB/s ({hm(t_max)})"
+            data["직전 1시간 네트워크 최대"] = f"{x_max / 1024:.0f} MB/s ({when(t_max)})"
         # 앞뒤 1시간의 다른 알림 -- 같은 호스트뿐 아니라 같은 이름의 다른 관점
         # (NSX Transport Node 등)과 부모(클러스터, vSAN Cluster)까지.
         related = {rid}
@@ -6193,6 +8900,10 @@ class ToolService:
         # 부분만, 같은 알림은 한 줄로 접고("(2건, 마지막 23:38)"), 칸 전체에도 상한을 둔다.
         folded: Dict[str, List[Any]] = {}
         for a in sorted(_as_records(near.get("data")), key=lambda a: a.get("startMs") or 0):
+            # 이 조회도 물은 객체 밖의 알림을 돌려준다 -- 관계없는 객체의 알림이 정황으로 실렸다(#950 r1 P2-4).
+            # This query leaks other objects' alerts as well; they were listed as circumstances.
+            if a.get("resourceId") not in related:
+                continue
             if not a.get("startMs") or (a.get("startMs") == s and a.get("alert") == ev.get("alert")):
                 continue
             name = self._near_alert_name(a.get("alert"))
@@ -6201,7 +8912,9 @@ class ToolService:
                 folded[name][2] = a["startMs"]
             else:
                 folded[name] = [a["startMs"], 1, a["startMs"]]
-        entries = [(f"{hm(first)} {name}" + (f" ({n}건, 마지막 {hm(last)})" if n > 1 else ""), n)
+        entries = [(f"{when(first)} {name}" + (f" ({n}건, 마지막 "
+                                                f"{hm(last) if self._kst(last)[:10] == self._kst(first)[:10] else self._kst(last)[:16]})"
+                                                if n > 1 else ""), n)
                    for name, (first, n, last) in folded.items()]
         around, hidden = [t for t, _ in entries], 0
         while len(", ".join(around + ([f"외 {hidden}건"] if hidden else []))) > self._NEAR_CELL_MAX and len(around) > 1:
@@ -6209,9 +8922,27 @@ class ToolService:
             around.pop()
         data["앞뒤 1시간 다른 알림"] = around + ([f"외 {hidden}건"] if hidden else [])
         if len(lost) > 1:
-            data["같은 기간 다른 끊김"] = [self._kst(a["startMs"])[:16] for a in lost[:-1]][-5:]
+            data["같은 기간 다른 끊김"] = [self._kst(a["startMs"])[:16] for a in lost[:-1]][-5:] + (["(읽은 것 중)"] if page_full else [])
+        if others:
+            # 짧은 이름으로(가를 수 없을 때는 온전한 이름), 다섯 대까지 -- 넘치면 몇 대 몇 회가 빠졌는지 적는다(#951 r1 P2-3·P2-4).
+            # Short names, five hosts at most, and how many were left out.
+            ranked = sorted(others.items(), key=lambda kv: (-kv[1], kv[0]))
+            # 짧은 이름이 같은 호스트들(대소문자 무시, 고르는 short() 와 같은 기준)과 글자 없는 짧은 이름(IP 의 "10")은 온전한
+            # 이름으로 -- esx01.a·esx01.b 가 "esx01 1회, esx01 2회", 10.0.0.1 이 "10 1회" 로 보였다(#956 O-56, #1006 리뷰 P3).
+            # Hosts sharing a short name (case-insensitive, as short() picks) and letterless short names (an IP's "10")
+            # keep their full names: they read as "esx01 1회, esx01 2회" and "10 1회".
+            shared = {k for k in (short(x) for x in hid) if sum(1 for y in hid if short(y) == k) > 1}
+
+            def label(h):
+                head_ = h.split('.')[0]
+                return h if short(h) in shared or not re.search(r"[a-z]", head_.lower()) else head_
+            data["다른 호스트 끊김"] = [f"{label(h)} {n}회{more}" for h, n in ranked[:5]] + (
+                [f"외 {len(ranked) - 5}대({sum(n for _, n in ranked[5:])}회{more})"] if len(ranked) > 5 else [])
+        if cut:
+            data["호스트 목록"] = cut.strip(" ()")
         result = {"status": "ok", "ok": True, "data": data,
-                  "note": (f"{period} 동안 {who} 연결 끊김 {len(lost)}회, 가장 최근 것을 정리했다. "
+                  "note": (f"{period} 동안 {host} 연결 끊김 {len(lost)}회{' 이상(읽은 알림 1,000건 기준)' if page_full else ''}, "
+                           f"{'읽은 것 중 ' if page_full else ''}가장 최근 것을 정리했다. "
                            "원인(cause) 기록: Operations 0건 -- 위 항목은 정황(evidence). "
                            "확정하려면 vCenter 이벤트와 ESXi 로그(vpxa, hostd)를 봐야 한다."),
                   "used": used}
@@ -6221,7 +8952,8 @@ class ToolService:
                   "직전 1시간 메모리(%)": "직전 1시간 메모리(%, 1h before)",
                   "직전 1시간 네트워크 최대": "직전 1시간 네트워크 최대(net max, 1h before)",
                   "앞뒤 1시간 다른 알림": "주변 1시간 다른 알람(other alerts ±1h)",
-                  "같은 기간 다른 끊김": "같은 기간 다른 끊김(other disconnects)"}
+                  "같은 기간 다른 끊김": "같은 기간 다른 끊김(other disconnects)",
+                  "다른 호스트 끊김": "다른 호스트 끊김(other hosts)", "호스트 목록": "호스트 목록(Host list)"}
 
         def render():
             d = data
@@ -6233,18 +8965,91 @@ class ToolService:
             # 바꿔 쓰거나 뺐다(2026-10-13 자동 대조 8-1번).
             rows[1:1] = [{"항목(Item)": "기간(Period)", "값(Value)": period},
                          {"항목(Item)": "원인(Cause)", "값(Value)": "Operations 기록 0건 (evidence below)"}]
-            result["reply"] = self._reply_with_table(f"{host} vCenter disconnect {len(lost)}회입니다.", rows)
+            result["reply"] = self._reply_with_table(f"{host} vCenter disconnect {len(lost)}회{' 이상' if page_full else ''}입니다{full}.{absent}{devnote}", rows)
         render()
         cap = budget or self.config.max_response_chars
         if wire_len(result) > cap:
             # reply 가 답이다. 같은 내용의 재료(data·note)는 상한을 넘으면 뺀다.
             result.pop("data", None)
             result.pop("note", None)
+        # 꽉 찬 쪽의 표시는 증거 행보다 먼저 짧은 꼴로 -- 긴 꼴(약 70자)이 남아 있는 동안 main 이 들던 주변 알림 이름·직전 지표 행이
+        # 빠졌다(#1017 리뷰 P3-2). "알림" 은 남긴다: "1회 이상 (1,000건 상한)" 이 끊김 횟수의 상한으로 읽힌다(P3-3).
+        # The full-page mark shortens before any evidence row goes: while the long form stayed, rows main kept were
+        # dropped. "알림" stays: "1,000건 상한" alone read as a cap on the disconnect count.
+        if wire_len(result) > cap and page_full:
+            full = " (알림 1,000건 상한 -- 전체 확인 못 함)"
+            render()
         # 그래도 길면 알림 목록을 뒤에서부터 덜어낸다(행 구조는 유지).
         while wire_len(result) > cap and around:
             hidden += entries[len(around) - 1][1]
             around.pop()
             data["앞뒤 1시간 다른 알림"] = around + [f"외 {hidden}건"]
+            render()
+        # 새 행도 상한 안에 -- 다른 호스트 목록을 수만 남긴다(#951 r1 P2-3). / The new rows fit the cap too.
+        if wire_len(result) > cap and others:
+            data["다른 호스트 끊김"] = [f"{'읽은 것 중 ' if page_full else ''}{len(others)}대 {sum(others.values())}회"]
+            render()
+        if wire_len(result) > cap and cut:
+            data["호스트 목록"] = f"{listing['showing']} 만 읽음(cut)"
+            render()
+        # 마지막 단: 없는 이름을 수만 남긴다(#1003 2회차 P2-1). / Last rung: the absent names as a count only.
+        if wire_len(result) > cap and missing:
+            absent = (f" (그 밖에 물은 호스트 이름 {len(missing)}개는 읽은 목록에 없음 -- 나머지는 확인 못 함, not in hosts read)"
+                      if listing.get("showing") else
+                      f" (그 밖에 물은 호스트 이름 {len(missing)}개는 Operations 에 없음, not found)")
+            used["not_found"] = len(missing)
+            render()
+        # 그래도 길면 날짜를 "월-일" 로 줄이고, 그다음 직전 1시간 메모리·CPU 행을 뺀다 -- 다른 날의 재부팅·공백에 날짜를
+        # 붙였더니(#956 O-56) 알림을 다 비운 뒤에도 33자가 남아 상한 1,000 을 넘었다(#1007 리뷰 P2). 날짜가 맥락 행보다 먼저다.
+        # Then shorten dates to MM-DD and drop the CPU/memory context rows: dates on another day's reboot or gap left
+        # 33 characters over a 1,000 cap after the alerts were emptied. The dates outrank those context rows.
+        for key in ("재부팅", "지표 공백", "직전 1시간 네트워크 최대"):
+            if wire_len(result) > cap and key in data:
+                data[key] = re.sub(r"\b20\d\d-(\d\d-\d\d \d\d:\d\d)", r"\1", data[key])
+                render()
+        for key in ("직전 1시간 메모리(%)", "직전 1시간 CPU(%)", "직전 1시간 네트워크 최대"):
+            if wire_len(result) > cap and key in data:
+                data.pop(key)
+                render()
+        # 장치 알림 덧말도 짧은 꼴로(#956 O-56). / The device-alert note in its short form too.
+        if wire_len(result) > cap and devnote:
+            devnote = " (장치 알림은 세지 않음)"
+            render()
+        if wire_len(result) > cap and devnote:
+            # 짧은 꼴로도 넘으면 덧말을 뺀다 -- main 이 들던 상한을 넘기지 않게(#1008 리뷰 P2-2). / Drop it rather than overflow.
+            devnote = ""
+            render()
+        # 꽉 찬 쪽의 표시는 빼지 않는다 -- 하한이라는 말이 빠지면 "1회" 가 다시 정확한 수로 읽힌다(#956 O-56). 여기까지 오면
+        # 주변 알림 행은 위의 루프가 이미 "외 N건" 만 남겼으니 그 행을 뺀다. 그래도 바닥은 main 보다 수십 자 길다(꽉 찬 쪽만,
+        # 배포 상한 1,500·2,800 에는 닿지 않는다).
+        # The full-page mark never goes: without it "1회" reads as an exact count again. By here the loop above has left
+        # the nearby-alerts row at "외 N건", so that row goes. The floor still stays some tens of characters above main's
+        # (full pages only, far under the deployed caps).
+        if wire_len(result) > cap and page_full:
+            data.pop("앞뒤 1시간 다른 알림", None)
+            render()
+        # 그래도 넘으면(상한 800 에서 긴 FQDN 은 45자, 끊김이 잦은 호스트는 31자 넘었다 -- #956 O-56, #951 리뷰) 첫 줄이 이미
+        # 온전한 이름을 적은 호스트 행을 빼고, 같은 기간 다른 끊김의 해를 떼고(모두 끊김과 같은 해일 때만), 그래도 넘으면 시각을
+        # 횟수로 바꾼다 -- 빠졌다고 적어서 조용히 줄지 않게.
+        # Still over (a long FQDN went 45 over at 800, a host that dropped often 31): the host row goes first, since the
+        # first line already names the host in full; then the other disconnects lose the year (same year only), then
+        # become a count that says the times were left out.
+        if wire_len(result) > cap and "호스트" in data:
+            data.pop("호스트")
+            render()
+        other_times = data.get("같은 기간 다른 끊김")
+        year = self._kst(s)[:5]
+        if wire_len(result) > cap and other_times and all(t.startswith(year) or not t[:1].isdigit() for t in other_times):
+            data["같은 기간 다른 끊김"] = [t[5:] if t[:1].isdigit() else t for t in other_times]
+            render()
+        if wire_len(result) > cap and other_times:
+            data["같은 기간 다른 끊김"] = [f"{len(lost) - 1}회{more} (시각 생략, times omitted)"]
+            render()
+        # 마지막 단: 횟수만 남은 그 행을 뺀다 -- 첫 줄의 "N회" 가 같은 수(N-1)를 이미 말한다. 꽉 찬 쪽 + 긴 FQDN 이 상한 800 에서
+        # 29자 넘었다(#1119 QA F2). / Last rung: the counted row goes, the first line's "N회" already says it (N-1);
+        # a full page with a long FQDN went 29 over at 800.
+        if wire_len(result) > cap and other_times:
+            data.pop("같은 기간 다른 끊김")
             render()
         return result
 
@@ -6422,7 +9227,8 @@ class ToolService:
         # 예시 이름은 이 환경의 것으로 -- 랩 이름을 고정해 두면 다른 환경에서 없는 이름을 권한다(#364 QA F-5).
         # The example name is one of this site's, not the lab's (#364 QA F-5).
         objs, _why = await scope._existing(self, kind)
-        example = sorted(objs.values())[0].split(".")[0] if objs else ("esx01" if kind == "HostSystem" else "cluster-01")
+        one = str(sorted(objs.values())[0]) if objs else ""
+        example = one[:len(first_label(one))] if one else ("esx01" if kind == "HostSystem" else "cluster-01")
         word = "호스트" if kind == "HostSystem" else "클러스터"
         return {"status": "ok", "ok": True,
                 "reply": (f"{label} 사용률(%) 표가 응답 상한({cap}자)에 들어가지 않았습니다 -- 이름을 넣어 물어봐 주세요"
@@ -6462,7 +9268,8 @@ class ToolService:
         return out
 
     async def _topn_query(self, request: str, stat_key: str, kind: str,
-                          n: int, descending: bool, budget, as_reply: bool = False, own_series: bool = False):
+                          n: int, descending: bool, budget, as_reply: bool = False, own_series: bool = False,
+                          yes_no: Optional[bool] = None):
         """여러 리소스의 지표를 한 번에 가져와 정렬해 상위 N 개를 돌려준다.
 
         Operations 의 topn endpoint 는 이 환경에서 빈 결과라 쓸 수 없다. 대신
@@ -6478,6 +9285,15 @@ class ToolService:
         기간·"20일치로 계산함" 을 버려, "3개월 이상 유휴 VM" 이 확인된 것처럼
         읽혔다(2026-10-08 Playground). 단위 테스트는 False 로 행을 직접 본다.
         """
+        # 낮은 쪽 순위를 예/아니오로 물은 꼴("CPU 낮은 VM 5개 있어?", 관리자 12-22 #956 O-58): 꼬리를 뗀 같은 순위를 보이고 첫 줄이
+        # 물음에 답한다(_exists_line). 꼬리를 뗀 문장으로 다시 들어가므로 범위·구간·개수 판정은 꼬리 없는 문장과 같고, 첫 줄은 표를
+        # 맞추는 build 안에서 붙여 그 길이가 상한 맞춤에 들어간다(#1151 QA F2: 붙인 뒤 1545 > 1500).
+        # The low-side ranking asked as yes/no: the same ranking without the tail; the first line is put on inside build,
+        # so _fit_items counts it against the cap (QA F2: added afterwards it went over).
+        asked = self._low_exists_asked(request) if yes_no is None else None
+        if asked is not None:
+            return await self._topn_query(asked[0], stat_key, kind, n, descending, budget, as_reply=as_reply,
+                                          own_series=own_series, yes_no=asked[1])
         # 0) Operations 의 Reclaim/Rightsizing 판정을 묻는 질문이면 그 API 로.
         opt = self._detect_optimization(request)
         if opt is not None:
@@ -6485,6 +9301,14 @@ class ToolService:
         unread = self._unread_time(request)     # ops_top_n 으로 바로 온 질문
         if unread is not None:
             return unread
+        if descending and self._low_side_unread(request):
+            return self._low_side_ask_back()
+        # 여러 대상의 순위·추이는 요일·시간대 조건을 걸지 못한다 -- "지난 30일 평일 빼고 클러스터 CPU 추이" 가 조건을 말없이 버리고 온 기간을
+        # 답했다. "전체 … 추이"(overall)와 같은 판정으로 적용하지 못한다고 말한다. / A ranking or trend of many objects cannot apply a
+        # day or hour condition; it was dropped in silence and the whole period answered. Said, by overall's own judgement.
+        mask = overall.unmet_mask(self, request)
+        if mask is not None:
+            return self._time_of_day_refusal(mask, request)
         # 종류가 정해져 있으니 키를 그 종류에 맞춘다(VM 에는 Capacity Usage 가
         # 없고, 클러스터에는 (DEP) Usage 가 없다).
         kind = scope.ranked_kind(self, request, kind)
@@ -6517,7 +9341,7 @@ class ToolService:
             # GPU and snapshot callers join one table per metric from this function; a long one-object series there
             # took the answer over the cap and the calls from 5 to 26.
             own, where = where["itself"], None
-            if (own_series and own and self._SERIES_ASK.search(request) and not self._NOT_ONE_SERIES.search(request)
+            if (own_series and own and self._asks_one_series(request)
                     and len(set(sum(scope.candidates(request), []))) == 1):
                 out = await self._metric_query(request, own, raw_key, budget)
                 if isinstance(out, dict) and out.get("ok") and out.get("error") not in namepick.ASK_CODES:
@@ -6552,8 +9376,10 @@ class ToolService:
             # Inside a host, "the VM taking the most memory" is host memory consumed (GB), not the VM's own usage %.
             stat_key = self._MEM_CONSUMED
         unmatched = ""
+        own_missing = False
         if where is not None and "unmatched" in where:
             unmatched = where["unmatched"]
+            own_missing = bool(where.get("own"))
             where = None
         kind_label = self._KIND_LABEL.get(kind, kind)
         prefix = f"{where['label']} 의 " if where else ""
@@ -6660,10 +9486,20 @@ class ToolService:
         # 다 돌려준다(상한은 _fit 이 맞춘다).
         threshold = self._detect_threshold(request)
         rollup = self._rollup_for(request, threshold)
+        # 여유 N% 는 사용률(%)로 읽어 100 에서 뺀다. 기간을 말하지 않았으면 지금이다: "미만인 데이터스토어 있어?" 는 지금의 여유를 묻고 vCenter 의 답과 같아야 한다.
+        # Free % is 100 less the used %. With no period said it is of now, as vCenter answers it.
+        free_pct = self._free_pct_asked(stat_key, kind, request, threshold)
+        if free_pct and re.search(r"사용률|사용량", request) and not re.search(r"여유|남은|빈\s*공간", request):
+            # "데이터스토어 사용률 80% 초과" 에 모델이 metric="free space" 를 보낸 것: 문장이 사용률이다. / The sentence says used %, the field free space.
+            stat_key, free_pct = self._DS_USED_PCT, False
+        if free_pct:
+            stat_key = self._DS_USED_PCT
+            rollup = self._free_pct_rollup(request, threshold[1])
         # 임계값·피크 질문에 기간이 없으면 기본 구간을 쓴다 -- "90% 넘은 적"
         # 은 현재값 한 점으로 답할 수 없다.
         if (span is None and (threshold is not None or rollup == "MAX")
-                and not (threshold is not None and self._asks_now(request))):
+                and not (threshold is not None and self._asks_now(request) and not (free_pct and re.search(r"지금\s*까지|현재\s*까지", request)))
+                and not (free_pct and rollup == "AVG")):
             import time as _time
             _end = int(_time.time() * 1000)
             span = (_end - self.TREND_DEFAULT_DAYS * 24 * 3600 * 1000, _end)
@@ -6683,14 +9519,20 @@ class ToolService:
             _it, _iq = self._pick_interval(span)
             _step = {"HOURS": 3_600_000, "DAYS": 86_400_000,
                      "WEEKS": 7 * 86_400_000}.get(_it, 300_000) * (_iq or 1)
-            CHUNK = max(10, min(100, 10000 // max(1, (span[1] - span[0]) // _step)))
+            # 하루 이하는 5분 원본(대상마다 288점)이라 34대 묶음의 응답이 내부 상한(500,000자)을 넘어 통째로 잘렸고,
+            # 잘린 묶음의 VM 이 "데이터 없는 103개" 로 세어져 112대 중 9대만으로 순위가 나갔다(#941, B 의 158 제보).
+            # 묶음은 3,000점 안으로(288점이면 10대), 그래도 잘리면 아래에서 반으로 나눠 다시 읽는다.
+            # A day or less is 5-minute raw data (288 points an object): a batch of 34 went over the inner cap, was cut
+            # whole, and its VMs were counted as "no data" -- 9 of 112 ranked (#941). 3,000 points a batch; a batch
+            # still cut is halved and read again below.
+            CHUNK = max(1, min(100, 3000 // max(1, (span[1] - span[0]) // _step)))
         pairs = []  # (값, 이름)
         first_seen = {}  # rid -> 가장 이른 데이터 시각(요청 기간을 채웠는지 보려고)
         if span is not None:
             query_op = self.index.get("post_suite_api_api_resources_stats_query")
             # 영어를 함께 적는다 -- "지난 7일 최대값 기준" 을 gemma 가 "지점" 으로 옮겼다
             # (2026-10-12). gemma 는 영어는 정확히 옮겨 기준점이 된다.
-            agg = {"AVG": "평균(avg)", "MAX": "최대값(max)"}[rollup]
+            agg = {"AVG": "평균(avg)", "MAX": "최대값(max)", "MIN": "최소값(min)"}[rollup]
             basis = "기간(period) 변화량(end - start)" if growth else f"기간(period) {agg}"
             if assumed_span:
                 basis = (f"최근 {self.TREND_DEFAULT_DAYS}일(last {self.TREND_DEFAULT_DAYS} days) "
@@ -6701,7 +9543,9 @@ class ToolService:
             import time as _time
             if assumed_span:
                 period = f"기본 {self.TREND_DEFAULT_DAYS}일(default {self.TREND_DEFAULT_DAYS} days)"
-            elif (_time.time() * 1000 - span[1] > 3_600_000
+            elif (_time.time() * 1000 - span[1] > 3_600_000 or timeofday.ends_at_midnight(span[1])
+                  # Within an hour of Monday 00:00 last week ends "now" by the test above and read "지난 7일".
+                  or weekspan.kind(request) == weekspan.LAST
                   or re.search(r"이번\s*(주|달)|금주|금월|올해|금년|this (week|month|year)",
                                request.lower())):
                 # 지금에서 끝나지 않는 기간(지난주·지난달·9월 21일)이나 달력 기간은
@@ -6734,20 +9578,70 @@ class ToolService:
         if query_op is None:
             return {"error": "not_available_yet",
                     "detail": "stats query 오퍼레이션을 찾지 못했습니다."}
-        for i in range(0, len(ids), CHUNK):
-            batch = ids[i:i + CHUNK]
-            if span is not None:
-                itype, iq = self._pick_interval(span)
-                body = {"resourceId": batch, "statKey": [stat_key],
-                        "begin": span[0], "end": span[1]}
-                if itype is not None:
-                    body.update({"rollUpType": rollup, "intervalType": itype,
-                                 "intervalQuantifier": iq})
-            else:
-                body = {"resourceId": batch, "statKey": [stat_key],
-                        "currentOnly": True}
-            out = await self.invoke_api(
-                query_op.op_id, body=body, budget=500000)
+        def body_of(batch):
+            if span is None:
+                return {"resourceId": batch, "statKey": [stat_key], "currentOnly": True}
+            body = {"resourceId": batch, "statKey": [stat_key], "begin": span[0], "end": span[1]}
+            itype, iq = self._pick_interval(span)
+            if itype is not None:
+                body.update({"rollUpType": rollup, "intervalType": itype, "intervalQuantifier": iq})
+            return body
+
+        # 묶음은 몇 개씩 함께 읽는다 -- 묶음이 작아져 하루 순위의 호출이 3배(2000대면 200회)가 됐고 차례로 읽으면 그만큼
+        # 기다린다(#947 r1 P2-1). / Batches are read a few at a time: smaller batches tripled the calls of a one-day ranking.
+        WAVE = 4
+        todo = [ids[i:i + CHUNK] for i in range(0, len(ids), CHUNK)]
+        answers = []
+        stopped = 0
+        unread, unread_why = [], ""   # 끝내 읽지 못한 대상 -- "데이터 없음" 이 아니다 / never read: not "no data"
+        while todo:
+            wave, todo = todo[:WAVE], todo[WAVE:]
+            outs = await asyncio.gather(*(self.invoke_api(query_op.op_id, body=body_of(b), budget=500000) for b in wave),
+                                        return_exceptions=True)
+            for batch, out in zip(wave, outs):
+                status = out.get("status") if isinstance(out, dict) else None
+                if isinstance(out, BaseException) or out.get("error") or not out.get("ok", True) or (
+                        isinstance(status, int) and status >= 400):
+                    # 실패한 묶음(HTTP 500·시간 초과)도 값 없음이 아니다 -- 전에는 "데이터 없는 N개" 로 세었다(#947 r1 P2-3).
+                    # A failed batch (HTTP 500, timeout) is not "no data" either, as it was counted.
+                    unread.extend(batch)
+                    unread_why = unread_why or (type(out).__name__ if isinstance(out, BaseException)
+                                                else str(out.get("detail") or out.get("error") or f"HTTP {status}"))[:120]
+                elif out.get("truncated"):
+                    # 잘린 응답의 값은 쓰지 않는다(values 가 통째로 빠진다). / A cut answer carries no values.
+                    if len(batch) > 1:
+                        half = len(batch) // 2
+                        todo[:0] = [batch[:half], batch[half:]]
+                    else:
+                        unread.extend(batch)
+                        unread_why = unread_why or "응답이 상한을 넘어 잘림(answer cut)"
+                else:
+                    answers.append(out)
+            if unread and todo:
+                # 답(거부)은 첫 실패에서 정해진다 -- 남은 묶음을 끝까지 읽으면 Operations 가 응답하지 않을 때 2000대에 50파 × 60초를
+                # 기다린 뒤에야 같은 거부가 나간다(#947 r2 N-1). 읽지 않은 것도 못 읽은 것으로 센다.
+                # The refusal is decided at the first failure; reading on made an unresponsive Operations a 50-minute wait.
+                # 읽으려다 못 읽은 것과 읽지 않은 것은 따로 센다 -- 둘을 합쳐 "N개 실패" 라고 적었다(#956 O-55).
+                # Failed and not attempted are counted apart; the two were summed as "failed".
+                stopped = sum(len(b) for b in todo)
+                todo = []
+        if unread or stopped:
+            # 못 읽은 대상이 있으면 순위를 내지 않는다 -- 그 하나가 1위일 수 있다(규칙 1, #941 "그 상태로 순위를 내면 안 됩니다";
+            # 읽은 것만으로 낸 표는 첫 줄이 완전한 순위로 읽혔다, #947 r1 P2-2).
+            # No ranking with objects unread: the one unread may be the top one, and the table read as the whole ranking.
+            label = self._KIND_LABEL.get(kind, kind)
+            return {"ok": False, "status": 502, "data": [], "error": "read_failed",
+                    "detail": (f"stats read failed for {len(unread)} of {len(ids)} {kind}: {unread_why}"
+                               + (f"; {stopped} not attempted after the first failure" if stopped else "")),
+                    "suggested_reply": (f"{label} {len(ids)}개 중 {len(unread)}개의 {suggest.metric_word(stat_key)} 값을 Operations 에서 "
+                                        f"읽지 못해 답을 내지 않았습니다({unread_why}"
+                                        + (f"; 그 뒤 {stopped}개는 읽지 않고 멈춤" if stopped else "")
+                                        + "). 값이 없다는 뜻이 아닙니다. 잠시 뒤 다시 물어보거나 "
+                                        "Operations 상태를 확인하세요."),
+                    "used": {"op_id": query_op.op_id, "statKey": stat_key, "resourceKind": kind,
+                             "read": len(ids) - len(unread) - stopped, "unread": len(unread), "skipped": stopped}}
+        too_short = False
+        for out in answers:
             data = out.get("data")
             self._keep_asked_key(data, stat_key)
             values = data.get("values") if isinstance(data, dict) else None
@@ -6762,6 +9656,10 @@ class ToolService:
                             if isinstance(x, (int, float))]
                     if nums and stat_key == self._MEM_CONSUMED:
                         nums = [x / 1024 / 1024 for x in nums]     # KB -> GB (159: 32,400,860 KB = 30.9 GB)
+                    if growth and len(nums) == 1 and weekspan.kind(request) == weekspan.THIS:
+                        # Minutes into Monday there is one sample: its level (40%) was listed as the change (+40).
+                        too_short = True
+                        continue
                     if nums:
                         if growth and len(nums) >= 2:
                             # 증가량: 기간 끝 - 시작. "가장 많이 늘어난"은
@@ -6770,6 +9668,8 @@ class ToolService:
                         elif span is not None and rollup == "MAX":
                             # 구간 최대값들 중 최대 = 기간의 피크.
                             value = max(nums)
+                        elif span is not None and rollup == "MIN":
+                            value = min(nums)
                         elif span is not None:
                             # 기간 조회는 포인트가 여럿이므로 평균이 대표값.
                             value = sum(nums) / len(nums)
@@ -6790,6 +9690,11 @@ class ToolService:
                                 "최대": round(max(nums), 2),
                                 "최근": round(nums[-1], 2)}
 
+        if not pairs and too_short:
+            window = f"{self._kst(span[0])[:16]} ~ {self._kst(span[1])[:16]} KST"
+            return {"error": "no_data", "detail": f"one '{stat_key}' sample per object in {window}; a change needs two.",
+                    "suggested_reply": (f"이번 주는 {window} 이라 측정값이 1개뿐입니다. 변화량은 2개부터 계산합니다"
+                                        "(one sample so far). '지난 7일' 로 물으면 지난 7일의 변화량이 나옵니다.")}
         if not pairs:
             return {"error": "no_data",
                     "detail": (f"{kind} 에서 '{stat_key}' 값을 가진 리소스를 "
@@ -6837,6 +9742,13 @@ class ToolService:
         skipped = len(id_to_name) - len({rid for _, _, rid in pairs})
         skip_txt = (f"(전체 {len(id_to_name)}개 중 값 없는 {skipped}개 제외, {skipped} no data) " if skipped > 0 else "")
         metric_label = suggest.metric_word(stat_key)
+        if free_pct:
+            # 100 - 87.37 은 12.629999… 라 "12.63% 미만" 에 12.63% 가 들었다. / A float's remainder put 12.63% under "less than 12.63%".
+            pairs = [(round(100 - v, 6), nm, rid) for v, nm, rid in pairs]
+            metric_label = "여유 비율(free %)"
+            if span is not None and rollup != "AVG":
+                read, agg = agg, "최소값(min)" if rollup == "MAX" else "최대값(max)"
+                basis = basis.replace(read, agg)
         # 대상 줄: "대상(Objects) VM 66개 (전체 78개 중 12개 제외, no data) (없어진 객체 11개 제외, NOT_EXISTING)" 는
         # 78 이 무엇의 수인지, 11 이 78 안인지 밖인지 읽히지 않았다(2026-10-21 159). 78 은 지금 있는 객체 수,
         # 11 은 그 밖의 없어진 객체 수다(66 = 78 - 12). 한 괄호에 그 관계대로 적는다.
@@ -6855,7 +9767,14 @@ class ToolService:
         objects_txt = (f"{kind_label} {len(pairs)}개" + (f" ({', '.join(notes)})" if notes else ""))
         if unmatched:
             # 이름처럼 보이는 낱말을 범위로 확인하지 못했다 -- 전체로 답한다는 것을 첫 줄에.
-            kind_label = f"'{unmatched}' 범위를 찾지 못해 전체 {kind_label}"
+            # 물은 종류 낱말 바로 앞의 맨 낱말("prod 클러스터")은 범위가 아니라 그 종류의 이름으로 물은 것이다(scope._own_word, #943 4번).
+            # A bare word right before the asked kind's word was asked as that kind's name, not as a scope (#943 item 4).
+            # 문구는 중립으로 -- "'management' 이름의 클러스터 없음" 은 관리 클러스터가 없다고 읽혔다(R978b P2-2). 알릴 사실은 "거르지 않았다" 다.
+            # Neutral wording: "no cluster named 'management'" read as "no management cluster" (R978b P2-2); the fact
+            # to tell is that nothing was filtered.
+            kind_label = (f"'{unmatched}' 은(는) {kind_label} 이름으로 찾지 못해 좁히지 않음(not narrowed) -- 전체 {kind_label}"
+                          if own_missing else
+                          f"'{unmatched}' 범위를 찾지 못해 전체 {kind_label}")
         if prefix or on_word:
             # 범위·켜짐을 말한 질문은 첫 줄이 "ks-mgmt-cl01 의 켜진 VM 60개 중 CPU 사용률 … 상위 5개입니다." 로
             # 몇 개 중에서 골랐는지까지 말한다. 값 없는 것이 있으면 "켜진 VM 5개 중 값 있는 4개 중"(QA #41 LOW).
@@ -6883,7 +9802,7 @@ class ToolService:
         elif span is None:
             vcol = "현재값"
         else:
-            vcol = "최대값" if rollup == "MAX" else "평균"   # gemma 가 "최대" 를 "최대값" 으로 옮겼다(2026-10-13)
+            vcol = "평균" if rollup == "AVG" else "최대값" if (rollup == "MAX") != free_pct else "최소값"   # gemma 가 "최대" 를 "최대값" 으로 옮겼다(2026-10-13)
 
         # 3-임계값) 조건에 맞는 것만. "N 초과/이상" 은 큰 순, "미만/이하" 는
         #    작은 순으로 보여준다. 개수를 안 적었으면 전부(_fit 이 상한을 맞춤).
@@ -7027,6 +9946,8 @@ class ToolService:
                                                        f"{kind_label} {len(snap)}개"))
                 if dropped:
                     info.append(("표시(Shown)", f"{len(kept)} / {len(kept) + dropped}"))
+                if yes_no is not None and not descending and not trend and pairs:
+                    head = self._exists_line(n, yes_no, len(pairs), len(kept), pairs[0][0], unit or "") + "\n" + head
                 return {"status": "ok", "ok": True,
                         "reply": self._reply_with_info(head, info, kept),
                         "used": {k: v for k, v in used.items() if k != "basis"}}
@@ -7320,7 +10241,14 @@ class ToolService:
         if mask is not None and isinstance(out, dict):
             kept, total = state.get("kept", 0), state.get("total", 0)
             label = f"시간대 조건(time filter): {mask[0]} KST, {kept}/{total}개 점(points, 1시간 묶음)."
+            if state.get("beside"):
+                label += f" '{state['beside']}' 에서 시간대 뒤의 말은 읽지 못했습니다(words after the hours not read)."
+            if state.get("gaps"):
+                kst = [[_dt_kst(ms) for ms in gap] for gap in state["gaps"]]
+                label += f" 값이 없어 빠진 구간(no points): {', '.join(f'{a} ~ {b}' for a, b in kst[:2])}{f' 외 {len(kst) - 2}곳' if len(kst) > 2 else ''}."
             if out.get("reply"):
+                if state.get("filtered_out"):           # 견주는 두 기간: 값이 없던 것이 아니라 조건에 드는 점이 없던 것 / of two periods: none within the filter, not none at all
+                    out["reply"] = out["reply"].replace("측정값 0개(no data)", "이 조건에 드는 점 0개(none within the filter)", 1)
                 out["reply"] = label + " " + out["reply"]
             elif out.get("error") == "no_data":
                 out["detail"] = label + " " + str(out.get("detail") or "")
@@ -7625,6 +10553,26 @@ class ToolService:
             return unread
         mask = (state or {}).get("mask")
         profile = (state or {}).get("profile")
+        off = phrases.LEARNT_OFF.get()
+        named = off and timeofday.named(request)
+        if off and not named and timeofday.hours_misplaced(request, name):
+            return self._time_of_day_refusal(mask or (timeofday.hours_misplaced(request, name),), request, name)
+        beside, moved = ("", False) if off else timeofday.hours_followed(request, name)
+        if not off and (mask or beside) and (PERIOD_USE.get() or {}).get("unread"):
+            return PERIOD_USE.get()["refusal"]          # "다음 주말": 기본 7일을 조회한 뒤에 거절했다 / the default seven days were read first, then refused
+        if beside and (moved or PERIOD_USE.get() is not None and self._parse_time_range(request) is None and (mask is None or self._parse_time_range(mask[3]) is None)):
+            # "야간 제외", "업무 시간 이후": 바로 그 시각의 값을 냈다. 기간이 없던 문장은 전부터 거절하던 것이라 읽는 말만 받는다. / The values of the very hours left out went
+            # out. With no period said the sentence was refused before 12-25 too, so only words that are read open it.
+            return self._time_of_day_refusal(mask or (beside,), request, name)
+        if (not off and mask and PERIOD_USE.get() is not None and self._parse_time_range(request) is None and self._parse_time_range(mask[3]) is None
+                and not timeofday.CLOCKS.search(request) and (timeofday.other_words(mask[3]) or timeofday.hours_named_twice(request))):
+            # "재부팅 후 업무 시간", "크리스마스 업무 시간", "평일 낮": 남은 말이 때일 수 있는데 지난 7일을 답했다. / What is left may be the time asked of; seven days were answered.
+            return self._time_of_day_refusal(mask, request, name)
+        if beside and state is not None:
+            state["beside"] = beside                    # 거른 값에 읽지 못한 말을 붙인다(_time_labelled) / the filtered values, with the words not read said
+        if mask and mask[1] is not None and (not named and timeofday.COMPARED.search(request) if off else timeofday.business_hours_compared(request)) and (off or
+                (pair := self._mask_pair(mask[3])) is None or PERIOD_USE.get() is not None and max(pair[1][1] - pair[1][0], pair[3][1] - pair[3][0]) <= 86_400_000):
+            return self._time_of_day_refusal(mask, request, name)         # "지난주와 비교": 한 기간의 값만 말없이 나갔다 / one period's values went out, the comparison dropped
         # 1) name 으로 리소스 찾기 -> resourceId (_perf_resource 에 왜가 적혀 있다 / the why is on _perf_resource).
         # The metric answer takes the slowdown rule (#636 -> #638 plan A): the pick is made among the objects that carry
         # the asked name, and an object whose name only overlaps is not answered for. Without it, "esx08 지난 24시간 CPU
@@ -7701,8 +10649,15 @@ class ToolService:
         # 시간대 조건이 있으면 그 말을 뺀 문장에서 기간을 읽는다("지난 7일 매일 14시~16시" 의 14~16시는
         # 기간이 아니다). 기간이 없으면 7일 -- 하루치 업무 시간은 9개 점뿐이다.
         span = self._parse_time_range(mask[3] if mask else request)
+        if span is None and mask and not off:
+            # "이번 주말 esx08 CPU": 주말을 떼면 "이번" 만 남아 지난 7일의 주말이었다. 알림이 읽는 그 주말이다. / With the weekend taken off only "이번" was left, and
+            # the weekend of the last seven days was answered; it is the one the alerts read.
+            weekend = re.search(r"(?:지난|저번|이번)\s*주말(?!\s*(?:빼|제외|말고))", request)
+            span = self._parse_time_range(weekend.group(0)) if weekend else None
         # "지난주 대비 이번 주": 두 기간을 따로 읽어 합친 기간으로 한 번 받고, 기간마다 한 줄로 놓는다.
-        pair = None if (mask or profile) else trend.split_periods(request, self._parse_time_range)
+        pair = None if profile or off and mask else self._mask_pair(mask[3]) if mask else trend.split_periods(request, self._parse_time_range)
+        if pair is None and mask and not off and timeofday.COMPARED.search(request):
+            return self._time_of_day_refusal(mask, request, name)         # 견줄 두 기간을 못 읽었는데 한 기간의 값이 나갔다 / one period's values went out
         if pair is not None:
             span = (min(pair[1][0], pair[3][0]), max(pair[1][1], pair[3][1]))
         all_history = False
@@ -7711,11 +10666,14 @@ class ToolService:
             span = (end - 7 * 24 * 3600 * 1000, end)
         if span is None:
             end = int(_time.time() * 1000)
-            if self._asks_for_a_trend(request):
+            if self._asks_for_a_trend(request) or trend.whole_period(request):
                 span = (end - 365 * 24 * 3600 * 1000, end)
                 all_history = True
+                WHOLE_READ.set(True)
             else:
                 span = (end - 24 * 3600 * 1000, end)
+        if METRICS_READ.get() is not None:
+            METRICS_READ.get().add(stat_key)
         # 3) stats 조회. op_id 는 getResourceStats(개별 리소스 stats).
         stats_op = self.index.get("get_suite_api_api_resources_id_stats")
         if stats_op is None:
@@ -7729,27 +10687,40 @@ class ToolService:
         threshold = self._detect_threshold(request)
         rollup = self._rollup_for(request, threshold)
         itype, iq = self._pick_interval(span)
+        if pair is not None and itype == "HOURS" and weekspan.kind(request):
+            # A 6-hour bucket ends at 03:00 KST on Monday, half of it last week, and was counted as this week: one of
+            # six on a Tuesday, and the only one before 09:00 on a Monday -- last week's value under this week's dates.
+            iq = 1
         if (mask or profile) and itype is not None:
             itype, iq = "HOURS", 1  # 시각으로 거르려면 1시간 묶음(6개월이면 4,320점 -- budget 안)
         query = {"statKey": [stat_key], "begin": span[0], "end": span[1]}
         if itype is not None:       # None 이면 5분 원본(차트와 같은 값)
             query.update({"rollUpType": rollup,
                           "intervalType": itype, "intervalQuantifier": iq})
-        out = await self.invoke_api(
-            stats_op.op_id,
-            path_params={"id": rid},
-            query=query,
-            budget=500000)
+        out = await self._stats_of_one(stats_op.op_id, rid, query, stat_key, pieces=bool((mask or profile) and itype is not None))
+        # 500·시간 초과가 "측정값 0개(no data)" 로 나갔다: 읽지 못한 것과 없는 것은 다른 답이다. / A failed read went out as "0 points".
+        failed = self._list_read_failed(out, f"{shown} {suggest.metric_word(stat_key)} 지표", "metric")
+        if failed is not None:
+            return dict(failed, error="read_failed")
+        if out.get("gaps") and state is not None:
+            state["gaps"] = out.pop("gaps")
         self._keep_asked_key(out.get("data"), stat_key)
         bucket = 3600 * 1000 if itype == "HOURS" else 0
         if profile:
             prof = self._hour_profile(out.get("data"), mask, bucket, stat_key, shown, measured_on, span)
             if prof is not None:
+                if mask:
+                    self._hours_were_kept()             # 시각별 평균도 그 시각만으로 낸다 / the profile is of those hours only
                 prof["used"] = {"op_id": stats_op.op_id, "resource": name, "resolved_kind": picked_kind,
                                 "statKey": stat_key}
                 return prof
         if mask:
+            before = self._points_in(out.get("data"), pair, bucket) if pair is not None else ()
             state["kept"], state["total"] = self._mask_series(out.get("data"), mask, bucket)
+            self._hours_were_kept()
+            # 9월 자료가 아예 없던 비교는 "조건에 드는 점 0개" 가 아니다: 빈 기간마다 거르기 전에 점이 있었는지 본다. / A month with no data at all was not filtered empty.
+            left = self._points_in(out.get("data"), pair, bucket) if pair is not None else ()
+            state["filtered_out"] = all(n for n, m in zip(before, left) if not m)
         if pair is not None:
             return self._compare_reply(out, pair, bucket, stat_key, measured_on or shown, picked_kind,
                                        stats_op.op_id)
@@ -7901,6 +10872,15 @@ class ToolService:
         if not (rows and isinstance(rows[0], dict) and "avg" in rows[0]):
             # 조회는 됐는데 값이 0개다. 예전에는 빈 values 를 ok 로 내보내 모델이 "데이터가
             # 없습니다" 한 줄만 썼다(2026-10-14) -- 무엇을 어디서 찾았는지 말한다.
+            if state.get("total") and not state.get("kept"):
+                # 토요일인 "어제" 의 업무 시간: 288개를 모두 거른 것인데 "측정값 0개" 라 했다(159 12-27). / Yesterday, a Saturday, by business hours: all 288 points were
+                # filtered out, and it was said that there were none.
+                days = " ~ ".join(dict.fromkeys(f"{self._kst(t)[:10]}({'월화수목금토일'[timeofday._dt.datetime.fromtimestamp(t / 1000, timeofday.KST).weekday()]}요일)" for t in (span[0], span[1] - 1)))
+                return {"error": "no_data",
+                        "detail": f"'{measured_on or shown}'({picked_kind}) 의 '{stat_key}': {days} 측정값 {state['total']}개 가운데 시간대 조건에 드는 점이 없습니다.",
+                        "suggested_reply": (f"{measured_on or shown}({picked_kind}) {suggest.metric_word(stat_key)}: 기간 {days} 의 측정값 {state['total']}개는 있지만 "
+                                            "이 시간대 조건에 드는 점이 없습니다(measured, but none within the filter)."),
+                        "used": out.get("used")}
             return {"error": "no_data",
                     "detail": (f"'{measured_on or shown}'({picked_kind}) 의 '{stat_key}' "
                                f"{self._kst(span[0])[:16]} ~ {self._kst(span[1])[:16]} 측정값: 0개."),
@@ -7912,14 +10892,18 @@ class ToolService:
             unit = unit_of(stat_key) or ""
             r0 = rows[0]
             target = (f"{shown} (측정 대상(measured on): {measured_on})" if measured_on else shown)
+            ended = ""
             if all_history and stamps:
                 step = 24 * 3600 * 1000 if itype == "DAYS" else 0
                 first = min(stamps) - step
                 # 1일 묶음이면 점 하나가 하루다 -- "31개(points)" 보다 "31일(days)" 가 맞고 읽힌다.
                 count = (f"{r0.get('points', '-')}일(days)" if itype == "DAYS"
                          else f"{r0.get('points', '-')}개(points)")
+                # 값이 끊겼으면 마지막 값의 날도: 그림은 그 날까지라 첫 줄과 기간이 달랐다(#1177 QA). / The day the values stop: the chart ends there.
+                hist = trend.drawn_span((first, span[1]), stamps, step)
+                ended = "" if hist[1] == span[1] else f"(마지막 값(last value) {self._kst(max(stamps))[:10]})"
                 head = (f"{target} {suggest.metric_word(stat_key)}, 전체 데이터(all data) "
-                        f"{self._kst(first)[:10]} ~ {self._kst(span[1])[:16]} KST, {count}, "
+                        f"{self._kst(first)[:10]} ~ {self._kst(span[1])[:16]} KST{ended}, {count}, "
                         + ("1일 최대(daily max)." if rollup == "MAX" else "1일 평균(daily avg)."))
                 out["note"] = f"전체 데이터 {self._kst(first)[:10]}~{self._kst(span[1])[:16]}"
                 # 왜 전체인지 한 줄(#767 O-25): 이 도구의 약속은 "기간이 없으면 지난 24시간" 인데 추이를 물으면 전체(최대 1년)다
@@ -7927,7 +10911,7 @@ class ToolService:
                 # Why all of it, in a line (#767 O-25): the tool promises the last 24 hours when no period is given, yet a
                 # trend question gets everything (up to a year; the user's decision of 2026-10-14, see step 2 above).
                 # The answer alone did not say why it covered a year.
-                head += self._NO_PERIOD_SAID
+                head += self._WHOLE_PERIOD_SAID if trend.whole_period(request) else self._NO_PERIOD_SAID
             else:
                 head = (f"{target} {suggest.metric_word(stat_key)}, 기간(period) {self._kst(span[0])[:16]} ~ "
                         f"{self._kst(span[1])[:16]} KST, {r0.get('points', '-')}개(points)"
@@ -7991,7 +10975,7 @@ class ToolService:
                 rest = wire_len({k: v for k, v in out.items() if k not in ("reply", "data")})
                 # 제목에 대상·지표·기간을, 세로축에 지표 이름과 단위를 적는다(#229).
                 # The title carries subject, metric and period; the y axis the metric and its unit.
-                period = f"{self._kst(span[0])[5:16]} ~ {self._kst(span[1])[5:16]} KST"
+                period = f"{trend.span_words(*span)} KST"
                 text = self._trend_reply(head, table, series, span, itype, iq, unit,
                                          f"{measured_on or shown} {suggest.metric_word(stat_key)} 추이 ({period})",
                                          budget, rest, metric=suggest.metric_word(stat_key))
@@ -8000,6 +10984,9 @@ class ToolService:
                     out.pop("data", None)      # 구간 표가 같은 숫자를 싣는다(전체 추이와 같은 이유)
             # 전체 추이는 요약 한 줄로는 흐름이 안 보인다 -- 7일씩 끊은 평균·순간 최대를 붙인다.
             summary = out["reply"]
+            # 자리가 모자라면 마지막 값의 날을 먼저 뺀다: 물은 그림이 빠지는 것보다 낫고, 그림의 제목이 그 날까지라고 말한다.
+            # Short of room the day of the last value goes first: the chart asked for matters more, and its title ends on that day.
+            heads = [summary, summary.replace(ended, "", 1)] if ended else [summary]
             weekly_text = ""
             if all_history and len(series) > 7:
                 series.sort()
@@ -8043,14 +11030,14 @@ class ToolService:
             # 순서는 기간을 말한 추이와 같다: 요약 표 -> 그래프 -> 읽는 법 -> (7일 단위 표).
             if all_history and stamps and self._asks_for_a_chart(request) and len(series) >= 4:
                 step_ms = 24 * 3600 * 1000 if itype == "DAYS" else 0
-                hist = (min(stamps) - step_ms, span[1])
+                hist = trend.drawn_span((min(stamps) - step_ms, span[1]), stamps, step_ms)
                 rest = wire_len({k: v for k, v in out.items() if k not in ("reply", "data")})
                 cap = (budget or self.config.max_response_chars) - rest - 20
                 title = (f"{measured_on or shown} {suggest.metric_word(stat_key)} 추이 "
-                         f"({self._kst(hist[0])[5:10]} ~ {self._kst(hist[1])[5:16]} KST)")
-                for pic in self._history_pics(series, hist, itype, iq, unit, title, suggest.metric_word(stat_key)):
-                    framed = trend.above(pic)
-                    full = (summary + "\n\n" + (trend.below(framed) + "\n\n" + weekly_text if weekly_text else framed))
+                         f"({trend.span_words(hist[0], hist[1], 10)} KST)")
+                pics = self._history_pics(series, hist, itype, iq, unit, title, suggest.metric_word(stat_key))
+                for framed, top_text in ((trend.above(pic), h) for pic in pics for h in heads):
+                    full = (top_text + "\n\n" + (trend.below(framed) + "\n\n" + weekly_text if weekly_text else framed))
                     if wire_len({"reply": full}) <= cap:
                         out["reply"] = full
                         break
@@ -8070,26 +11057,42 @@ class ToolService:
             # is dropped), then no table and a line saying so. An asked chart goes first on every rung, as in the ranged
             # trend. An answer under the cap is byte for byte what it was.
             top = budget or self.config.max_response_chars
-            if all_history and weekly_text and wire_len(out) > top:
+            charted = bool(all_history and stamps and self._asks_for_a_chart(request) and len(series) >= 4)
+            # The tables alone may fit where the chart beside them did not: 20 to 33 weeks at the deployed cap of 2,000 got no chart
+            # and no word of it. The ladder makes room for a chart that was asked for (Codex, #1177).
+            left_out = charted and "```mermaid" not in out["reply"]
+            if ended and weekly_text and not charted and wire_len(out) > top:
+                out["reply"] = heads[-1] + "\n\n" + weekly_text      # that day alone may be what is over: the table stays whole
+            if all_history and weekly_text and (left_out or wire_len(out) > top):
+                before = next((t for t in [out["reply"]] + [h + "\n\n" + weekly_text for h in heads]
+                               if wire_len(dict(out, reply=t)) <= top), "")
                 room = top - wire_len({k: v for k, v in out.items() if k != "reply"}) - 20
                 pics = []
-                if stamps and self._asks_for_a_chart(request) and len(series) >= 4:
+                if charted:
                     step_ms = 24 * 3600 * 1000 if itype == "DAYS" else 0
-                    hist = (min(stamps) - step_ms, span[1])
+                    hist = trend.drawn_span((min(stamps) - step_ms, span[1]), stamps, step_ms)
                     title = (f"{measured_on or shown} {suggest.metric_word(stat_key)} 추이 "
-                             f"({self._kst(hist[0])[5:10]} ~ {self._kst(hist[1])[5:16]} KST)")
+                             f"({trend.span_words(hist[0], hist[1], 10)} KST)")
                     pics = [trend.above(pic) for pic in
                             self._history_pics(series, hist, itype, iq, unit, title, suggest.metric_word(stat_key))]
                 tables = [blocks(n) for n in self._HISTORY_BLOCKS]
-                dropped = self._HISTORY_TABLE_DROPPED
-                tries = ([summary + "\n\n" + trend.below(pic) + "\n\n" + t for t in tables for pic in pics]
-                         + [summary + "\n\n" + pic for pic in pics]
-                         + [summary + "\n\n" + t for t in tables]
-                         + [summary + "\n\n" + dropped])
+                bare = [h.replace(self._NO_PERIOD_SAID, "", 1).replace(self._WHOLE_PERIOD_SAID, "", 1) for h in heads]
+                dropped, short = self._HISTORY_TABLE_DROPPED, self._HISTORY_TABLE_DROPPED_SHORT
+                tries = ([h + "\n\n" + trend.below(pic) + "\n\n" + t for t in tables for pic in pics for h in heads]
+                         # 그림을 얻고 표가 통째로 빠지면 그렇다고 한 줄(#1177 QA). 그 줄 때문에 그림을 잃지 않게 기간 안내가 먼저 빠진다.
+                         # The chart in place of the table says so; the period remark goes before that line costs the chart.
+                         + [h + "\n\n" + pic + "\n\n" + line for hs in (heads, bare) for line in (dropped, short) for pic in pics for h in hs]
+                         + [h + "\n\n" + weekly_text for h in heads]
+                         + [h + "\n\n" + t for t in tables for h in heads]
+                         + [h + "\n\n" + dropped for h in heads])
                 for text in tries:
                     out["reply"] = text
                     if wire_len({"reply": text}) <= room:
                         break
+                if before and "```mermaid" not in out["reply"]:
+                    # 그림은 하나도 들어가지 않는다: 표를 묶을 까닭도 없으니 사다리 전 답 그대로(#1177 QA).
+                    # No chart fits, so nothing was gained by folding the table: the answer before the ladder.
+                    out["reply"] = before
                 if wire_len(out) > top:
                     # 머리줄과 요약 표만으로도 넘는 좁은 상한: 기간은 머리줄에 있으니 같은 말의 note 를 뺀다.
                     # A cap the head and the summary alone exceed: the period is on the head line, so the note saying it goes.
@@ -8097,14 +11100,16 @@ class ToolService:
                 if wire_len(out) > top:
                     # 그래도 넘으면 "읽은 기간이 없어 …" 줄을 뺀다 -- 표를 뺐다는 줄이 기간을 붙이라고 이미 말한다.
                     # Still over: the "no period read" line goes; the line about the dropped table already says to add a period.
-                    out["reply"] = out["reply"].replace(self._NO_PERIOD_SAID, "", 1)
+                    out["reply"] = out["reply"].replace(self._NO_PERIOD_SAID, "", 1).replace(self._WHOLE_PERIOD_SAID, "", 1)
         return out
 
     # "기간을 말하지 않아" 라고 쓰지 않는다: "2주 추이" 처럼 말했는데 읽지 못한 기간도 이 길로 온다.
     # Not "no period was said": a period that was said and not read ("2주 추이") comes this way too.
     _NO_PERIOD_SAID = " 읽은 기간이 없어 전체(최대 1년)를 봄 -- '지난 7일'·'지난 2주' 처럼 말하면 그 기간."
+    _WHOLE_PERIOD_SAID = " 물은 대로 전체 기간(whole period, 최대 1년)을 봄."
     # 전체 이력 표를 묶는 단(주 수): 14일 · 28일 · 91일. / The blocks the whole-history table is folded into, in weeks.
     _HISTORY_BLOCKS = (2, 4, 13)
+    _HISTORY_TABLE_DROPPED_SHORT = "표는 응답 상한 때문에 뺌(table left out)."
     _HISTORY_TABLE_DROPPED = "7일 단위 표는 응답 상한 때문에 뺌(table left out, over the response cap) -- 기간을 붙여 물으면 구간별 표가 나옵니다."
 
     @staticmethod
@@ -8118,9 +11123,10 @@ class ToolService:
         low = request.lower()
         if re.search(r"[월화수목금토일]요일", low):
             return ""
-        for pat, text in ((r"(지난|저번)\s*주(?![일말])|last week", "지난주(last 7 days)"),
-                          (r"이번\s*주(?!말)|금주|this week", "이번 주(last 7 days)"),
-                          (r"(지난|저번)\s*달|전월|last month", "지난달(last month, 1일~말일)"),
+        week = weekspan.words(low)
+        if week:
+            return week
+        for pat, text in ((r"(지난|저번)\s*달|전월|last month", "지난달(last month, 1일~말일)"),
                           (r"이번\s*달|금월|this month", "이번 달(this month, 1일부터)")):
             if re.search(pat, low):
                 return text
@@ -8132,6 +11138,212 @@ class ToolService:
         r"\d+\s*(?:분|시간|일|주|개월|달|년)\s*(?:전|간|동안|이상|이내|넘게|째|내내|사이)"
         r"|(?:지난|저번|이번)\s*\d*\s*(?:분|시간|주|달|개월|해)"
         r"|요일|주말|평일|새벽|야간|업무\s*시간|근무\s*시간|분기|상반기|하반기")
+
+    def _unread_at_the_door(self, request: str, masked_ok: bool, name: str) -> Optional[Dict[str, Any]]:
+        """ops_query 의 문 앞: 이 질문의 답이 기간을 쓸지 아직 모른다. "N일 전부터" 와 아직 오지 않은 시각의 거절은 답이 난 뒤로 미룬다(PERIOD_USE).
+        At ops_query's door it is not known yet whether the answer will use a period: the refusals of "N days ago" and of an hour
+        still to come wait for the answer (PERIOD_USE)."""
+        use = PERIOD_USE.get()
+        if use is None:
+            return self._unread_time(request, masked_ok=masked_ok, name=name)
+        to_come = self._hour_to_come(request, name)
+        if to_come is not None:
+            use.update(refusal=to_come, not_come=True, start=self._not_come(request)[0])
+            return None
+        now = int(time.time() * 1000)
+        # 느려짐은 말한 시점부터 읽는다: 미루면 "월요일부터 금요일까지 db-01 2시간 전부터 느려졌어" 가 앞의 말을 버리고 답한다. /
+        # A slowdown is read from its onset: put off, that sentence was answered with the weekdays dropped in silence.
+        end_unread = None if slowdown.asks(request, name) else self._end_unread(request, name)
+        if end_unread is not None:
+            # 이 말을 기간으로 조회하려는 길은 아직 오지 않은 시각처럼 막는다(NotCome): 창을 시작 > 끝으로 준다. "월요일부터 금요일까지 점검 대상
+            # 호스트 목록" 은 조회하지 않으므로 목록이다. / A route that would query over it is stopped as one over an hour to come is.
+            use.update(refusal=end_unread, not_come=True, start=now + 3_600_000, unread=(now + 3_600_000, now),
+                       metric=self._detect_stat_key(request) is not None)
+        hours = self._hours_refusal(request, name)
+        if hours is not None and self._detect_alert_query(request) is None:
+            use["hours"], masked_ok = hours, True       # 답이 난 뒤에 본다(_hours_dropped) / judged by the answer
+        mask = None if hours is not None or masked_ok else self._time_mask(request)
+        if mask is not None and (mask[1] is None or not timeofday.filters_hours(request)) and self._parse_time_range(request) is None and self._sentence_object(request):
+            # "평일 esx08 CPU 사용률" 은 요일만 말한 같은 물음이다. / Only the days are said: the same question, judged by the answer too.
+            use["hours"], masked_ok = self._time_of_day_refusal(mask, request, name), True
+        refused = self._unread_time(request, masked_ok=masked_ok, name=name)
+        ago = timeofday.ago(request, now)
+        # "3일 전부터 오늘까지 점검한 호스트 목록" 은 끝을 말한 기간이라 main 처럼 목록이다. 수로 말한 것만 되묻는다("이틀 전부터" 는 main 이 목록). /
+        # Its end is said: a list stays the list it was. Only a count in digits is asked back ("이틀 전부터 …" is a list on main).
+        if (refused is None and ago and not ago.closed and ago.count[0].isdigit() and self._parse_time_range(request, now) == ago.span
+                and not slowdown.asks(request, name)             # it queries a baseline before the onset
+                and not heatmap.asks(request, name)):            # judged by _unread_time; its month is four weeks, not these days
+            use.update(refusal=self._cannot_answer(
+                f"time phrase {ago.count!r} is not applied by this answer; refusing an answer over no period.",
+                f"'{ago.count}' 부분을 지난 7일, 지난주, 지난달, 9월 21일, "
+                f"어제 오후 6시부터 오늘 오전 8시까지 같은 형식으로 바꿔 다시 물어봐 주세요."), start=ago.span[0])
+        return refused
+
+    def _hours_unread(self, request: str) -> str:
+        """읽은 기간에 들지 않은 시간대의 말, 없으면 "": 어느 날의 것인지 모르거나("내일 9시~18시"), 뺀 시각이거나, 날만 읽히고 버려진 것
+        ("9시부터 18시까지 esx08 CPU 어제와 비교" 는 어제 하루였다). 날마다의 시간대는 _unread_time 이 본다.
+        The words of hours that are not in the period read, else "": of no past day, turned down, or dropped beside a day that is read."""
+        low, now = (request or "").lower(), int(time.time() * 1000)
+        ahead = timeofday.asked_ahead(request)
+        if not ahead:
+            points = timeofday.points(request, now)
+            ahead = timeofday.late_night(request) or timeofday.hours_at_odds(request) or (timeofday.weekdays_apart(request) if points is None or points.span is None else "")
+        if ahead:
+            return ahead                                # "다음 주말 알림" 이 지난 주말이었다 / the last weekend was answered for the next
+        points = timeofday.points(request, now) if timeofday._ZONED.search(request or "") else None
+        other = timeofday.zone_unread(request, points.said if points else "") or timeofday.no_such_date(request, timeofday._dt.datetime.fromtimestamp(now / 1000, timeofday.KST).year)
+        if other or (now + 9 * 3_600_000) % 86_400_000 == 0:
+            # 자정 정각의 "올해"·"이번 달" 은 아직 한 순간도 지나지 않아 읽을 것이 없는데 기본 기간이 답했다. / Exactly at the midnight a period begins nothing
+            # of it is past, and the default period was answered.
+            month = timeofday._dt.datetime.fromtimestamp(now / 1000, timeofday.KST).month
+            begun = re.search(rf"(?<!\d){month}\s*월(?!\s*\d)|올해|금년|이번\s*(?:달|분기|해|주(?!말))|금월|금주|오늘(?!\s*(?:까지|\d))", low) if not other and self._read_time_range(low, now) is None else None
+            if other or begun:
+                return other or begun.group(0)
+        if not timeofday.CLOCKS.search(low):
+            return ""                                   # 긴 숫자 줄에서 기간을 다시 읽지 않는다(#640) / no second reading of a long digit run
+        said = timeofday.unread_hours(low, now)
+        try:
+            span = self._read_time_range(low, now)
+            if said:
+                return said if span is None or timeofday.hours_turned_down(low) else ""
+            bare = timeofday.without_clocks(low)
+            dropped = (bare and span is not None and not timeofday.each_days_hours(low) and not timeofday.nearest_hours(low, now)
+                       and not timeofday.hours_beside_a_name(low) and self._read_time_range(bare, now) == span)
+            if dropped:
+                # "어젯밤에 재부팅한 esx08 어제 18시부터 다음 날 9시까지": 다른 말의 기간이 마침 같을 뿐, 그 시각은 제 날과 함께 읽혔다. / The other word's period is the same by
+                # chance: the clocks were read, with the day right before them.
+                clocks = timeofday.CLOCKS.search(low)
+                day = re.search(rf"(?:{timeofday._A_DAY.pattern})\s*$", low[:clocks.start()])
+                dropped = not day or self._read_time_range(low[day.start():clocks.end()], now) != span or self._read_time_range(day.group(0), now) == span
+        except (OverflowError, ValueError):
+            return ""                                   # _off_calendar 가 말한다 / said by _off_calendar
+        return timeofday.CLOCKS.search(low).group(0).strip() if dropped else ""
+
+    @staticmethod
+    def _month_to_come(request: str) -> str:
+        """3월에 물은 "2026년 1월 대비 10월": 10월을 지난해의 것으로 읽어 앞뒤가 뒤바뀐 변화량을 냈다. / Asked in March, October was read as last year's, and the change was the wrong way round."""
+        today = timeofday._dt.datetime.fromtimestamp(time.time(), timeofday.KST)
+        return trend.month_to_come(request, today.year, today.month)
+
+    _NIGHT_ALONE = re.compile(r"(?<![가-힣A-Za-z0-9_.-])(?:간밤|지난\s*밤)(?=(?:에는|에|엔|의|은|동안)?(?:[\s,.?!)]|$))(?!\S*\s*(?:부터|에서|까지|이후|이전|[전후뒤](?![가-힣])|[~∼〜–-]))")
+    _CLOCK_SAID = re.compile(r"\d\s*시(?!간)|\d:\d\d|자정|정오")
+
+    def _end_unread(self, request: str, name: str = "") -> Optional[Dict[str, Any]]:
+        """끝을 읽지 못한 주·요일의 기간("지난주부터 수요일까지")에 되묻는 답, 아니면 None. 히트맵은 스스로 되묻는다.
+        The ask-back for a stretch whose end is not read, else None. The heatmap asks back itself."""
+        # "지난주 9시부터 18시까지" 는 끝을 못 읽은 주가 아니라 그 주의 날마다의 시각이다(관리자 측 결정 12-25, 지난달과 같게). / Hours of each day of that week, no end unread.
+        ahead = timeofday.asked_ahead(request)
+        if not ahead and not phrases.LEARNT_OFF.get():
+            ahead = self._month_to_come(request)
+        if ahead and not heatmap.asks(request, name):
+            return self._cannot_answer(
+                f"{ahead!r} has not come yet; refusing the alerts of now in its place.",
+                f"'{ahead}' 은(는) 아직 오지 않아 기록이 없습니다(not yet). 지난 7일, 어제처럼 지난 기간으로 다시 물어봐 주세요.", prefix=False)
+        week = None if timeofday.each_days_hours(request) else timeofday.until(request, int(time.time() * 1000))
+        hours = "" if heatmap.asks(request, name) else self._hours_beyond(request, name) or (self._hours_unread(request) if week is None else "")
+        if hours and timeofday.late_night(hours):
+            return self._cannot_answer(
+                f"no hours are defined for {hours!r}; refusing the whole period in its place.",
+                f"'{hours}' 이(가) 몇 시부터 몇 시까지인지 정해져 있지 않습니다(hours not defined). '지난 7일 23시부터 4시까지' 처럼 시각으로 다시 물어봐 주세요.", prefix=False)
+        if hours and timeofday.hours_at_odds(hours):
+            return self._cannot_answer(
+                f"the name and the clocks in {hours!r} share no hour; refusing to pick one.",
+                f"'{hours}' 은(는) 이름과 시각이 어긋납니다(name and hours disagree). '지난 7일 {'9시부터 18시까지' if timeofday._BUSINESS.search(hours) else '22시부터 6시까지'}' 처럼 시각만으로 다시 물어봐 주세요.", prefix=False)
+        if hours and timeofday.weekdays_apart(hours):
+            return self._cannot_answer(
+                f"two weekdays apart in {hours!r}; refusing to answer the first alone.",
+                f"'{hours}' 은(는) 한 기간이 아닙니다(not one period). '월요일 9시부터 10시까지' 처럼 하루씩 물어봐 주세요.", prefix=False)
+        zoned = timeofday._ZONED.search(hours) if hours else None
+        if hours and timeofday._TWO_DATES.search(hours):
+            return self._cannot_answer(
+                f"{hours!r} holds a date that is in no calendar; refusing the other date alone.",
+                f"'{hours}' 에 달력에 없는 날짜가 있습니다(no such date). 2월 28일부터 3월 1일까지처럼 있는 날짜로 다시 물어봐 주세요.", prefix=False)
+        if zoned:
+            return self._cannot_answer(
+                f"the time zone in {hours!r} is not applied; refusing KST's hours in its place.",
+                f"'{hours}' 의 시간대는 읽지 못했습니다(time zone not read). '어제 9시부터 10시까지 UTC-5' 처럼 시각의 범위와 UTC 시차로, 또는 한국 시각으로 다시 물어봐 주세요.", prefix=False)
+        if hours:
+            return self._cannot_answer(
+                f"no one past day is read for the hours {hours!r}; refusing to fall back to another period.",
+                f"'{hours}' 부분을 어제 9시부터 18시까지, 12월 21일 9시부터 18시까지 같은 형식으로 하나씩 바꿔 다시 물어봐 주세요.")
+        if week is None or week[1] is not None or heatmap.asks(request, name):
+            return None
+        last = "이번 주 월요일 9시부터 수요일 18시까지" if re.search(r"\d\s*시", week[0]) else "9월 21일부터 9월 25일까지"
+        return self._cannot_answer(
+            f"the end of {week[0]!r} was not understood; refusing to fall back to another period.",
+            f"'{week[0]}' 부분을 {timeofday.UNTIL_EXAMPLES}, {last} 같은 형식으로 바꿔 다시 물어봐 주세요.")
+
+    def _hour_to_come(self, request: str, name: str = "") -> Optional[Dict[str, Any]]:
+        """"오늘 15시" 를 15시 전에 물었을 때의 답. 느려짐은 그 시각을 스스로 말하고(slowdown.answer), 히트맵은 기간을 스스로 읽는다.
+        The answer to an hour of today still to come. The slowdown route says so itself, the heatmap reads its own periods."""
+        clock = timeofday.CLOCK_TODAY.search(request.lower())
+        if (not clock or not self._not_come(request) or self._DAILY.search(request.lower())
+                or slowdown.asks(request, name) or heatmap.asks(request, name)):
+            return None
+        # "오늘 2시 30분" 을 2시 15분에: '오늘 2시' 는 지났다. / Asked at 02:15, "오늘 2시" has come.
+        said = clock.group(0) + re.match(r"(?:\s*(?:[0-5]?\d\s*분(?!\s*(?:간|동안))|반(?![가-힣])))?", request[clock.end():])[0]
+        return self._cannot_answer(
+            f"time {said!r} has not come yet; refusing to fall back to a default period.",
+            f"'{said}' 는 아직 오지 않은 때입니다. 어제 오후 6시부터 오늘 오전 8시까지처럼 지난 시각으로 다시 물어봐 주세요.")
+
+    def _hours_refusal(self, request: str, name: str = "") -> Optional[Dict[str, Any]]:
+        """날마다의 시각("지난 7일 9시부터 18시까지", "업무 시간")을 거르지 않는 길의 답, 그런 말이 없으면 None. 그 시각이 곧 읽은 기간이면("어제 새벽") 거를 것이 없다.
+        ops_query 의 문 앞에서는 어느 길이 답할지 모른다: 문장의 낱말로 정했더니 "… CPU 사용률 확인해줘"·"어때?"·"높았어?" 를 거절했다(QA cbcf48cb). 그래서
+        이 답은 적어만 두고(PERIOD_USE 의 "hours"), 지표 경로가 걸렀다고 표시하지("hours_kept") 않은 답이 나왔을 때 낸다(_hours_dropped).
+        What a route that filters by no hour answers to hours of each day, else None. At ops_query's door the route is not known yet: judged by the
+        sentence's words, "… CPU 사용률 확인해줘" was refused (QA of cbcf48cb). So it is only noted there, and given when the answer that came has not
+        been filtered by the metric route."""
+        if heatmap.asks(request, name):
+            return None
+        if timeofday.hours_at_odds(request):
+            return self._end_unread(request, name)
+        each_day = timeofday.daily(request.lower())
+        mask = self._time_mask(request)
+        # 주·달·길이의 날마다("지난 7일 매일 …")의 이 문구는 알림에서만. / Of a week, a month or a length these words are for alerts only.
+        if each_day and not (timeofday.of_a_length(each_day) and self._detect_alert_query(request) is None):
+            return self._cannot_answer(
+                f"the hours of each day in {each_day!r} are not filtered by this answer; refusing the whole days instead.",
+                f"'{each_day}' 부분을 하루씩, 12월 21일 9시부터 18시까지 같은 형식으로 바꿔 다시 물어봐 주세요.")
+        if mask is None or mask[1] is None or not timeofday.filters_hours(request):
+            return None
+        minutes = self._whole_hours_only(request)
+        if minutes is not None:
+            return minutes                              # "지난주 업무 시간(08:30~17:30)": 대상 하나가 아니라서가 아니다 / the half hour is why, not the object
+        if timeofday._BUSINESS.search(request) and timeofday.business_hours_of(request) is None:
+            return self._time_of_day_refusal(mask, request, name)             # "업무 시간 이후": 하루 전체로 답했다 / the whole day was answered
+        # 시계는 한 번만 읽는다: 두 번 읽는 사이 1밀리초가 지나면 "오늘"·"지난 7일" 의 끝이 달라, 거를 수 있는 문장이 때때로 거절됐다(159 12-26). /
+        # The clock is read once: a millisecond later the end of "오늘" and "지난 7일" was another, and a sentence that is answered was refused now and then.
+        now = int(time.time() * 1000)
+        whole = self._parse_time_range(request, now)
+        inside = whole is not None and not timeofday.each_days_hours(request) and whole != self._parse_time_range(mask[3], now)
+        return None if inside else self._time_of_day_refusal(mask, request, name)
+
+    def _whole_hours_only(self, request: str) -> Optional[Dict[str, Any]]:
+        minutes = timeofday.hours_with_minutes(request)
+        clock = timeofday.CLOCKS.search(minutes.lower())
+        if clock and timeofday._clock_minutes(clock) is None:              # "24시~6시" 는 정시다 / on the hour, and still no range it reads
+            return self._cannot_answer(f"the hours {minutes!r} are no range that is read.",
+                                       f"'{minutes}' 은(는) 시각의 범위로 읽지 못했습니다. 시작은 0~23시, 끝은 0~24시로, 0시부터 6시까지처럼 다시 물어봐 주세요.", prefix=False)
+        return self._cannot_answer(
+            f"the hours {minutes!r} of each day are not on the hour; an hourly value cannot be cut there.",
+            f"날마다의 시간대는 정시로만 거릅니다. '{minutes}' 부분을 9시부터 18시까지 같은 정시로 바꿔 다시 물어봐 주세요.", prefix=False) if minutes else None
+
+    @staticmethod
+    def _hours_were_kept() -> None:
+        for use, key in ((PERIOD_USE.get(), "hours_kept"), (HOURS_USE.get(), "kept")):
+            if use is not None:
+                use[key] = True
+
+    def _hours_dropped(self, use: Dict[str, Any], out: Optional[Dict[str, Any]]) -> bool:
+        """적어 둔 시각을 이 답이 거르지 않았는가. 목록은 목록이고(쓰지 않았다는 말이 붙는다), 이름을 묻는 답과 조회 실패는 그대로다. / Whether the hours noted at the
+        door were left out of this answer. A list stays one and says so; an ask-back for a name and a failed read stay as they are."""
+        if not use.get("hours") or use.get("hours_kept") or use.get("unread"):
+            return False                                # 읽지 못한 까닭을 말하는 거절이 따로 있다("심야 빼고") / its own refusal says what was not read
+        if out is None or out.get("error"):
+            return out is None or out["error"] in ("no_match", "no_data", "not_available_yet")
+        if out.get("ok") is False or "all hours drawn" in str(out.get("reply")):
+            return False
+        return bool(use["sent"]) or not self._is_a_list(out.get("used") if isinstance(out.get("used"), dict) else {})
 
     def _unread_time(self, request: str, masked_ok: bool = False, name: str = "") -> Optional[Dict[str, Any]]:
         """기간 표현이 있는데 _parse_time_range 가 못 읽었으면 그 사실을 답으로.
@@ -8145,9 +11357,18 @@ class ToolService:
         # 히트맵의 "요일별" 은 축이지 기간이 아니다(#590). 히트맵 경로가 받는 문장에서만 뺀다(대상 이름이 있어야 한다).
         # "요일별" in a heatmap question names an axis, not a period (#590) -- only where the heatmap route takes it.
         request = heatmap.without_axis_words(request, name)
+        # "금요일까지 보고할 최근 알림": 기한은 못 읽은 기간이 아니다. / When it is due is no period left unread.
+        request = timeofday.without_deadline(request, int(time.time() * 1000))
         # 읽는 간격("5분 간격")은 기간 말이 아니다 -- 기간 낱말 판정(_TIME_HINT 의 "N분 간")이 그것을 못 읽은 기간으로 보지 않게.
         # A sampling interval is no period phrase: kept out of the hint test, whose "N분 간" would call it an unread period.
         request = self._without_interval(request)
+        # 남은 기간 예측 문장의 아직 오지 않은 때("다음 분기까지 얼마나 버틸 수 있어?")는 읽을 기간이 아니라 답이 견줄 끝이다
+        # (capacity.horizon) -- 여기서 "'분기' 부분을 … 바꿔" 로 거절했다(#905). 예측 문장일 때만 그 대목을 뗀다.
+        # In a runway sentence a time still to come is the horizon the answer compares with, not a window to read
+        # (capacity.horizon); it was refused here as an unread period (#905). Taken off only for runway sentences.
+        hz = capacity.horizon(request)
+        if hz is not None and (capacity.asks_for_runway(self, request) or capacity.asks_host_runway(self, request)):
+            request = request.replace(hz[0], " ", 1)
         low = request.lower()
         off = self._off_calendar(request)
         if off is not None and heatmap.asks(request, name):
@@ -8156,28 +11377,57 @@ class ToolService:
             return None
         if off is not None:
             return self._cannot_answer(
-                f"period {off!r} starts before 1970 or does not fit a date; refusing to fall back to a default period.",
+                f"period {off!r} starts before 1970, is zero-length or does not fit a date; refusing to fall back to a default period.",
                 f"'{off}' 부분을 지난 7일, 지난주, 지난달, 9월 21일, "
                 f"어제 오후 6시부터 오늘 오전 8시까지 같은 형식으로 바꿔 다시 물어봐 주세요.")
+        to_come = self._hour_to_come(request, name)
+        if to_come is not None:
+            return to_come
+        if not (PERIOD_USE.get() or {}).get("unread"):
+            week = timeofday.until(low, int(time.time() * 1000))
+            if week is not None and week[1] is None and heatmap.asks(request, name):
+                return None         # 히트맵은 자기 칩으로 되묻는다(period_of) / the heatmap asks back with its own chips
+            end_unread = self._end_unread(request, name)
+            if end_unread is not None:
+                return end_unread
         mask = self._time_mask(request)
+        minutes = None if heatmap.asks(request, name) else self._whole_hours_only(request)
+        if minutes is not None:
+            return minutes
+        refusal = None if masked_ok else self._hours_refusal(request, name)
+        if refusal is not None:
+            return refusal
         if mask is not None:
             if masked_ok:
                 rest = mask[3]
+                end_unread = self._end_unread(rest, name)         # 기본 7일로 답하지 않게 / not the default seven days in its place
+                if end_unread is not None:
+                    return end_unread
                 m = self._TIME_HINT.search(rest.lower())
                 if m is None or self._parse_time_range(rest) is not None:
                     return None
             elif self._parse_time_range(request) is not None:
-                return None     # "어제 새벽 알림", "주말 동안 경보": 기간으로 읽힌다
+                return None         # "어제 새벽 알림", "주말 동안 경보": 기간으로 읽힌다 / read as a period
             else:
                 return self._time_of_day_refusal(mask, request)
         m = self._TIME_HINT.search(low)
-        if m is None or self._parse_time_range(request) is not None:
+        # 히트맵은 기간을 스스로 읽고 "3일 전부터" 는 모른다: 읽혔다고 넘기면 2주를 그리며 그 말을 버린다(#1170).
+        # The heatmap reads its own periods and not this one: let through, it drew two weeks and dropped the phrase.
+        ago = heatmap.asks(request, name) and timeofday.ago(request, int(time.time() * 1000))
+        length = ago and heatmap.says_length(request, name)
+        if length and ago.rolling:
+            return None             # "일주일 전부터"·"1개월 전부터" 는 히트맵이 1주·한 달로 읽는다 / lengths the heatmap reads
+        if not ago and (m is None or self._parse_time_range(request) is not None
+                        and not (slowdown.asks(request, name) and slowdown.searched_ago(request, int(time.time() * 1000)))):
             return None
+        # 길이는 읽는 말이고 못 지키는 것은 시각과 끝이다: 히트맵은 늘 지금까지의 온 주를 그린다. /
+        # The length is read; the hour and the end are what it cannot keep: whole weeks up to now are drawn.
+        said = ago.said if length else m.group(0) if m else ago.count
         return self._cannot_answer(
-            f"time phrase {m.group(0)!r} was not understood; refusing to fall back "
+            f"time phrase {said!r} was not understood; refusing to fall back "
             f"to a default period.",
             # 모델이 옮길 문장이라 부정을 쓰지 않는다(_cannot_answer 참고).
-            f"'{m.group(0)}' 부분을 지난 7일, 지난주, 지난달, 9월 21일, "
+            f"'{said}' 부분을 지난 7일, 지난주, 지난달, 9월 21일, "
             f"어제 오후 6시부터 오늘 오전 8시까지 같은 형식으로 바꿔 다시 물어봐 주세요.")
 
     # 시간대 조건("업무 시간", "주말", "야간", "매일 14시~16시")과 시각별 평균은 timeofday.py 에 있다
@@ -8191,11 +11441,15 @@ class ToolService:
     def _time_mask(self, request: str):
         return timeofday.time_mask(request)
 
-    def _time_of_day_refusal(self, mask, request: str = "") -> Dict[str, Any]:
+    def _time_of_day_refusal(self, mask, request: str = "", name: str = "") -> Dict[str, Any]:
         # One wording for every route that cannot filter by time of day (overall.answer too, A re-review #41),
         # so the model relays the same guidance whichever tool it picked.
         # No "no route" prefix: the question is understood and the notice names where it applies. With the prefix
         # and only a one-object example, the agent told the user an overall trend is unsupported (2026-10-22 159).
+        if timeofday.business_hours_compared(request) and re.search(r"오늘|금일", request) and timeofday._dt.datetime.fromtimestamp(time.time(), timeofday.KST).hour < timeofday.BUSINESS_HOURS[0]:
+            return self._cannot_answer(
+                "today's business hours have not begun; there is nothing to set against the other day's.",
+                f"오늘 업무 시간은 {timeofday.BUSINESS_HOURS[0]}시부터라 아직 견줄 값이 없습니다(not yet). '그제 업무 시간 대비 어제 업무 시간' 처럼 지난 날끼리 다시 물어봐 주세요.", prefix=False)
         example = "'esx08 업무 시간 CPU 사용률 지난 7일'"
         plain = timeofday.without_time_of_day(request) if request else ""
         # Offer it only if that exact sentence would be answered (no mask left, period readable, overall route).
@@ -8208,11 +11462,46 @@ class ToolService:
                 f"시간대 조건({mask[0]})은 대상 하나의 지표에 적용합니다(예: {example}). "
                 f"시간대 조건 없이 전체 사용률 추이는 바로 볼 수 있습니다: '{plain}' 처럼 물어봐 주세요.",
                 prefix=False)
+        if timeofday.COMPARED.search(request) and timeofday._BUSINESS.search(request):
+            example = "'어제 업무 시간 대비 오늘 업무 시간 esx08 CPU 사용률'"
+        night = re.search(r"어제\s*야간", request) and not timeofday.hours_misplaced(request, name)
+        told = (f"날을 말하면 그날의 시각은 답합니다: '{'어제 22시부터 오늘 6시까지' if night else '어제 9시부터 18시까지'} 알림' 처럼 물어봐 주세요." if self._detect_alert_query(request) is not None else
+                f"{example} 처럼 대상 이름과 지표를 함께 물어봐 주세요.")
+        named = [name.strip()] if (name or "").strip() else list(dict.fromkeys(sum(scope.candidates(timeofday.CLOCKS.sub(" ", request)), [])))
+        if len(named) == 1:
+            # 이름을 말한 사람에게 이름을 대라고 하지 않는다: 답할 수 있는 문장을 주거나, 이 물음에는 못 쓴다고만 한다.
+            # Whoever named the object is not told to name it: the sentence that is answered is offered, or only that this one cannot use the hours.
+            offer = self._offered_series(request, named[0])
+            told = (f"'{offer}' 처럼 물으면 그 시각의 평균·최대를 답합니다." if offer else
+                    "이 물음의 답에는 적용하지 못하므로(not applied here) 시간대 말을 빼고 다시 물어봐 주세요.")
         return self._cannot_answer(
             f"time-of-day filter {mask[0]!r} is applied only to one object's metric.",
-            f"시간대 조건({mask[0]})은 대상 하나의 지표 질문에서 적용합니다. "
-            f"{example} 처럼 대상 이름과 지표를 함께 물어봐 주세요.",
+            f"시간대 조건({mask[0]})은 대상 하나의 지표 질문에서 적용합니다. {told}",
             prefix=False)
+
+    def _offered_series(self, request: str, name: str) -> str:
+        """말한 기간·시간대·대상·지표로 만든, 답이 나오는 문장. CPU·메모리를 말하지 않았거나 답하지 못할 문장이면 "". / The same period, hours, object and
+        metric as a sentence that is answered; "" without CPU or memory said, or when it would not be."""
+        said = self._CPU_MEM_SAID.search(request)
+        if said is None or self._NET_DISK_SAID.search(request) or re.search(r"(?<![a-z])(?:non|outside|off|after|before)[\s-]+(?:of\s+)?(?:the\s+)?(?:business|working)", request, re.I):
+            return ""                                   # "non-business hours" 에 업무 시간을 권했다 / the very opposite was offered
+        if re.search(r"빼|뺀|제외|말고|아닌|아니라|이외|(?<![a-z])(?:except|excluding|without)(?![a-z])", request, re.I) or timeofday.hours_misplaced(request, name) or re.search(r"비교|대비", request):
+            return ""                                   # "업무 시간 빼고", "CPU 제외하고": 뺀 것도, "주말 이후" 에 주말도 권하지 않는다 / nor the very thing left out
+        metric = "CPU 사용률" if re.match(r"cpu|프로세서", said.group(0), re.I) else "메모리 사용률"
+        when = self._ONE_PERIOD.search(timeofday.CLOCKS.sub(" ", request)) or self._A_PAST_PERIOD.search(request)
+        hours = " ".join(filter(None, (next(iter(re.findall(r"평일|주말", request)), ""),
+                                       timeofday.each_days_hours(request) or next(iter(re.findall(r"비?(?:업무|근무)\s*외\s*시간|비?(?:업무|근무)\s*시간(?:\s*외(?=[에의\s]))?|야간", request)), ""))))
+        # 기간을 말하지 않았으면 지난 7일을 붙여 권한다: "크리스마스 업무 시간" 의 답에 어느 기간인지 보인다. / With no period said the seven days read are said in the offer.
+        week = not when and self._parse_time_range(request) is None
+        offer = " ".join(filter(None, (when.group(0).strip() if when else "지난 7일" if week else "", hours, name, metric, "추이")))
+        good = hours and offer != request.strip() and self._sentence_object(offer) == name and self._time_mask(offer) is not None
+        if not good or self._unread_time(offer, masked_ok=True) is not None:
+            return ""
+        # 같은 기간과 같은 시각일 때만 권한다: "작년 12월 업무 시간" 에 "작년", "11월" 에 지난 7일을 권했다. / Offered only over the same period and the same
+        # hours: for "작년 12월 업무 시간" it offered all of last year, for "11월" the last seven days.
+        asked, given = self._time_mask(request), self._time_mask(offer)
+        now = int(time.time() * 1000)
+        return offer if asked and asked[1:3] == given[1:3] and (week or self._parse_time_range(asked[3], now) == self._parse_time_range(given[3], now)) else ""
 
     def _asks_hour_profile(self, request: str) -> bool:
         return timeofday.asks_hour_profile(request)
@@ -8269,6 +11558,16 @@ class ToolService:
     def _span_words(ms: int) -> str:
         h = ms / 3_600_000
         return f"{h / 24:.0f}일" if h >= 36 else f"{h:.0f}시간"
+
+    @staticmethod
+    def _points_in(raw, pair, bucket_ms) -> Tuple[int, int]:
+        """견주는 두 기간에 든 점의 수. / How many points fall in each of the two periods compared."""
+        series = []
+        for v in (raw.get("values") or []) if isinstance(raw, dict) else []:
+            for st in ((v.get("stat-list") or {}).get("stat") or []):
+                series = series or [(t, x) for t, x in zip(st.get("timestamps") or [], st.get("data") or []) if isinstance(t, (int, float)) and isinstance(x, (int, float))]
+        first, second = (trend.stats_of(series, span, bucket_ms) for span in (pair[1], pair[3]))
+        return (first or {}).get("n", 0), (second or {}).get("n", 0)
 
     def _compare_reply(self, out, pair, bucket_ms, stat_key, target, kind, op_id) -> Dict[str, Any]:
         """두 기간을 두 줄로, 셋째 줄에 차이. 한 기간이라도 값이 없으면 그렇다고 적는다."""
@@ -8345,10 +11644,255 @@ class ToolService:
             span = self._read_time_range(request, now_ms)
         except (OverflowError, ValueError):
             return None
+        use = PERIOD_USE.get() or {}
+        if use.get("unread") and (self._end_unread(request) is not None if span is None else self._hours_beyond(request) or self._hours_unread(request)):
+            return use["unread"]
+        if self._reversed(request, span) and not use.get("not_come"):
+            return None
         if span is not None and not all(isinstance(x, (int, float)) and self._FIRST_MS <= x <= self._LAST_MS
                                         for x in span[:2]):
             return None
         return span
+
+    def _reads_the_words(self, request: str, words: Sequence[str], now_ms: int) -> bool:
+        """기간 읽기가 이 낱말들을 다 썼는가: 빼면 기간이 달라진다. 시작했고 아직 끝나지 않은 때는 오늘 끝의 창으로 견준다 -- 새벽 3시 반의
+        "오늘 새벽"(00:00~03:30)은 "오늘" 과 같은 창이라 "새벽" 을 못 읽은 말로 보았고, 00~06시에만 답이 달랐다(#1188 뒤, 12-24).
+        아직 시작하지 않은 때("오늘 오후" 를 아침에)는 읽은 것이 아니다.
+        Whether the period reader used every one of these words: without it the period is another. A part of today that has begun
+        and not ended is compared by its window at the end of today: at 03:30 "오늘 새벽" (00:00-03:30) is the same window as
+        "오늘", so "새벽" looked unread and the answer differed from 00 to 06 only. A part not yet begun is not read."""
+        span = self._parse_time_range(request, now_ms)
+        if span is None:
+            return False
+        same = [w for w in words if self._parse_time_range(request.replace(w, " "), now_ms) == span]
+        # 월요일에 물은 "월요일 9시부터 18시까지" 는 요일을 빼도 오늘의 그 시각이라 "월요일" 을 못 읽은 말로 보았다(159 12-28). 요일은 이튿날의 시계로 견준다.
+        # Asked on a Monday, "월요일 9시부터 18시까지" is today's hours without its weekday too, so the weekday looked unread. A weekday is held against tomorrow's clock.
+        next_day = now_ms + 86_400_000
+        same = [w for w in same if not re.fullmatch(r"[월화수목금토일]요일(?:에는|에|의|은|는)?", w)
+                or self._parse_time_range(request.replace(w, " "), next_day) == self._parse_time_range(request, next_day)]
+        if not same:
+            return True
+        late = (now_ms + 9 * 3_600_000) // 86_400_000 * 86_400_000 + 15 * 3_600_000 - 1       # 23:59:59.999 KST
+        whole = self._parse_time_range(request, late)
+        return (whole is not None and whole[0] < now_ms and span == (whole[0], min(whole[1], now_ms))
+                and all(self._parse_time_range(request.replace(w, " "), late) != whole for w in same))
+
+    @staticmethod
+    def _reversed(request: str, span) -> bool:
+        """"오늘 15시" 를 15시 전에 물으면 시작이 끝(지금)보다 늦다. 같을 때는 시각을 말한 문장만 -- 자정 정각의 "오늘" 은 읽은 기간이다.
+        A clock of today that has not come starts after its end, now. Equal counts only with a clock: "오늘" at midnight is a period read."""
+        return bool(span) and (span[0] > span[1] or span[0] == span[1] and re.search(r"\d\s*시(?!간)|\d:\d\d", request) is not None)
+
+    def _end_not_used(self, use: Dict[str, Any], out: Optional[Dict[str, Any]]) -> bool:
+        """끝을 읽지 못한 기간을 되물어야 하는가: 그 기간으로 조회하려 했거나 지금 값을 그 기간의 값처럼 낼 때. 조회 실패와 "이름을 말해 주세요" 는
+        그대로 보이고(기간을 바꿔도 같은 답이다), 목록은 문장의 낱말을 보지 않고 목록을 준다 -- 기간을 쓰지 않았다는 말은 _say_unused.
+        Whether the period whose end was not read has to be asked back: a query over it, or current values passed for its values.
+        A failed read and an ask-back for a name stay as they are. A list is given whatever its words are, and says that the
+        period was not used (_say_unused): telling a condition from a purpose by the word asked back lists that main gives."""
+        if out is None or any(b >= use["start"] for b in use["sent"]):
+            return True
+        if out.get("error"):
+            # "객체 0개" 는 그 객체가 없다는 답이다. 지표의 값 0개만 기간 탓일 수 있다. / None of the kind is an answer; only no values may be the period's.
+            return out["error"] == "no_data" and bool(use.get("now_values")) or (out["error"] == "no_match" and str(out.get("suggested_reply")).startswith(self._KNOWS_NO_ANSWER))
+        if out.get("ok") is False:
+            return False
+        used = out.get("used") if isinstance(out.get("used"), dict) else {}
+        return bool(use.get("now_values")) and not self._is_a_list(used)
+
+    @staticmethod
+    def _is_a_list(used: Dict[str, Any]) -> bool:
+        # By the path: the operation's id depends on the spec the index was built from (/suite-api/api/resources or /api/resources), and the
+        # shorter one lost its line about the period from every Friday to Sunday, when "월요일부터 금요일까지" is read.
+        return (bool(re.fullmatch(r"(?:/suite-api)?/api/resources(?:/query)?", str(used.get("path") or "")))
+                or str(used.get("op_id") or "") in ("get_suite_api_api_resources", "post_suite_api_api_resources_query")
+                or bool(used.get("attributes")))
+
+    _SAYS_ITS_PERIOD = re.compile(r"적용하지 않음|미적용|쓰지 않았습니다|지금 있는 것|현재\s*값|지금\s*값|current")
+
+    def _period_idle(self, request: str, use: Dict[str, Any], out: Optional[Dict[str, Any]], now: int) -> str:
+        """끝까지 읽은 기간을 조회에 쓰지 않은 목록에 붙일 한 줄, 아니면 "". "5일 전부터 3일 전까지 CPU 80% 넘는 호스트" 에 지금의 전체 목록이 말없이 나갔다.
+        The line for a list over which a period that was read was not used, else "": all the hosts of now were given with no word of it."""
+        if (use["sent"] or not isinstance(out, dict) or out.get("error") or out.get("ok") is False
+                or not self._is_a_list(out.get("used") if isinstance(out.get("used"), dict) else {})
+                or self._SAYS_ITS_PERIOD.search(str(out.get("reply") or "").partition("\n")[0])
+                or any(note.strip() in str(out.get("reply")) for note in (self._CURRENT_ONLY, self._CURRENT_ONLY_SHORT))):       # said already
+            return ""
+        phrase = self._period_said(request, now)
+        return self._unused(phrase) if phrase else ""
+
+    _A_PAST_PERIOD = re.compile(r"(?<![가-힣])(?:지난|저번|이번)\s*(?:주말|주(?!요|말)|달|분기|해)|(?<![가-힣])(?:금주|전월|금월|작년|지난해|올해|어제|그제|그저께)(?![가-힣]{2})|"
+                                r"(?:지난|최근|과거)\s*\d+\s*(?:일|주일?|개월|달|년|시간)(?:\s*(?:동안|간))?|(?<![a-z])(?:(?:last|this)\s+(?:week|month|year)|yesterday)(?![a-z])", re.I)
+
+    @staticmethod
+    def _period_said(request: str, now: int) -> str:
+        """끝까지 읽은 기간의 말, 없으면 "". / The words of a period that was read to its end, else ""."""
+        asked = timeofday.without_deadline(request, now)
+        said = timeofday.ago(asked, now) or timeofday.points(asked, now) or timeofday.nearest_hours(asked, now)
+        week = None if said else timeofday.until(asked, now)
+        if not said and week is None:
+            # "지난주 호스트 목록": 지금의 전체 목록이다. / All the hosts of now, not last week's.
+            plain = ToolService._A_PAST_PERIOD.search(asked)
+            hours = timeofday.each_days_hours(asked)
+            if not hours and timeofday.filters_hours(asked):        # "업무 시간 호스트 목록"
+                hours = (timeofday._OFF_BUSINESS.search(asked) or re.search(r"(?:업무|근무)\s*시간|(?:business|working)\s*hours|야간", asked, re.I)).group(0)
+            return " ".join(filter(None, (plain.group(0).strip() if plain else "", hours)))
+        return said.said if said else week[0] if week and week[1] and re.search(r"부터|에서|[~∼〜]", week[0]) else ""          # "이번 주 금요일까지 점검할": 기한 / a due date
+
+    @staticmethod
+    def _unused(phrase: str) -> str:
+        return f"요청한 기간('{phrase}')은 이 답에 쓰지 않았습니다(period not used)."
+
+    def _weekday_unread(self, request: str, now: int) -> str:
+        """요일이나 그 시각을 읽지 못하고 다른 기간으로 답할 때의 한 줄, 아니면 "". / The line for a weekday, or its hour, that is not in the period read, else ""."""
+        day, english = timeofday.weekday_part_unread(request), timeofday._EN_ALONE.search(request)
+        if not day and not english and "요일" not in request:
+            return ""
+        span = self._parse_time_range(request, now)
+        days = list(dict.fromkeys(re.findall(r"(?<![가-힣])[월화수목금토일]요일", request)))
+        if len(days) == 2 and "비교" not in request and not timeofday.COMPARED.search(request) and span is not None and span[1] - span[0] <= 86_400_000 and not re.search(r"부터|까지|[~∼〜]", request):
+            read = "월화수목금토일"[timeofday._dt.datetime.fromtimestamp(span[0] / 1000, timeofday.KST).weekday()] + "요일"
+            return f"요일이 둘이라 '{read}' 로 읽었습니다(two weekdays said, one read)." if read in days else ""
+        if day:
+            return f"'{day}' 의 시각은 읽지 못해 그날 하루로 읽었습니다(time of day not read)." if span is not None and span[1] - span[0] <= 86_400_000 else ""
+        if english and (span is None or re.search(r"(?:last|this)\s+week", request, re.I)):          # "Sunday backup alerts last 7 days" 의 요일은 때가 아니다 / no time there
+            return f"'{english[0].strip()}' 은(는) 읽지 못했습니다(day not read)."
+        return ""
+
+    def _days_unfiltered(self, request: str, now: int) -> str:
+        """"지난 2주 평일 알림": 알림은 요일로 거르지 않는데 온 두 주의 것을 말없이 냈다. / The alerts are filtered by no weekday, and all of the two weeks' were given with no word of it."""
+        mask = self._time_mask(request)
+        if self._detect_alert_query(request) is None or mask is None or mask[1] is not None or mask[2] != timeofday.WEEKDAYS or self._parse_time_range(request, now) is None:
+            return ""
+        return "평일로 거르지 않은 그 기간 전체의 알림입니다(weekdays not filtered)."
+
+    @staticmethod
+    def _time_unread(words: Tuple[str, ...]) -> str:
+        return f"'{'·'.join(words)}' 은(는) 몇 시인지 읽지 못했습니다(time of day not read)."
+
+    @staticmethod
+    def _read_as_before(request: str) -> bool:
+        """때를 둘 이상 말한 문장, 무엇을 한 때만 말한 문장은 나중에 배운 말을 모르던 때의 읽기로 답한다(phrases.one_time). 견주는 두 때는 둘 다 물은 것이라 그대로다.
+        A sentence of more than one time, or of a time something was done to a thing, is answered by the readers of before. The two times of a comparison are both asked of."""
+        text = request or ""
+        if timeofday.COMPARED.search(text) or "비교" in text or phrases.more_than_then(text):
+            return not phrases.two_compared(text)
+        if phrases.so_with_a_thing(text):
+            return True
+        if trend.year_unsure(text):                                 # "작년 11월 CPU 사용률 10월보다 높아?" 는 답하지 않던 문장이다 / it had no answer, and is given none
+            return True
+        if phrases.one_time(text) or phrases.leaves_out_hours(text):
+            return False
+        kept = phrases.set_aside(text)                              # "월요일 말고 화요일": 뺀 날의 것을 답하던 문장이다 / it was answered by the very day set aside
+        return kept == text or not phrases.one_time(kept)
+
+    def says_the_cut(self, tool):
+        """지금까지로 자른 끝을 ops_get_metric·ops_top_n 의 답에도 말한다. ops_query 는 스스로 말한다. / An end cut to now is said in the answers
+        of the two direct tools too; ops_query says so itself."""
+        @functools.wraps(tool)
+        async def said(*args, **kwargs):
+            if kwargs.get("request"):
+                kwargs["request"] = timeofday.days_kept(trend.than_then(str(kwargs["request"]), str(kwargs.get("name") or "")))
+            asked, off, night = str(kwargs.get("request") or ""), phrases.LEARNT_OFF.get(), ""
+            if not off and self._read_as_before(asked):
+                token = phrases.LEARNT_OFF.set(True)
+                try:
+                    return await said(*args, **kwargs)
+                finally:
+                    phrases.LEARNT_OFF.reset(token)
+            named = timeofday_before.AS_BEFORE if off else None
+            if off and not named.get() and (self._named_hours_metric(asked) or kwargs.get("metric") and timeofday.named(asked) and self._detect_alert_query(asked) is None):
+                token = named.set(True)
+                try:
+                    return await said(*args, **kwargs)
+                finally:
+                    named.reset(token)
+            if kwargs.get("request") and not (off and named.get()):
+                night, kwargs["request"] = self._night_hour_read(timeofday.as_read(asked), str(kwargs.get("name") or ""))
+            token = HOURS_USE.set({})
+            try:
+                out = await tool(*args, **kwargs)
+                business = self._direct_hours_refused(kwargs, out) if off else self._direct_hours_refused(kwargs, out, tool.__name__)
+                if isinstance(business, tuple):
+                    out = await tool(*args, **dict(kwargs, request=business[0]))
+                    if isinstance(out, dict) and not out.get("error"):
+                        self._say_beside(out, business[1])
+                elif business is not None:
+                    out = business
+            finally:
+                HOURS_USE.reset(token)
+            asked, now = str(kwargs.get("request") or ""), int(time.time() * 1000)
+            stretch = timeofday.end_to_come(asked, now)
+            hours = None if stretch or kwargs.get("begin") or kwargs.get("end") else timeofday.nearest_hours(self._without_interval(asked), now)
+            if hours and isinstance(out, dict) and self._parse_time_range(asked, now) == hours.span and (out.get("ok") or out.get("error") == "no_data"):
+                line = timeofday.hours_line(hours)
+                if wire_len(out) + wire_len(line) > self.config.max_response_chars:
+                    line = line.partition(" 는 날을 말하지 않아 ")[2]      # the date itself is never left out
+                self._say_beside(out, line)
+            if stretch and isinstance(out, dict) and not out.get("error") and out.get("ok") is not False and "아직 오지 않아" not in json.dumps(out, ensure_ascii=False, default=str):
+                line = self._end_cut(stretch)
+                if wire_len(out) + wire_len(line) > self.config.max_response_chars:
+                    line = "끝은 지금까지로 읽음(up to now)."
+                self._say_beside(out, line)
+            if night and isinstance(out, dict) and not out.get("error") and out.get("ok") is not False and wire_len(out) + wire_len(night) <= self.config.max_response_chars:
+                self._say_beside(out, night)
+            return out
+        return said
+
+    def _direct_hours_refused(self, kwargs: Dict[str, Any], out: Any, tool: str = "ops_get_metric"):
+        """이름을 받은 ops_get_metric 의 답이 말한 시각을 거르지 않았으면 그 거절, 하루의 업무 시간이면 (시각으로 쓴 문장, 한 줄), 아니면 None. ops_query 만 보던 판정이라 같은
+        문장이 이 도구에서는 온 7일의 드롭을 "요청한 기간" 이라 했다(리뷰 725d5b1f).
+        The refusal when a named ops_get_metric answer was not filtered by the hours said, (the sentence with clocks, the line) for one day's business
+        hours, else None. Only ops_query judged this: the same sentence got seven whole days called "요청한 기간" here."""
+        asked, name, use = str(kwargs.get("request") or ""), str(kwargs.get("name") or ""), HOURS_USE.get() or {}
+        if tool == "ops_top_n" and str((out or {}).get("suggested_reply") or "").startswith("시간대 조건("):
+            return self._business_day(asked)            # 이 도구는 스스로 거절한다: 하루의 업무 시간만 다시 읽는다 / it refuses by itself; one day's business hours are read
+        if (tool != "ops_get_metric" or not name or use.get("kept") or use.get("judged") or kwargs.get("begin") or kwargs.get("end") or not isinstance(out, dict)
+                or out.get("error") not in (None, "no_data") and not str(out.get("suggested_reply") or "").startswith("시간대 조건(")):
+            return None
+        hours = self._hours_refusal(asked, name)
+        if hours is None:
+            return None
+        return self._business_day(asked, name) or hours
+
+    @staticmethod
+    def _end_cut(said: str) -> str:
+        return f"'{said}' 의 끝은 아직 오지 않아 지금까지만 읽었습니다(the end is still to come; read up to now)."
+
+    @staticmethod
+    def _say_beside(out: Dict[str, Any], line: str) -> None:
+        """첫 줄 끝에 한 마디. 자리는 query() 가 상한에서 미리 떼어 둔다. / At the end of the first line; query() keeps the room for it."""
+        key = next((k for k in ("reply", "suggested_reply") if isinstance(out.get(k), str) and out[k]), None)
+        if key is None:
+            out["note"] = f"{out['note']} {line}" if out.get("note") else line
+            return
+        first, brk, rest = out[key].partition("\n")
+        first = first.rstrip()
+        out[key] = (f"{line}\n\n{out[key]}" if first.startswith(("|", "`"))
+                    else f"{first}{'' if first.endswith(('.', '!', '?', ':', '…')) else '.'} {line}{brk}{rest}")
+
+    # 묻는 법을 모른다는 말(_cannot_answer, prefix)과 값이 없다는 말(_no_bare_empty). / "No route" and "no data": the period may be why.
+    _KNOWS_NO_ANSWER = ("이 서버가 아직 답하는 방법을 모르는", "이 질문에 해당하는 값을")
+
+    def _period_not_used(self, use: Dict[str, Any], out: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """문 앞에서 미뤄 둔 거절(use["refusal"])을 낼 때인가: 아직 오지 않은 때를 조회하려 했거나, "N일 전부터" 인데 그때부터의 조회가 없었다.
+        Whether the refusal put off at the door is due: an hour to come was queried, or no query began "N days ago"."""
+        refusal = use.get("refusal")
+        if refusal is None:
+            return None
+        if use.get("unread"):
+            return refusal if self._end_not_used(use, out) else None
+        if use.get("not_come"):
+            return refusal if any(b >= use["start"] for b in use["sent"]) else None
+        return None if any(abs(b - use["start"]) <= 3_600_000 for b in use["sent"]) else refusal
+
+    def _not_come(self, request: str, now_ms: Optional[int] = None):
+        """아직 오지 않은 시각이면 그 창(시작 > 끝), 아니면 None -- `_parse_time_range` 는 None 이라고만 한다.
+        The window of an hour still to come (start after end), else None; `_parse_time_range` says only None."""
+        try:
+            span = self._read_time_range(request, now_ms)
+        except (OverflowError, ValueError):
+            return None
+        return span if self._reversed(request, span) else None
 
     def _undatable(self, request: str, now_ms: Optional[int] = None) -> bool:
         """읽는 쪽이 이 글을 기간으로 읽되 날짜가 담지 못하는 기간으로 읽는가(또는 읽다가 예외인가).
@@ -8491,7 +12035,16 @@ class ToolService:
             # 15자리를 넘는 수는 어느 단위로도 달력 밖이다 -- int() 가 받지 않는 길이(4,300자리)도 여기서 걸린다.
             # Past 15 digits every unit is off the calendar; this also keeps int() from a run it refuses (4,300 digits).
             long_run = len(digits) > 15
-            if not long_run and int(digits) * self._UNIT_MS[m.group("unit").lower()] < now_ms:
+            # 길이 0 의 기간("지난 0시간", "0일간", "last 0 days")은 시작과 끝이 같은 빈 창이다 -- 그대로 읽어 "기간 14:00 ~ 14:00" 의
+            # 알림 목록이 나갔다(#1151 F4). 달력 밖 기간과 같이 못 읽은 기간으로 거절한다. 기간 꼴(앞말 지난·최근·last … 또는 뒷말 간·동안)만:
+            # "10시 0분" 의 0분은 시각, "0시간 넘게 켜진" 은 조건이다(점검표 14꼴).
+            # A zero-length period ("지난 0시간", "0일간") is an empty window, and the alert list for "14:00 ~ 14:00" went out
+            # (#1151 F4). Refused like an off-calendar period, only in a period shape (a lead word, or 간/동안 after it): "0분"
+            # in "10시 0분" is a clock time and "0시간 넘게 켜진" a condition (checklist shape 14).
+            zero = (not long_run and int(digits) == 0
+                    and (re.match(r"(?:지난|최근|과거|저번|past|last)", m.group(0), re.I) is not None
+                         or (m.group("on") or "").startswith("간") or (m.group("after") or "").strip() == "동안"))
+            if not long_run and not zero and int(digits) * self._UNIT_MS[m.group("unit").lower()] < now_ms:
                 continue
             # 인용은 읽히는 가장 짧은 꼴로: 붙여 쓴 낱말까지("지난 99999999분기", "99999999년간"), 띄어 쓴 뒷말은 필요한 만큼만
             # ("99999999시간 전부터" 는 "99999999시간 전").
@@ -8505,7 +12058,7 @@ class ToolService:
                 # A long run is asked about as 16 digits: the shape decides whether it reads, the reader's patterns take
                 # time quadratic in the run (five seconds for 3,990 digits) and int() raises from 4,300 digits on.
                 span = self._read_time_range(said.replace(digits, "9" * 16, 1) if long_run else said, now_ms)
-                if span is not None and span[0] < 0:
+                if span is not None and (span[0] < 0 or (zero and span[0] >= span[1])):
                     said = said.strip()
                     # 숫자 수백 자리를 그대로 되풀이하지 않는다(#699 의 오류 답 상한과 같은 이유).
                     # Hundreds of digits are not echoed back (the reason #699 capped the error answers).
@@ -8532,8 +12085,10 @@ class ToolService:
             "오늘" / "today"                     -> 오늘 0시 ~ 지금 (KST)
             "어제 오후 6시부터 오늘 오전 8시까지"   -> 그 시각 그대로 (KST)
             "어제 저녁 6시 이후"                  -> 그 시각 ~ 지금
-            "지난주" / "이번 주"                  -> 지난 7일 (2026-10-20 사용자 결정; 둘을 비교하면
-                                                     지난주는 그 앞 7일 -- trend.split_periods)
+            "지난주" / "last week"               -> 지난주 월요일 0시 ~ 이번 주 월요일 0시 (KST)
+            "이번 주" / "금주" / "this week"      -> 이번 주 월요일 0시 ~ 지금 (관리자 2026-12-22, weekspan.py)
+            "지난주부터" / "지난주와 이번 주"        -> 지난주 월요일 0시 ~ 지금
+            "지난주 대비" (뒤 기간 없음)            -> 지난 7일 (변화가 지금까지 이어져야 한다)
             "지난달" / "이번 달" / "9월"           -> 1일 0시 기준 달력 월
             "작년" / "올해" / "2025년"             -> 1월 1일 기준 달력 연
             "지난 금요일" / "이번 주 월요일"        -> 그 날 하루
@@ -8563,7 +12118,9 @@ class ToolService:
         import re, time as _time
         # 읽는 간격("5분 간격", "1시간 단위로")은 기간이 아니다(#767 O-49) -- 아래 "N분 간" 규칙이 "5분 간격" 의 "간" 에 걸렸다.
         # A sampling interval ("5분 간격", "1시간 단위로") is no period (#767 O-49): the "N분 간" rule below took the "간" of "간격".
-        low = self._without_interval(request).lower()
+        if now_ms is None:
+            now_ms = int(_time.time() * 1000)
+        low = timeofday.periods_only(timeofday.without_deadline(self._without_interval(request), now_ms)).lower()
         # "과거 30일"·"저번 7일" 은 "지난 30일" 과 같은 말이다 -- 아래 상대 기간 규칙의 앞말에 과거·저번이 없어 말없이 기본
         # 24시간으로 답했다(#767 O-53; `_PERIOD_LEAD` 는 이미 둘을 안다). 수 바로 앞일 때만 바꾼다: "과거 이력"·"저번에 본" 은 그대로.
         # "과거 10분기" 는 바꾸지 않는다 -- "지난 10분기" 는 분 규칙에 걸려 10분으로 읽히고, main 은 그 문장을 못 읽은 기간으로 되물었다.
@@ -8571,8 +12128,6 @@ class ToolService:
         # default 24 hours (#767 O-53; `_PERIOD_LEAD` already knows both). Only right before a count: "과거 이력" stays.
         # "과거 10분기" is left alone: as "지난 10분기" the minute rule reads ten minutes, where main asked to rephrase.
         low = re.sub(r"(?<![가-힣])(?:과거|저번)(?=\s*\d)(?!\s*\d+\s*분기)", "지난", low)
-        if now_ms is None:
-            now_ms = int(_time.time() * 1000)
         HOUR = 3600 * 1000
         DAY = 24 * HOUR
         KST = 9 * HOUR
@@ -8585,28 +12140,81 @@ class ToolService:
         # "어젯밤" 은 "어제" 와 글자가 달라(젯) 아래 낱말 표에 안 걸린다. 밤사이
         # 일은 자정을 넘기므로 어제 18시 ~ 오늘 9시로 본다(2026-10-07 예상 질문
         # "어젯밤 호스트가 Not Responding 된 원인").
+        # "간밤 알림"·"지난밤 알림" 은 밤을 말없이 버리고 진행 중 알림을 냈다. 뺀 밤("간밤 말고 어제")과 시각·끝을 붙인 밤("간밤 10시", "간밤부터")은 여기서 읽지 않는다.
+        # The night was dropped with no word and the alerts of now were given. A night set aside, or one with a clock or an end of its own, is not read here.
+        if not phrases.LEARNT_OFF.get() and not self._CLOCK_SAID.search(low) and phrases.one_time(low) and phrases.set_aside(low) == low:
+            low = self._NIGHT_ALONE.sub("어젯밤", low)
         low = low.replace("어젯밤", "어제 저녁 6시부터 오늘 오전 9시까지")
+        # "3일 전부터 오늘까지": 끝의 날 낱말만 읽어 오늘 0시부터였다. 아래의 "어제 저녁" 풀이가 끝을 바꾸기 전에 본다.
+        # The end's day word alone was read, so it was today since midnight. Before "어제 저녁" below is rewritten.
+        ago = timeofday.ago(low, now_ms)
+        if ago is not None:
+            return ago.span
+        # "월요일부터 어제 저녁까지", "5일 전부터 3일 전까지": 아래의 풀이("어제 저녁"·"이틀")가 끝을 바꾸기 전에. / Before the words are rewritten below.
+        points = timeofday.points(low, now_ms)
+        hours = None if points is not None else timeofday.nearest_hours(low, now_ms)
+        if hours is not None:
+            return hours.span
+        if points is not None:
+            return points.span and (int(points.span[0].timestamp() * 1000), min(int(round(points.span[1].timestamp() * 1000)), now_ms))
         # "어제 밤"·"어제 저녁"(시각 없이)은 "어제" 하루 전체로 읽혔다(2026-10-19 점검).
         low = re.sub(r"어제\s*밤(?!\s*\d)", "어제 저녁 6시부터 오늘 오전 9시까지", low)
         low = re.sub(r"어제\s*저녁(?!\s*\d)", "어제 저녁 6시부터 오늘 0시까지", low)
         # "어제 새벽 알림" -- 날짜 낱말과 함께 쓴 새벽은 그 날 0~6시(기간)다(QA 7c5bad6 H5).
         low = re.sub(r"(어제|오늘|그제|그저께)\s*새벽(?!\s*\d)", r"\1 0시부터 \1 6시까지", low)
+        # 날짜 낱말과 함께 쓴 시각 없는 오전·오후는 그 날의 앞·뒤 반나절(0~12시, 12~24시)이다 -- "esx08 어제 오후 CPU 사용률 추이" 가
+        # 어제 하루 전체로 읽혀 "오후" 가 말없이 빠졌다(#943 5번, 158). 오전·오후는 낮 12시를 가르는 말 그대로 읽는다(시각을 지어내지 않는다).
+        # A bare 오전/오후 beside a day word is that day's first or second half (0-12, 12-24): "esx08 어제 오후 CPU 사용률
+        # 추이" read as all of yesterday and silently dropped "오후" (#943 item 5, 158). Read as the noon split they name.
+        # 반나절로 읽는 것은 문장에 때 말이 그 하나뿐일 때만이다(리뷰 R979-1·2): 다른 날 낱말·범위 말(부터·까지·~·-·에서·사이·이후·이전·대비)·
+        # 나열(와·과···랑·하고)이 있으면 main 그대로 -- "어제 오후 ~ 오늘 오전 CPU" 의 끝 "오늘 오전" 을 0시로 바꿔 물은 구간이 창 밖으로 나갔고,
+        # "그제 오후와 어제 오후" 는 둘째가 빠졌다. 아직 오지 않은 반나절("오늘 오후" 를 정오 전·정각에)도 main 그대로(빈 창을 만들지 않는다).
+        # A half-day is read only when it is the sentence's sole time phrase (review R979-1, -2): another day word, a range
+        # word or a list word keeps main's reading -- the end "오늘 오전" of "어제 오후 ~ 오늘 오전" became 0:00 and pushed
+        # the asked span out, and "그제 오후와 어제 오후" lost the second. A half-day not yet begun stays as on main too.
+        # 막는 조건은 반나절 바로 옆만 본다(R979b P2): 문장 전체의 나열·범위 말("CPU·메모리", "ks-mgmt-cl01 에서", "확인하고 싶어")까지
+        # 막으면 기본꼴의 이웃에서 "오후" 가 다시 말없이 빠졌다. 1회차 회귀는 모두 날 낱말 둘 또는 오전·오후 둘이었다.
+        # Only words right beside the half-day block it (R979b P2): blocking list/range words anywhere ("CPU·메모리", "… 에서",
+        # "확인하고 싶어") dropped "오후" again in the base form's neighbours. Round 1's regressions all had two day words or two halves.
+        halves = list(re.finditer(r"(어제|오늘|그제|그저께)\s*(오전|오후)"
+                                  r"(?!\s*(?:\d|부터|까지|~|-|에서|이후|이전|이래|사이|대비|전(?![가-힣])|후(?![가-힣])))", low))
+        if (len(halves) == 1 and len(re.findall(r"오전|오후", low)) == 1
+                and len(re.findall(r"어제|오늘|그제|그저께|내일|yesterday|today", low)) == 1
+                and not re.search(r"[~]|부터|까지", low[:halves[0].start()])):
+            day, half = halves[0].group(1), halves[0].group(2)
+            if not (day == "오늘" and half == "오후" and now_ms <= today_kst + 12 * HOUR):
+                low = (low[:halves[0].start()]
+                       + (f"{day} 0시부터 {day} 12시까지" if half == "오전" else f"{day} 12시부터 {day} 24시까지")
+                       + low[halves[0].end():])
         # "어제 14:00~15:00": 콜론 시각을 "14시" 로. 읽지 못해 어제 하루 전체가 됐다(2026-10-19 A 21번, Logs 와 같은 고침).
         # "10.0.0.1:22", "vm-01:23" 은 시각이 아니다(QA 7c5bad6 M3).
-        low = re.sub(r"(?<![A-Za-z0-9_.:\-])([01]?\d|2[0-3]):([0-5]\d)(?![\d:])", lambda m: f"{int(m.group(1))}시", low)
+        low = re.sub(r"(?<![A-Za-z0-9_.:\-])([01]?\d|2[0-3]):([0-5]\d)(?![\d:])",
+                     # "14:30부터 30분간": 분을 버려 14:00~14:30, 물은 때와 겹치지 않았다. / Its minutes dropped, the half hour before was read.
+                     lambda m: f"{int(m.group(1))}시" + (f" {int(m.group(2))}분" if int(m.group(2)) and not phrases.LEARNT_OFF.get() and (timeofday.length_from(m.string[m.end():]) or re.match(r"\s*부터(?!.*\d\s*(?:시(?!간)|:\d))", m.string[m.end():])) else ""), low)
         # 수를 낱말로 쓴 기간: "석 달", "두 달간", "반년", "이틀" 이 기간 없음으로 떨어졌다(2026-10-19 점검).
-        low = low.replace("반년", "6개월").replace("이틀", "2일간").replace("사흘", "3일간").replace("나흘", "4일간")
+        low = low.replace("반년", "6개월").replace("이틀", "2일간").replace("사흘", "3일간").replace("나흘", "4일간").replace("열흘", "10일간")
         _num = {"한": 1, "두": 2, "세": 3, "석": 3, "네": 4, "넉": 4, "다섯": 5, "여섯": 6,
                 "일곱": 7, "여덟": 8, "아홉": 9, "열": 10}
         low = re.sub(r"(?<![가-힣])(한|두|세|석|네|넉|다섯|여섯|일곱|여덟|아홉|열)\s*(달|주|해)(?![말일요당])",
                      lambda m: f"{_num[m.group(1)]}" + {"달": "개월", "주": "주간", "해": "년간"}[m.group(2)], low)
         low = re.sub(r"(\d+)\s*주일", r"\1주간", low)          # "1주일", "2주일 동안"
-        # 날짜 낱말 없이 "14시~16시": 오늘의 그 시각. 예전에는 기간 없음으로 기본 기간이 됐다.
-        if not re.search(r"그저께|그제|어제|오늘|yesterday|today|\d\s*월|\d{4}-|\d/\d|오전|오후|아침|저녁|밤|새벽", low):
-            low = re.sub(r"(?<![\d시])(\d{1,2}\s*시\s*(?:부터|~|-|에서)\s*\d{1,2}\s*시)", r"오늘 \1", low, count=1)
+        if phrases.LEARNT_OFF.get() and timeofday_before.AS_BEFORE.get():
+            if not re.search(r"그저께|그제|어제|오늘|yesterday|today|\d\s*월|\d{4}-|\d/\d|오전|오후|아침|저녁|밤|새벽", low):
+                low = re.sub(r"(?<![\d시])(\d{1,2}\s*시\s*(?:부터|~|-|에서)\s*\d{1,2}\s*시)", r"오늘 \1", low, count=1)
+        else:
+            low = re.sub(r"((?:지난|최근|과거)\s*)(삼|사|오|육|칠|팔|구|십)일(?![가-힣]*요일)", lambda m: f"{m.group(1)}{'삼사오육칠팔구십'.index(m.group(2)) + 3}일", low)       # "지난 삼일"
+        # 여러 날의 날마다의 시간대("지난 7일 9시부터 18시까지")는 기간이 아니라 그 안에서 거를 시각이다: 기간은 나머지 말이 정한다. 오늘의 것으로
+        # 읽어 "지난 7일" 이 오늘 하루가 됐다. / The hours of each of many days are filtered by, not a period: the other words say it.
+        if timeofday.each_days_hours(low):
+            low = timeofday.CLOCKS.sub(" ", low)
         import datetime as _dt
         kst_tz = _dt.timezone(_dt.timedelta(hours=9))
         now_dt = _dt.datetime.fromtimestamp(now_ms / 1000, kst_tz)
+        # 끝을 말한 주("지난주 월요일부터 금요일까지"): 아래 요일 읽기는 첫 요일 하루만 읽는다. 못 읽는 끝은 기간 없음 -- _unread_time 이 말한다.
+        # A week whose end is said: the weekday reader below takes its first weekday alone. An end not read is no period.
+        week = timeofday.until(low, now_ms)
+        if week is not None:
+            return week[1]
         AMPM = r"(오전|오후|아침|저녁|밤|새벽|am|pm)?"
 
         def to_ms(d):
@@ -8786,9 +12394,9 @@ class ToolService:
             return clip(t, t + HOUR)                          # 그 시각의 한 시간
 
         # ── 달력 기간: 연·월·요일·주 ────────────────────────────────────
-        # "지난달" 은 지난달 1일 ~ 이번 달 1일이다. "지난주"·"이번 주" 는 지난 7일(지금부터 7일 전 ~
-        # 지금)이다 -- 처음엔 월요일 0시 기준 달력 주였는데, 사용자가 둘 다 7일로 잡으라고 정했다
-        # (2026-10-20). "지난주 수요일" 처럼 요일이 붙으면 그 날 하루(달력)다.
+        # "지난달" 은 지난달 1일 ~ 이번 달 1일이다. "지난주" 는 지난주 월요일 0시 ~ 이번 주 월요일 0시, "이번 주" 는
+        # 이번 주 월요일 0시 ~ 지금이다(관리자 결정 2026-12-22 -- 2026-10-20 의 "둘 다 7일" 을 대체, weekspan.py).
+        # "지난주 수요일" 처럼 요일이 붙으면 그 날 하루(달력)다.
         # 이것들을 못 읽어 "지난달 상위 5개" 가 현재값 순위로 나갔다(2026-10-08 시간 표현 점검).
         today0 = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
         this_mon = today0 - _dt.timedelta(days=today0.weekday())
@@ -8835,10 +12443,16 @@ class ToolService:
             y = int(m.group(1))
             if 1970 < y <= now_dt.year:
                 return clip(to_ms(year1.replace(year=y)), to_ms(year1.replace(year=y + 1)))
-        m = re.search(r"(?<!\d)(\d{1,2})\s*월(?!\s*\d)(?!요일)", low)    # 9월
-        if m and 1 <= int(m.group(1)) <= 12:
-            start = month1.replace(month=int(m.group(1)))
-            if start > now_dt:
+        m = re.search(r"(?:(재작년|작년|지난해|올해|금년|\d{4}\s*년)\s*(?:도\s*)?)?(?<!\d)(\d{1,2})\s*월(?!\s*\d)(?!요일)", low)    # 9월, 작년 12월
+        if m and 1 <= int(m.group(2)) <= 12:
+            start = month1.replace(month=int(m.group(2)))
+            said = m.group(1) or ""
+            if said:                                      # "작년 12월" 이 올해 12월이었다 / this December was read for last year's
+                back = {"재작년": 2, "작년": 1, "지난해": 1}.get(said, 0)
+                start = start.replace(year=int(said[:4]) if said[0].isdigit() else now_dt.year - back)
+                if start > now_dt or start.year < 1970:
+                    return None
+            elif start > now_dt:
                 start = start.replace(year=start.year - 1)
             nxt = (start + _dt.timedelta(days=32)).replace(day=1)
             return clip(to_ms(start), to_ms(nxt))
@@ -8862,16 +12476,16 @@ class ToolService:
             if (m.group(1) or "") in ("지난", "저번") and today0.weekday() >= 5:
                 sat -= _dt.timedelta(days=7)
             return clip(to_ms(sat), to_ms(sat + _dt.timedelta(days=2)))
-        if re.search(r"(지난|저번)\s*주(?![일말])|last week", low):
-            return clip(now_ms - 7 * DAY, now_ms)          # 지난 7일(2026-10-20 사용자 결정)
-        if re.search(r"이번\s*주(?!말)|금주|this week", low):
-            # "이번 주" 도 지난 7일(2026-10-20 사용자 결정). 월요일 0시부터였더니 화요일에 하루 반치
-            # 알림만 나와 "이번 주" 라고 믿기 어려웠다.
-            return clip(now_ms - 7 * DAY, now_ms)
+        # Calendar weeks (admin decision 2026-12-22; both were the last seven days from 2026-10-20).
+        week = weekspan.span(low, now_ms, kst_tz)
+        if week is not None:
+            return week
         if re.search(r"(지난|저번)\s*달|전월|last month", low):
             return clip(to_ms(prev_month1), to_ms(month1))
         if re.search(r"이번\s*달|금월|this month", low):
             return clip(to_ms(month1), now_ms)
+        if "재작년" in low:
+            return clip(to_ms(year1.replace(year=year1.year - 2)), to_ms(year1.replace(year=year1.year - 1)))
         if re.search(r"작년|지난해|last year", low):
             return clip(to_ms(year1.replace(year=year1.year - 1)), to_ms(year1))
         if re.search(r"올해|금년|this year", low):
@@ -8898,8 +12512,14 @@ class ToolService:
                 h = hour_of(ampm, hour)
                 if h is not None:
                     t = base + h * HOUR
-            tail = low[m.end():m.end() + 6]
-            anchors.append((word, base, t, tail, m.end()))
+            at = m.end()
+            # "오늘 9시 30분부터 지금까지" 의 30분을 버리고 9시부터 읽었다. / Its half hour was dropped.
+            off = phrases.LEARNT_OFF.get()
+            past = None if t is None or unit != "시" else re.match(r"\s*([0-5]?\d)\s*분()(?=\s*(?:부터|에서|[~∼〜–-])\s*(?:지금|현재))", low[at:]) if off else re.match(r"\s*(\d{1,2})\s*분(?!\s*(?:동안|간|전))|\s*(반)(?![가-힣]*\s*(?:동안|간)(?![가-힣]))(?=\s|부터|까지|에)", low[at:])
+            if past and (past[2] or int(past[1]) < 60):
+                t, at = t + (30 if past[2] else int(past[1])) * 60_000, at + past.end()
+            tail = low[at:at + 6]
+            anchors.append((word, base, t, tail, at))
         if anchors:
             if len(anchors) >= 2:
                 a, b = anchors[0], anchors[1]
@@ -8910,18 +12530,34 @@ class ToolService:
             word, base, t, tail, at = anchors[0]
             if t is not None:
                 # "오늘 오후 2시부터 4시 사이": 끝 시각에 날짜 낱말이 없다. 예전에는 2시 ~ 지금이었다.
-                m2 = re.match(r"\s*(?:부터|~|-|에서)\s*" + AMPM + r"\s*(\d{1,2})\s*시", low[at:])
+                long = 0 if off else timeofday.length_from(low[at:])
+                if long:                                    # one to come is _not_come's to say
+                    return (t, min(t + long, now_ms))
+                m2 = re.match(r"\s*(?:부터|~|-|에서)\s*" + AMPM + r"\s*(\d{1,2})\s*시" + ("" if off else r"(?!간)"), low[at:])
                 if m2 is not None:
                     h2 = hour_of(m2.group(1), m2.group(2))
                     if h2 is not None:
                         end = base + h2 * HOUR
-                        if m2.group(1) is None and end <= t:
-                            end += 12 * HOUR
+                        if not off and m2.group(1) in ("오전", "아침", "새벽") and end <= t:
+                            end += 24 * HOUR                                        # "18시부터 오전 9시까지": 앞선 시각이 아니라 다음 날 아침이다 / the next morning, no hour gone by
+                        elif m2.group(1) is None and end <= t:
+                            end += (24 if hour is not None and int(hour) > 12 and int(m2.group(2)) != 12 else 12) * HOUR       # "어제 18시부터 9시까지" 는 다음 날 9시다 / the next morning, not 21:00
                         if end > t:
-                            return (t, min(end, now_ms)) if t < now_ms else None
+                            return (t, min(end, now_ms))        # 아직 오지 않았으면 _not_come 이 거른다 / _not_come sorts out the future
                 if "까지" in tail or "이전" in tail or "전에" in tail:
                     return (base, t)                      # 그 날 0시 ~ 그 시각
+                if asked_shapes.at_hour(low):
+                    if (m := anchor_re.search(low)).group(2) == "밤" and 1 <= int(m.group(3)) <= 5:
+                        # "어제 밤 1시" 는 낮 1시가 아니라 그 밤의 새벽 1시다(어젯밤과 같이). / That night's one in the morning, as "어젯밤 1시" is; not one in the afternoon.
+                        t = base + (24 if base + (24 + int(m.group(3))) * HOUR <= now_ms else 0) * HOUR + int(m.group(3)) * HOUR
+                    # "어제 오후 3시에 esx10 CPU 얼마였어?": 그때부터 지금까지 11시간의 평균이었다(158 12-29). "부터·이후" 가 있으면 이 꼴이 아니다.
+                    # It was the average of the 11 hours since. A sentence with "since" is not of this shape.
+                    return (t, min(t + HOUR, now_ms))
                 return (t, now_ms)                        # 그 시각 ~ 지금
+            # "어제부터"·"어제부터 지금까지": 어제 하루에서 끝나 오늘 것이 말없이 빠졌다(#1170). / The day alone lost today.
+            if (low[:at].rstrip().endswith(word) and timeofday.open_ended(low[at:])      # not "어제 오후부터"
+                    or timeofday.SINCE_YESTERDAY.search(low)):
+                return (base, now_ms)
             # 낱말만: 그 날 0시 ~ 다음 날 0시 (오늘이면 지금까지)
             return (base, min(base + DAY, now_ms))
 
@@ -9010,6 +12646,7 @@ class ToolService:
             defs += got
             if not got or total is None or len(defs) >= total:
                 break
+        self.__dict__["_alertdef_failed"] = self._list_read_failed(out, "알림 정의 목록", "alert definition list")
         if defs and (total is None or len(defs) >= total):
             self.__dict__["_alertdef_cache"] = (_time.time(), defs, total)
         return defs, total
@@ -9049,11 +12686,80 @@ class ToolService:
         low = (request or "").lower()
         return list(dict.fromkeys(en for ko, en in cls._ALERT_WORDS_KO if ko in low))
 
+    # "해결된(cancelled) 경보 목록" 의 "해결된" 은 조치 방법이 아니라 알림의 **상태**다 -- 조치 낱말로 읽혀 기간 요약 + "해결 방법:" 꼬리가 나갔고,
+    # 진행 중 17건이 섞인 507건이 답이 됐다(B, 159 12-22 재실행, 10월 데모 36번 = #1165). 상태 말 + 알림 낱말 꼴만 받고, "방법" 이 같이 있으면 전처럼 조치 질문.
+    # The "해결된" of "해결된(cancelled) 경보 목록" is the alerts' *state*, not a fix request: read as a fix word it produced the period
+    # summary with the fix tail, 507 alerts with 17 still active (B, 159 12-22, #1165). Only the state word + alert word shape; with "방법" it stays a fix ask.
+    # 받는 꼴(#1166 QA 1회차): 상태 말 + (조건 낱말 둘까지) + 알림 낱말, 또는 "알림 중(에) 해결된 것(만)". 그 **뒤**에는 묻는 말·때 말·조사만
+    # 남아야 한다 -- 뒤를 보지 않던 1판은 "해결된 알림 말고 진행 중인 것만"·"해결된 알림이 아닌 것"·"해결된 알림은 제외하고 지난 7일 알림"·
+    # "해결된 알림 포함해서 …" 에 정반대(해소된 것만)로 답했다(F-1). 사이에 낀 조건("해결된 critical 알림"·"해결된 vSAN 알림")과 "알림 중에
+    # 해결된 것만" 은 옛 버그 그대로였다(F-3). 괄호 영어("해결된(cancelled) 경보")는 그대로 받는다.
+    # The shape (QA r1 on #1166): a state word, up to two qualifying words, an alert word -- or "알림 중(에) 해결된 것(만)" -- and *after* it
+    # only asking words, period words and particles. Without the look behind it, "해결된 알림 말고 진행 중인 것만", "해결된 알림이 아닌 것",
+    # "해결된 알림은 제외하고 …" and "해결된 알림 포함해서 …" got the opposite answer (F-1); a condition in between and "알림 중에 해결된 것만"
+    # kept the old bug (F-3).
+    _ALERT_NOUN = r"(?:알림|알람|경보|이벤트|alerts?|alarms?)"
+    _RESOLVED_ONLY = re.compile(
+        r"(?<!미)(?:해결된|해소된|닫힌|종료된|끝난)\s*(?:\([^)]{0,20}\)\s*)?(?P<gap>(?:[a-z0-9가-힣._-]{1,30}\s+){0,2}?)" + _ALERT_NOUN
+        + r"|(?:알림|알람|경보)\s*(?:중에?서?|가운데)\s*(?:해결된|해소된)(?:\s*(?:것|거|건))?"
+        + r"|(?<![a-z-])(?<!not )(?<!non-)(?:resolved|cancell?ed|cleared|closed)\)?\s*(?P<gap2>(?:[a-z0-9._-]{1,30}\s+){0,2}?)" + _ALERT_NOUN, re.I)
+    _RESOLVED_GAP_NOT = re.compile(r"말고|빼고|제외|아닌|아니|포함|진행|활성|active|not|것|거|건|방법|조치")
+    _RESOLVED_TAIL = re.compile(
+        r"목록|리스트|내역|이력|요약|현황|정리|보여\s*(?:줘요?|주세요|줄래)|알려\s*(?:줘요?|주세요|줄래)|해\s*(?:줘요?|주세요)"
+        r"|몇\s*(?:개|건)(?:이야|야|인가요|인지)?|있(?:어요?|나요?|는지|습니까)|뭐\s*(?:가\s*)?있어|좀|전부|모두|다|것|거|건"
+        r"|(?:지난|최근|이번)\s*(?:주|달|한\s*달|\d+\s*(?:일|주일?|시간|개월|달))|어제|오늘|그제|\d+\s*(?:일|주일?|시간|개월|달)|동안|간"
+        r"|\b(?:list|show|me|please|count|how|many|last|past|week|days?|hours?|today|yesterday|this|the|of|in)\b|\d+", re.I)
+    _RESOLVED_LEFT = re.compile(r"[\s?.!,~·:;'\"()\[\]/-]+|[은는이가을를만들에의]")
+
+    # 꼴의 **앞**도 본다(#1166 QA 2회차·Codex): 앞이 잇는 말로 끝나면("진행 중인 알림이랑 해결된 알림", "활성 및 해결된 알림", "열린 알림과
+    # 닫힌 알림", "active or resolved alerts") 두 상태를 다 물은 것이고, 앞에 영어 부정이 있으면("not yet resolved alerts", "exclude resolved
+    # alerts") 반대를 물은 것이다 -- 둘 다 열린 알림을 숨기고 해소된 것만 답했다. "진행 중인 것 말고 해결된 알림" 은 앞이 물리치는 말로 끝나
+    # 전처럼 해소된 것만이다.
+    # The words *before* the shape are read too (QA r2, Codex): ending in a joining word ("… 알림이랑 해결된 알림", "활성 및 해결된 알림",
+    # "active or resolved alerts") both states are asked; with an English negation ("not yet resolved alerts", "exclude resolved alerts")
+    # the opposite is. Both hid the open alerts. "진행 중인 것 말고 해결된 알림" ends in a turning-down word and stays resolved-only.
+    _RESOLVED_HEAD_JOINS = re.compile(r"(?:이랑|랑|과|와|및|하고|그리고|또는|이나|혹은|[,/&+]|\b(?:and|or|plus)\b)\s*$")
+    _RESOLVED_HEAD_NOT = re.compile(r"\b(?:not|no|non|never|exclud\w*|except\w*|without|un)\b|해결\s*안|안\s*$|못\s*$")
+
+    def _resolved_only(self, request: str) -> bool:
+        low = re.sub(r"\s+", " ", (request or "").lower())
+        m = self._RESOLVED_ONLY.search(low)
+        if not m or "방법" in low or "how to" in low:
+            return False
+        head = low[:m.start()]
+        if self._RESOLVED_HEAD_JOINS.search(head.rstrip()) or self._RESOLVED_HEAD_NOT.search(head):
+            return False
+        gap = (m.groupdict().get("gap") or "") + (m.groupdict().get("gap2") or "")
+        if self._RESOLVED_GAP_NOT.search(gap):
+            return False
+        # 꼴 뒤에 남는 말이 있으면(말고·빼고·제외·아닌·포함·진행 중 …) main 그대로다. / Anything left after the shape keeps main's reading.
+        return not self._RESOLVED_LEFT.sub("", self._RESOLVED_TAIL.sub(" ", low[m.end():]))
+
+    # "해결된 알림은 제외하고 지난 7일 알림" -- 기간이 붙으면 해소된 것까지 읽으므로 빼 달라는 것이 그대로 들어 있었다(#1166 뒤, 12-24). 상태 말 + 알림
+    # 낱말 + 끝난 제외 구절만 받는다: "제외하지 말고"·"말고도" 는 반대 뜻이라 이 꼴이 아니다.
+    # With a period the resolved alerts are read as well, so the ones to leave out stayed in. Only state word + alert word + a finished
+    # exclusion: "제외하지 말고" and "말고도" mean the opposite and are not this shape.
+    _RESOLVED_OUT = re.compile(
+        r"(?<![가-힣])(?:해결된|해소된|닫힌|종료된)\s*(?:" + _ALERT_NOUN + r"|것들?|거|건)(?:들)?\s*(?:은|는|을|를)?\s*"
+        r"(?:(?:제외\s*(?:하고|한|해서|해\s*줘|해\s*주세요)?|빼고|빼서|빼\s*줘|빼\s*주세요|뺀|말고)(?![가-힣]))"
+        r"|(?<![a-z])(?:excluding|except|without)\s+(?:the\s+)?(?:resolved|cancell?ed|cleared|closed)(?![a-z])"
+        # "지난 7일 미해결 알림": 진행 중인 것만 물었는데 기간이 붙으면 해소된 것이 섞였다(#1195). / Only the open ones are asked; with a period the resolved came along.
+        r"|(?P<open>(?<![가-힣])(?:미해결|미해소|(?:아직\s*)?(?:해결|해소)\s*(?:안\s*(?:된|됐|되)|되지\s*않은|못\s*한)|아직\s*(?:진행\s*중|열려)(?:인|\s*있는)?|진행\s*중인)\s*(?:" + _ALERT_NOUN + r")(?!\s*(?:말고|빼|제외))"
+        r"|(?<![a-z])(?:unresolved|still\s+(?:open|active))\s+(?:alerts?|alarms?)(?![a-z]))", re.I)
+
+    def _resolved_out(self, request: str) -> bool:
+        low = re.sub(r"\s+", " ", scope.without_kept_in(request))        # folded: long blanks backtrack
+        m = self._RESOLVED_OUT.search(low)
+        # "미해결 알림과 해결된 알림 각각", "미해결 알림 포함 전부": 해소된 것도 물었다. / The resolved ones are asked for too.
+        return bool(m) and (m.group("open") is None or not timeofday.other_words(timeofday.without_periods(low[:m.start()] + " " + low[m.end():])))
+
     def _asks_alert_fix(self, request: str) -> bool:
         """조치·해결·방법 낱말이 있는지. "알림" 낱말은 요구하지 않는다 -- "NTP Servers are not
         reachable 의 조치 방법은?" 이 문서 검색(vCenter)으로 넘어갔다(2026-10-13 캡처). 알림인지는
         _alert_fix_query 가 실제 알림 정의 이름과 맞춰 본다(안 맞으면 None)."""
         low = request.lower()
+        if self._resolved_only(request):
+            return False
         return any(w in low for w in self._FIX_WORDS)
 
     _KB_LINKS = None
@@ -9299,20 +13005,118 @@ class ToolService:
         (re.compile(r"\b(\d{1,2} [A-Z][a-z]{2,8} \d{4})\b"), ("%d %b %Y", "%d %B %Y")),
     )
 
+    # 메시지의 만료 시각(UTC) -- 아래 합치기 판정과 같은 꼴만 읽는다.
+    # The expiry time in the message (UTC) -- the one form the fold below reads too.
+    _LIC_STAMP = re.compile(r"\b([A-Z][a-z]{2} \d{1,2}, \d{4} \d{1,2}:\d{2}:\d{2} [AP]M)")
+    # The same stamp with a full month name or a 24-hour clock: only its date letters were read, so an expiry at
+    # 23:00 UTC (08:00 KST the next day) was a day early and never "already past" (#956, #1079 follow-up 3). Read as
+    # UTC like the 12-hour form the lab showed; the lab has not shown these two forms yet.
+    _LIC_STAMP_ANY = re.compile(r"\b([A-Z][a-z]{2,8}\.? \d{1,2}, \d{4},? \d{1,2}:\d{2}(?::\d{2})?(?: ?[AP]M)?)(?![\d:])")
+    _LIC_STAMP_FMTS = ("%b %d, %Y %I:%M:%S %p", "%B %d, %Y %I:%M:%S %p", "%b %d, %Y %I:%M %p", "%B %d, %Y %I:%M %p",
+                       "%b %d, %Y %H:%M:%S", "%B %d, %Y %H:%M:%S", "%b %d, %Y %H:%M", "%B %d, %Y %H:%M")
+    # Words that say the date after them is the expiry, in the date's own sentence.
+    _LIC_SAID_EXPIRY = re.compile(r"expir|만료|valid\s+(?:until|through|thru)", re.I)
+    # 알림이 난 때를 말하는 날짜: 바로 앞이 raised·generated·checked … (at·on) 나 발생·생성, "notice at" 이거나 바로 뒤가 "에 발생". 만료일
+    # 후보에서 뺀다 -- "Expiration notice raised at Dec 10 … License expires on Dec 20" 의 12-10 을 만료로 읽었다(#956 O-63). 1회차는
+    # 거꾸로 만료 낱말과 날짜 사이의 말을 허용 목록으로 막아 "will expire in 26 days on Jan 17"·"expires on Sun Jan 17" 이 만료일이
+    # 아니게 되고 남은 라이선스가 발생일로 "만료됨" 이 됐다(#1153 QA P2-3). 만료를 말하는 꼴은 끝이 없고 발생을 말하는 꼴은 적다.
+    # A date that says when the alert happened (raised/generated/checked ... right before it, "notice at", or "에 발생" right
+    # after) is no candidate for the expiry: "Expiration notice raised at Dec 10 … expires on Dec 20" read Dec 10 (#956
+    # O-63). Round 1 instead allow-listed the words between the expiry word and the date, which turned "will expire in 26
+    # days on Jan 17" away and called a licence with days left expired by its raise day (#1153 QA P2-3): ways to say an
+    # expiry are open-ended, ways to say a raise time are few.
+    _LIC_RAISED_BEFORE = re.compile(
+        r"(?:(?<![a-z])(?:raised|generated|checked|created|triggered|detected|reported|sent|issued|logged|updated|occurred)"
+        r"(?:\s+(?:at|on))?|(?<![a-z])(?:notice|alert|alarm|warning)\s+(?:at|on)"
+        r"|(?:발생|생성|확인|점검)(?:\s*(?:일시|시각|시간|일))?(?:은|는)?)"
+        r"\s*[:=]?\s*(?:(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*,?\s+)?$", re.I)
+    _LIC_RAISED_AFTER = re.compile(r"[\s\d:]*(?:[AP]M)?\s*에?\s*(?:발생|생성)", re.I)
+
+    # 단 "만료 확인: <날짜>"·"expiry warning on <날짜>" 처럼 확인·점검·warning 바로 앞이 만료 낱말이면 그 날짜는 만료일이다(#1153 재QA N-2).
+    # But with an expiry word right before 확인/점검/warning ("만료 확인: Jan 5", "expiry warning on Jan 5") the date is the
+    # expiry (#1153 re-QA N-2).
+    _LIC_EXPIRY_CHECK = re.compile(
+        r"(?:만료(?:일자|일)?\s*(?:확인|점검)|expir[a-z]*(?:\s+date)?\s+warning\s+on)"
+        r"\s*[:=]?\s*(?:(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*,?\s+)?$", re.I)
+
+    @classmethod
+    def _license_said_expiry(cls, msg: str, at: int) -> bool:
+        return bool(cls._LIC_SAID_EXPIRY.search(re.split(r"[.!?。]\s+", msg[max(0, at - 80):at])[-1]))
+
+    @classmethod
+    def _license_dates(cls, msg: str) -> List[int]:
+        """만료일 후보인 날짜들의 자리(발생 시각은 뺀다). / Where the dates that may be the expiry start, raise times left out."""
+        spans = sorted({m.span(1) for rx, _f in cls._LIC_DAY_FORMS for m in rx.finditer(msg)})
+        return [a for a, b in spans
+                if not cls._LIC_RAISED_AFTER.match(msg[b:b + 40])
+                and (cls._LIC_EXPIRY_CHECK.search(msg[max(0, a - 60):a])
+                     or not cls._LIC_RAISED_BEFORE.search(msg[max(0, a - 60):a]))]
+
+    @classmethod
+    def _license_msg_pos(cls, msg: str):
+        """Where the expiry date starts: the first candidate its own sentence calls the expiry, else the first candidate
+        (main). "Raised at Dec 10, 2026 1:00:00 AM. License … expires on Dec 20, 2026." took the raise day for the
+        expiry and said "만료됨, 5일 지남" of a licence with days left (#956, #1079 follow-up 1). With only a raise time in
+        the message there is none: the expiry cell says "-" rather than the day the alert came."""
+        starts = cls._license_dates(msg)
+        return next((p for p in starts if cls._license_said_expiry(msg, p)), starts[0] if starts else None)
+
+    @classmethod
+    def _license_stamp_at(cls, msg: str, pos):
+        import datetime as _dt
+        if pos is None:
+            return None
+        m = cls._LIC_STAMP_ANY.match(msg, pos)
+        if not m:
+            return None
+        text = re.sub(r"\s+", " ", re.sub(r"(?<=[A-Za-z])\.(?= )|(?<=\d{4}),", "", m.group(1)))
+        text = re.sub(r"(?<=\d)([AP]M)$", r" \1", text)
+        for f in cls._LIC_STAMP_FMTS:
+            try:
+                return _dt.datetime.strptime(text, f).replace(tzinfo=_dt.timezone.utc)
+            except ValueError:
+                continue
+        return None
+
+    @classmethod
+    def _license_msg_at(cls, msg: str, said_as_expiry: bool = True):
+        """The expiry as a time (UTC), when the message's expiry date (`_license_msg_pos`) carries one; else None.
+        `said_as_expiry` asks for the words before it to say so -- for calling it already past; the DAY is moved to
+        KST by that date's time whatever the words ("License valid until Dec 15, 2026 11:00:00 PM" is 12-16 in KST,
+        as main read it -- A's review of #1079)."""
+        pos = cls._license_msg_pos(msg)
+        # ...and only when the words before it, in its own sentence, say it is the expiry: "Raised at Dec 15, 2026 1:00:00 AM. License expires
+        # on Dec 15, 2026." gave the time the alert was raised, and the licence was called expired (#1079 QA P3-3).
+        if pos is None or (said_as_expiry and not cls._license_said_expiry(msg, pos)):
+            return None
+        return cls._license_stamp_at(msg, pos)
+
     @classmethod
     def _license_msg_day(cls, msg: str):
         import datetime as _dt
+        # 시각까지 적힌 메시지는 그 시각이 UTC 다(랩: 메시지 "Dec 15, 2026 11:16:54 AM" = expirationDate 11:16:54 UTC).
+        # 날짜 글자만 떼어 쓰면 KST 로는 다음 날인 만료가 "오늘 만료" 로, 이미 지난 것이 하루 덜 지난 것으로 나간다
+        # (#1074 QA P3-1) -- 남은 일수는 KST 날짜끼리 세므로 날짜도 KST 로 옮긴다. 시각이 없으면 적힌 날짜 그대로.
+        # A message with a time gives it in UTC (lab: the message's 11:16:54 AM is expirationDate's 11:16:54 UTC).
+        # Taking the date letters alone called an expiry that is tomorrow in KST "today" -- days left are counted
+        # between KST dates, so the date is moved to KST too. With no time the written date stands.
+        pos = cls._license_msg_pos(msg)
+        at = cls._license_stamp_at(msg, pos)
+        if at is not None:
+            return at.astimezone(_dt.timezone(_dt.timedelta(hours=9))).date()
         found = []
+        dates = set(cls._license_dates(msg))
         for rx, fmts in cls._LIC_DAY_FORMS:
-            for m in rx.finditer(msg):
+            for m in (x for x in rx.finditer(msg) if x.start(1) in dates):
                 for f in fmts:
                     try:
                         found.append((m.start(), _dt.datetime.strptime(m.group(1), f).date()))
                         break
                     except ValueError:
                         continue
-        # 메시지에 날짜가 둘 이상이면 앞에 나온 것(만료일 문장이 앞, 뒤는 보통 발생 시각)을 쓴다.
-        return min(found)[1] if found else None
+        # The expiry date when it reads; else, as on main, the first date that does (an expiry sentence comes first,
+        # a later one is usually the raise time).
+        return next((d for p, d in found if p == pos), None) or (min(found)[1] if found else None)
 
     def _asks_alert_detail(self, request: str) -> bool:
         low = request.lower()
@@ -9538,11 +13342,16 @@ class ToolService:
                 # 본 기간을 그대로 적는다 -- "어제", "지난 분기" 에도 "지난 7일 0건 … 진행 중인 것도 0건" 이 나갔고,
                 # 지금에서 끝나지 않는 기간은 진행 중인 알림을 읽지 않았는데도 그렇게 말했다(독립 QA #49 H1).
                 kind = words[0].replace('licens', 'license')
+                # "esx08 라이선스 알림" 의 0건에 esx08 이 없어 무엇을 본 0건인지 몰랐다(#1195 T-14, 159). / The zero never said esx08, nor of what it was a zero.
+                said = [name] if name and not self._alert_kind_only(name) else self._alert_name_tokens(request)
+                whole = f" Operations 전체를 본 수이며 '{self._said_names(said)}' 만 따로 거르지 않음(not narrowed to it)." if said else ""
+                if said and self._alerts_without(request, said, every=True):       # "esx09 빼고 라이선스 알림": 빼라는 이름이다 / the name to leave out
+                    whole = f" Operations 전체를 본 수이며 '{self._said_names(said)}' 을(를) 빼지 않음(exclusion not applied)."
                 return {"status": "ok", "ok": True,
                         "reply": _md_safe(f"'{topic}' 관련 알림 {wl} 0건(no {kind} alert in this window)"
                                           + (", 진행 중인 것도 0건." if live else
                                              ". 이 기간이 지금에서 끝나지 않아 지금 진행 중인 알림은 보지 않음"
-                                             "(ongoing alerts not read for a past window).")),
+                                             "(ongoing alerts not read for a past window).") + whole),
                         "used": {"op_id": "alerts/query", "topic": topic}}
         alerts = [a for a in alerts if a["alert"] in names]
         scope_line, scope, tname = await self._alert_scope(request, name, names)
@@ -9918,10 +13727,19 @@ class ToolService:
         # 에디션 조회가 실패하면 칸이 말없이 비었다(QA #49 L2) -- 실패라고 적는다.
         ed_failed = self._alert_read_failed(ed) is not None
 
-        def left(day):
+        def left(day, at=None):
             # 남은 일수는 KST 날짜끼리 -- 줄마다 다른 셈(ms 내림, 호스트 시간대)이라 같은 만료일이 0일/1일로 갈렸다.
             # 지난 것을 "0일 남음" 으로 쓰지 않는다(QA: 만료된 라이선스가 오늘 만료처럼 읽혔다).
             n = (day - today).days
+            if n == 0:
+                # The day itself: "0일 남음" read as nothing left to do and as a rounding of some hours; the operator
+                # needs "today" (seen 2026-12-15, the day the lab's evaluation licences ran out).
+                # Once the time itself has passed it HAS expired -- "오늘 만료" until midnight read as still to come
+                # (A's review of #1074, P3; the lab's ran out at 20:16 KST). Only where a time is known: a bare date
+                # says the day and no more.
+                if at is not None and at <= _dt.datetime.now(kst):
+                    return f"{day:%Y-%m-%d} (오늘 만료됨, expired today)"
+                return f"{day:%Y-%m-%d} (오늘 만료, expires today)"
             return (f"{day:%Y-%m-%d} (만료됨, expired {-n}일 지남)" if n < 0
                     else f"{day:%Y-%m-%d} ({n}일 남음, days left)")
         exp_ms = data.get("expirationDate")
@@ -9950,7 +13768,8 @@ class ToolService:
         if info_empty:
             cell = "라이선스 정보 없음(빈 응답, empty licensing/info)" + (" · " + cell if cell else "")
         rows = [{"대상(Object)": "VCF Operations (이 인스턴스, this instance)", "라이선스(License)": cell or "-",
-                 "만료(Expires)": left(ops_day) if ops_day else "-", "출처(Source)": "Operations product licensing"}]
+                 "만료(Expires)": left(ops_day, _dt.datetime.fromtimestamp(exp_ms / 1000, kst)) if ops_day else "-",
+                 "출처(Source)": "Operations product licensing"}]
         # 진행 중인 라이선스 만료 알림 -- 이벤트 메시지에 만료일이 있다(_alert_detail_query 와 같은 증상 읽기).
         alerts_note, n_alerts = "", 0
         # Operations 자신의 라이선스 알림으로 첫 줄에 합친 알림의 대상 -- 머리는 "알림 2건의 대상" 인데 표에는 알림 줄이
@@ -9986,6 +13805,8 @@ class ToolService:
                     rg = await self.invoke_api("getResources", query={"resourceId": rids[:200]}, limit=200, budget=500000)
                     rname = {(r.get("id") or r.get("identifier")): str(r.get("name") or "") for r in _as_records(rg.get("data"))}
                 grouped = {}
+                times = {}
+                timeless = set()
                 for s in syms:
                     # 자르지 않는다 -- 잘린 키 조각은 키 모양이 아니라 가림을 빠져나간다(QA #49 확인, 알림 상세와 같은 이유).
                     raw = self._plain(s.get("message"), 1_000_000)
@@ -10038,10 +13859,20 @@ class ToolService:
                     # 키·유형·제품이 다 없으면 같은 것인지 알 수 없어 묶지 않는다(독립 QA #49 M2).
                     gkey = (lic, raw_key, day) if (lic != "-" or raw_key) else (lic, f"unknown-{len(grouped)}", day)
                     grouped.setdefault(gkey, []).append(obj)
-                for (lic, _key, day), objs in grouped.items():
+                    # The group's time: one line stands for several nodes' messages, so "already past" is said only
+                    # when every one that gave a time is past -- the latest.
+                    # One with no time in the group and the group's time is not known: a date-only NSX alarm folded
+                    # with a timed one was called expired by the other's time (#1079 QA P3-2).
+                    at = self._license_msg_at(msg)
+                    if at is None:
+                        timeless.add(gkey)
+                    else:
+                        times[gkey] = max(times.get(gkey, at), at)
+                for gkey, objs in grouped.items():
+                    lic, _key, day = gkey
                     objs = sorted(set(objs))
                     rows.append({"대상(Object)": objs[0] + (f" 외 {len(objs) - 1}(+{len(objs) - 1})" if len(objs) > 1 else ""),
-                                 "라이선스(License)": lic, "만료(Expires)": left(day) if day else "-",
+                                 "라이선스(License)": lic, "만료(Expires)": left(day, None if gkey in timeless else times.get(gkey)) if day else "-",
                                  "출처(Source)": "Operations 알림(alert) 메시지"})
         # Operations 줄은 빈 응답이면 건수에 넣지 않는다(위 info_empty).
         skip = 1 if info_empty else 0
@@ -10211,6 +14042,9 @@ class ToolService:
                 f"getAlertDefinitions paging stopped at {len(defs)} of {total}.",
                 f"Operations 알림 정의 {total}개 중 {len(defs)}개만 받음 -- 개수를 확정할 수 없습니다.")
         if not defs:
+            failed = self.__dict__.get("_alertdef_failed")
+            if failed is not None:
+                return failed
             return self._cannot_answer("getAlertDefinitions returned no rows.",
                                        "Operations 알림 정의(Alert definitions) 조회 결과: 0건.")
         topics = self._alert_name_filter(request)
@@ -10531,6 +14365,9 @@ class ToolService:
 
     # 같은 문구가 세 목록(단계별·oldest·기간)에 있었다 -- 한 곳. / One copy for the three alert lists.
     _NAMES_FAILED_NOTE = " 대상 이름 조회 실패(객체 이름 미표시 -- not read, not absent)."
+    # vSAN 알림 요약에서 종류 조회만 실패했을 때의 머리말(R977 P2-1) -- 이름 조회도 실패하면 이 머리말에 합친다(R977 P3).
+    # The lead when only the kind lookup failed in the vSAN alert summary (R977 P2-1); a failed name lookup merges into it (R977 P3).
+    _KIND_LEAD = "객체 종류 조회 실패(object kind lookup failed) -- vSAN 객체로 거르지 못해 전체 알림(all objects, unfiltered): "
 
     # 조치 칩을 정하려고 알림 답이 기다리는 시간과, 정의를 못 읽은 뒤 다시 읽지 않는 시간(초).
     # How long an alert answer waits for the definitions, and how long a failed read is not retried (seconds).
@@ -10647,7 +14484,7 @@ class ToolService:
         return text[:limit - 1].rstrip() + "…"
 
     def _oldest_alert_list(self, rows, want: int, cap: int, alert_op, names_failed: bool = False,
-                           crit=None, read: Optional[int] = None) -> Dict[str, Any]:
+                           crit=None, read: Optional[int] = None, remark: Tuple[str, ...] = ()) -> Dict[str, Any]:
         """진행 중 알림을 오래 열린 순으로(시작 오름차순) N건, 열린 기간 열과 함께.
         The ACTIVE alerts oldest first (start ascending), N of them, with how long each has been open."""
         import datetime as _dt
@@ -10672,23 +14509,29 @@ class ToolService:
         unread = self._NAMES_FAILED_NOTE if names_failed else ""
         used = {"op_id": alert_op.op_id, "method": "POST", "path": alert_op.full_path, "order": "oldest first"}
 
-        def render(k):
+        def render(k, rm=""):
             head = (f"알림(Alerts) 진행 중(ACTIVE) {self._page_bounded(total, read)} 중 가장 오래 열린 {k}건(oldest first) -- "
                     + (f"심각도 {'/'.join(crit)} 만(severity filter), " if crit else "심각도 단계와 무관하게 ")
-                    + "시작(Start) 오름차순." + unread)
+                    + "시작(Start) 오름차순." + rm + unread)
             if k < total:
                 head += " " + paging.rest_note(k, total)
             return {"status": "ok", "ok": True, "reply": self._reply_with_table(head, ordered[:k]), "used": used}
-        k = max(1, min(want, total))
-        result = render(k)
-        while wire_len(result) > cap and k > 1:
-            k -= 1
-            result = render(k)
+        result, k = self._fit_rows_with_remark(render, max(1, min(want, total)), cap, remark)
         paging.remember("알림(Alerts)", ordered, k, self.config.paging, caveat=unread)
         return result
 
+    def _active_period_note(self, alert_body) -> str:
+        """진행 중 목록에 기간이 함께 걸렸을 때(기간 + "해소된 것 빼고", _resolved_out)만 그 기간을 말한다.
+        The period, when an active-only list has one: only a period asked with the resolved alerts left out does."""
+        rng = alert_body.get("startTimeRange")
+        return "" if not rng else (f" 기간(period) {self._kst(rng['startTime'])} ~ {self._kst(rng['endTime'])}"
+                                   " (startTime 기준, 해소된 알림 제외 -- resolved excluded)."
+                                   + (" 읽은 1,000건 안에서만 거른 수라 더 있을 수 있습니다(page full, more may exist)." if alert_body.get("cut") else ""))
+
     def _tiered_alert_list(self, request: str, rows, want: int, cap: int, alert_body, alert_op,
-                           names_failed: bool = False) -> Dict[str, Any]:
+                           names_failed: bool = False, remark: Tuple[str, ...] = ()) -> Dict[str, Any]:
+        # remark: 첫 줄에 붙일 "거르지 않은 조건" 문장의 긴 꼴·짧은 꼴(#956 O-62, _fit_rows_with_remark).
+        # remark: the long and short forms of the "filter not applied" sentence (#956 O-62, see _fit_rows_with_remark).
         """진행 중 알림 목록을 단계별로: 가장 높은 단계(또는 문장이 부른 단계)만 표, 아래 단계는 개수 줄, 다음 단계는
         "나머지 보여줘". / The ACTIVE list by level: the highest (or named) level as a table, the rest as counts."""
         ordered, tiers = alert_tiers.arrange(rows, lambda r: r.get("심각도(Criticality)"),
@@ -10704,7 +14547,8 @@ class ToolService:
                     + (f"알림은 {self._PAGE_NONE}에 없습니다" if full else "0건입니다")
                     + f" -- {alert_tiers.counts(tiers)}." + (" 심각도 "
                     f"{'/'.join(alert_body.get('alertCriticality') or [])} 만(severity filter)."
-                    if alert_body.get("alertCriticality") else ""))
+                    if alert_body.get("alertCriticality") else "") + self._active_period_note(alert_body)
+                    + (remark[0] if remark else ""))
             return {"status": "ok", "ok": True, "reply": head,
                     # 요약 길의 같은 안내와 한 벌이다(#658 O-24) -- 한국어. / The twin of the summary path's note, in Korean.
                     "note": ((f"{said} 단계의 진행 중(ACTIVE) 알림은 읽은 1,000건 안에 없습니다(전체는 확인 못 함). " if full else
@@ -10718,6 +14562,7 @@ class ToolService:
         total = len(ordered)
         crit = alert_body.get("alertCriticality")
         scope = (f" 심각도 {'/'.join(crit)} 만(severity filter)." if crit else "")
+        scope += self._active_period_note(alert_body)
         used = {"op_id": alert_op.op_id, "method": "POST", "path": alert_op.full_path}
         shown_rows = ordered[start:start + n]
         above = alert_tiers.above_line(tiers, k_first)
@@ -10725,10 +14570,10 @@ class ToolService:
         # The same sentence on every page, not just the first (QA 2026-11-03): it is about the rows.
         unread = self._NAMES_FAILED_NOTE if names_failed else ""
 
-        def render(k):
+        def render(k, rm=""):
             head = (f"알림(Alerts) 진행 중(ACTIVE) {self._page_bounded(total)} -- {alert_tiers.counts(tiers)}."
                     + f" {'/'.join(names)} {n}건 중 {k}건 표시(showing {k} of {n})." + scope
-                    + unread
+                    + rm + unread
                     + (f" {above}" if above else ""))
             if k < n:
                 head += " " + paging.rest_note(k, n)
@@ -10736,11 +14581,7 @@ class ToolService:
                 below = alert_tiers.below_line(tiers, k_last + 1)
                 head += (" " + below) if below else ""
             return {"status": "ok", "ok": True, "reply": self._reply_with_table(head, shown_rows[:k]), "used": used}
-        k = min(want, n)
-        result = render(k)
-        while wire_len(result) > cap and k > 1:
-            k -= 1
-            result = render(k)
+        result, k = self._fit_rows_with_remark(render, min(want, n), cap, remark)
         # 부른 단계만 맡긴다 -- 부르지 않은 위 단계는 이어 보지 않는다. / Only from the named level on is paged.
         paging.remember("알림(Alerts)", ordered[start:], k, self.config.paging, tiers=tiers[k_first:],
                         caveat=unread)
@@ -10768,11 +14609,30 @@ class ToolService:
         target counts of `_alert_summary`; the tiered list's "진행 중(ACTIVE) 1000건" read as an exact count (#767 O-51)."""
         return f"{n}건 이상(읽은 1,000건 기준)" if (n if read is None else read) >= self._ALERT_PAGE else f"{n}건"
 
+    @staticmethod
+    def _fit_rows_with_remark(render, k: int, cap: int, remark: Tuple[str, ...] = ()):
+        """(답, 보인 행 수): render(k, 안내) 를 상한에 맞춘다 -- 안내의 긴 꼴부터, 행을 1까지 줄여도 넘으면 짧은 꼴로(#956 O-62).
+        긴 꼴은 600자 상한에서 행 하나만 남은 답을 넘겼다. 어느 꼴도 맞지 않으면 안내 없이(그 앞의 답 그대로 -- _fit_vsan_note 와 같은 규칙).
+        (answer, rows shown): render(k, remark) fitted to the cap, the remark's long form first, the short one when even a
+        single row overflows (#956 O-62: the long form pushed a one-row answer past a 600 cap). With no form fitting, the
+        answer goes without it (the answer as it was before -- the rule of _fit_vsan_note)."""
+        forms = tuple(remark) + ("",) if remark else ("",)
+        for rm in forms:
+            kk = k
+            result = render(kk, rm)
+            while wire_len(result) > cap and kk > 1:
+                kk -= 1
+                result = render(kk, rm)
+            if wire_len(result) <= cap:
+                break
+        return result, kk
+
     @_offers("alert_summary")
     async def _alert_summary(self, request: str, alert_op, body, budget, name: str = "",
                              fix: bool = False, lead: str = "", kind: Optional[str] = None,
                              maybe: Optional[List[str]] = None, unknown: Optional[List[str]] = None,
-                             fix_chips: bool = False, vsan_obj: Optional[Dict[str, Any]] = None):
+                             fix_chips: bool = False, vsan_obj: Optional[Dict[str, Any]] = None,
+                             pick: Optional[asked_shapes.Pick] = None, top: int = 0):
         """기간 알림을 진행/해소·심각도·조치 상태로 세고, 알림 이름별 표로.
 
         maybe: 대상의 알림 이름에 들어 있으면 이름 조건이 되는 낱말(없을 때는 아래 "이름 옆 낱말" 주석의 순서대로). unknown: 같되, 어느 알림 이름에도 없으면 "객체 0개"
@@ -10788,6 +14648,9 @@ class ToolService:
         applied to it (QA 619-1). With one or more, a sentence joins the first line and vsan_obj["said"] is set (the
         chip is _alert_scoped's). Table, counts and `used` stay the target's own.
 
+        pick: 한 종류를 뺀 알림이나 NSX 의 알림만(asked_shapes.alert_pick). top: 대상별 표의 앞 N 줄.
+        pick: the alerts without one kind, or NSX's only. top: the first N rows of the per-object table.
+
         name: 대상 이름(일부). "esx08 GPU 온도 알림" 에서 모델이 name 을 따로 넘기면 알림 경로를
         타지 않고 현재 온도 값이 나갔다(2026-10-12) -- 대상 이름으로도 거른다."""
         out = await self.invoke_api(alert_op.op_id, query={"pageSize": 1000}, body=body,
@@ -10797,6 +14660,15 @@ class ToolService:
             return failed
         alerts = [a for a in _as_records(out.get("data")) if isinstance(a, dict)]
         every = alerts
+        # 해소된 것만 물었으면 진행 중은 뺀다(#1165). 기간은 시작 시각 기준이라 그 전에 시작해 기간 안에 해소된 것은 들지 않으며 첫 줄에 그렇게 적는다.
+        # Resolved only (#1165): active alerts are dropped. The period is by start time, so an alert that started earlier and cleared
+        # inside the period is not counted, and the first line says so.
+        resolved_only = self._resolved_only(request)
+        left_out = self._resolved_out(request)
+        if resolved_only:
+            alerts = [a for a in alerts if a.get("status") != "ACTIVE"]
+        elif left_out:
+            alerts = [a for a in alerts if a.get("status") == "ACTIVE"]
         # 주제 낱말은 대상 이름을 지운 문장에서 찾는다 -- "rtx-gpu01 알림 있어?" 의 gpu, "nas-capacity01" 의 capacity 가 알림
         # 이름 조건이 되어 "'gpu' 포함된 알람 0건" 이 나갔다(관리자 QA #447 F4). 이름 옆에 따로 쓴 낱말("esx08 GPU 알림")은 남는다.
         # Topic words come from the sentence without the target names: gpu in "rtx-gpu01" and capacity in
@@ -10822,7 +14694,18 @@ class ToolService:
         if no_object and not lead:
             lead = (f"'{self._said_names(no_object)}' 이름의 객체 0개(no such object in Operations) -- 이름으로 거르지 않고 "
                     f"전체 알림(all objects): ")
+        # "해소된 알림만" 은 없는 이름 머리말 **뒤**에 붙인다 -- 먼저 넣었더니 위 조건(not lead)이 꺼져 "esx99 해결된 알림" 이 그 이름의 답처럼
+        # 보였다(#1166 QA 1회차 F-2). / After the no-such-object lead: set first, it switched that lead off (QA r1 F-2).
+        if resolved_only:
+            lead = lead + "해소된(resolved) 알림만, 시작 시각 기준(by start time): "
         topic = "+".join(n[0] for n in topics)
+        # 이름 없는 문장의 CPU·메모리 조건(#943 8번)과 vSAN 객체 조건(#943 3번) -- _alert_resource_topic·_ALERT_VSAN 주석.
+        # The nameless sentence's CPU/memory filter (#943 item 8) and vSAN-object filter (item 3); see the comments there.
+        named = any(x for x in (name if isinstance(name, (list, tuple)) else [name]))
+        resource = () if named else self._alert_resource_topic(topic_text)
+        if resource:
+            topics = topics + (resource,)
+            topic = "+".join(x for x in (topic, "' 또는 '".join(resource)) if x)
         if topics:
             alerts = [a for a in alerts if all(any(s in str(a.get("alert") or "").lower() for s in grp)
                                                for grp in topics)]
@@ -10868,7 +14751,7 @@ class ToolService:
             # 호스트 부분(첫 라벨)으로 찾는다. / An FQDN `name` (esx08.rainbow.lab) is not inside esx08-datastore-… as a
             # whole and gave 0: match by the host label.
             if kind:
-                labels = [n.lower().split(".")[0] for n in names]
+                labels = [first_label(n) for n in names]
                 alerts = [a for a in alerts
                           if any(lab and lab in rname.get(a.get("resourceId"), "").lower() for lab in labels)]
             else:
@@ -10966,7 +14849,7 @@ class ToolService:
         crit_read = body.get("alertCriticality")
         kind_ko = {"Datastore": "데이터스토어", "HostSystem": "호스트", "VirtualMachine": "VM",
                    "ClusterComputeResource": "클러스터"}.get(kind or "", "")
-        whose = (f"이름에 '{'·'.join(dict.fromkeys(n.lower().split('.')[0] for n in names))}' 포함된 {kind_ko}"
+        whose = (f"이름에 '{'·'.join(dict.fromkeys(first_label(n) for n in names))}' 포함된 {kind_ko}"
                  if kind and kind_ko else f"'{name}'")
         if unused:
             # "지금 읽은" 이 무엇인지(기간·심각도·진행 중)를 같이 적는다 -- 읽지 않은 알림까지 단정하지 않는다.
@@ -10997,7 +14880,7 @@ class ToolService:
         # The body's conditions (active, period, severity) are already in the list read.
         theirs = []
         if vsan_obj and vsan_obj.get("ids"):
-            theirs = [a for a in every if a.get("resourceId") in vsan_obj["ids"]]
+            theirs = [a for a in every if a.get("resourceId") in vsan_obj["ids"] and (not left_out or a.get("status") == "ACTIVE")]
             # 안내가 센 알림의 이름: _alert_scoped 가 확인 칩(#384)을 고를 때 쓴다. / The names behind the remark's count,
             # for _alert_scoped to pick the check chip from.
             vsan_obj["alerts"] = [a.get("alert") for a in theirs]
@@ -11015,6 +14898,34 @@ class ToolService:
             before = len(alerts)
             alerts = [a for a in alerts if kinds.get(a.get("resourceId")) in wanted]
             other = before - len(alerts)
+        vsan_only = not named and not kind and self._alert_vsan_asked(topic_text)
+        if vsan_only and alerts:
+            rids = sorted({a.get("resourceId") for a in alerts if a.get("resourceId")})
+            got = await self.invoke_api("getResources", query={"resourceId": rids[:500]}, limit=500, budget=500000)
+            if self._alert_read_failed(got) is not None:
+                # 알림은 읽었고 못 읽은 것은 객체 종류다 -- 알림 조회 실패라고 답했다(R977 P2-1). 거르지 않은 목록에 그렇다고 적는다.
+                # The alerts were read; the object kinds were not. It was answered as an alert-read failure (R977 P2-1):
+                # the unfiltered list goes out saying so.
+                vsan_only = False
+                lead = self._KIND_LEAD + lead
+            else:
+                kinds = {(r.get("id") or r.get("identifier")): r.get("kind") for r in _as_records(got.get("data"))}
+                before = len(alerts)
+                alerts = [a for a in alerts if self._is_vsan_kind(kinds.get(a.get("resourceId")))
+                          or "vsan" in str(a.get("alert") or "").lower()]
+                other = before - len(alerts)
+        picked_label = ""
+        if pick is not None:
+            why = ""
+            kinds_out = ", ".join(k for k in pick.without if k != "NSX")
+            kinds_out = f"({kinds_out})" if kinds_out else ""
+            if alerts:
+                alerts, other, why = await asked_answers.picked(self, alerts, pick)
+            if why:
+                lead = "객체 종류 조회 실패(object kind lookup failed) -- 거르지 못한 전체 알림(all objects, unfiltered): " + lead
+                pick = None
+            else:
+                picked_label = f"{pick.label}{kinds_out} 외 객체" if pick.without else "NSX 객체이거나 이름에 NSX 가 든"
         kind_word = kind_ko
         # 이름 있는 알림 답("esx08 호스트 알림 현황")의 머리줄에는 종류가 없었다 -- 이름이 있으면 종류를 읽지 않는다(위 `kind = kind
         # or …`). 문장이 종류를 말했고, 이름으로 거른 뒤 남은 알림의 객체가 모두 그 종류일 때만 대상 앞에 적는다(#767 O-44; "대상(object) '<이름>' 알람 N건" 꼴은 그대로 둔다 -- 시험과 읽는 쪽이 그 꼴을 본다):
@@ -11033,7 +14944,7 @@ class ToolService:
             if label and all(rkind.get(a.get("resourceId")) == said_kind for a in alerts):
                 head_kind = f"{label}({said_kind}) "
         # 이름 + 종류는 호스트 부분(첫 라벨)으로 걸렀으므로 첫 줄에도 그것을 적는다 / name + kind filtered by the host label
-        held = "·".join(dict.fromkeys(n.lower().split(".")[0] for n in names)) if kind else name
+        held = "·".join(dict.fromkeys(first_label(n) for n in names)) if kind else name
         rng = body.get("startTimeRange")
         period = (f"{self._kst(rng['startTime'])[:16]} ~ {self._kst(rng['endTime'])[:16]} KST"
                   if rng else "현재 진행 중")
@@ -11053,7 +14964,8 @@ class ToolService:
             # 이름에 esx08 이 든 VM 이다(관리자 QA #447 F5). / Name + kind filtered by a substring of the name: "esx08 의 VM"
             # reads as the VMs running on that host, but it is the VMs whose name holds esx08 (admin QA on #447 F5).
             target = (f"이름에 '{held}' 포함된 {kind_word}({kind})" if name and kind and kind_word else
-                      name or (f"{kind_word}({kind}) 객체" if kind else ""))
+                      name or (f"{kind_word}({kind}) 객체" if kind else self._VSAN_TARGET if vsan_only
+                               else picked_label if picked_label and pick.without else "NSX 객체·NSX 이름" if picked_label else ""))
             # korean: 상태 색 답(fix_chips)은 문장을 넘기지 않는다 -- 빈 문장을 "한국어 아님" 으로 읽어 0건인 "왜 RED 야?" 답에
             # 칩이 하나도 없었다(612-R3-5). #447 뒤로는 이름이 정확히 맞는 객체만 세어 컴퓨트 클러스터의 0건이 흔하다.
             # korean: the colour answer (fix_chips) passes no sentence, and the empty one read as "not Korean", so a zero
@@ -11061,7 +14973,7 @@ class ToolService:
             # cluster with zero alerts is the common case.
             zero = await self._alert_summary_zero(alert_op, body, period, topic, target=target, asked=request,
                                                   korean=True if fix_chips and not request else None)
-            if kind and other and isinstance(zero.get("reply"), str):
+            if (kind or vsan_only or pick is not None) and other and isinstance(zero.get("reply"), str):
                 # 종류로 걸러 0건이면 걸러낸 수를 첫 줄에 -- 빈손을 "없음" 으로 읽지 않게.
                 zero["reply"] = zero["reply"].replace(" 0건입니다.", f" 0건입니다(다른 종류 객체의 알림 {other}건은 제외, "
                                                       f"excluded {other} on other object types).", 1)
@@ -11077,6 +14989,11 @@ class ToolService:
                 zero["reply"] = zero["reply"].replace(" 0건입니다.", f" 0건입니다({beside}).", 1)
             # 머리말(객체 0개·확인 실패)은 0건 답에도 -- 전체가 0건이면 머리말 없이 "0건" 만 나갔다.
             # The lead (no such object / lookup failed) goes on the zero answer too; with no alerts at all it was dropped.
+            if left_out and body.get("startTimeRange"):
+                # "알람 0건입니다" 만으로는 그 기간에 알림이 없었다고 읽힌다 -- 뺀 것이 있으면 수까지(#1202 QA).
+                # A bare zero reads as a quiet period; what was left out is said, with its number when nothing else filtered.
+                cleared = 0 if names or topics or kind else sum(1 for a in every if a.get("status") != "ACTIVE")
+                lead += "해소된 알림 제외(resolved excluded" + (f", {cleared}건 뺌" if cleared else "") + "): "
             if lead and isinstance(zero.get("reply"), str) and not zero["reply"].startswith(lead):
                 zero["reply"] = lead + zero["reply"]
             if no_object and isinstance(zero, dict):
@@ -11150,11 +15067,13 @@ class ToolService:
         # 대상 이름: 한 번에 id 로 조회.
         ids = sorted({r for g in groups.values() for r in g["res"]})
         names = {}
+        names_failed = False
         if ids:
             got = await self.invoke_api("getResources", query={"resourceId": ids[:500]},
                                         limit=500, budget=500000)
             names = {(r.get("id") or r.get("identifier")): r.get("name")
                      for r in _as_records(got.get("data"))}
+            names_failed = self._alert_read_failed(got) is not None
 
         def who(res):
             nm = sorted(str(names.get(r, r[:8])) for r in res)
@@ -11189,6 +15108,9 @@ class ToolService:
                      "알림 종류 수(Kinds)": len(b["names"]),
                      "가장 많은 알림(Top)": self._alert_label(max(b["names"], key=b["names"].get))}
                     for rid, b in sorted(by_obj.items(), key=lambda kv: -kv[1]["n"])]
+            if top and len(rows) > top:
+                lead += f"알림이 많은 순 상위 {top}개(대상 {len(rows)}개 중): "
+                rows = rows[:top]
         elif group == "crit":
             by_crit = {}
             for a in alerts:
@@ -11270,6 +15192,27 @@ class ToolService:
                 r["KB"] = f"KB {kb[0]}" + (f" +{len(kb) - 1}" if len(kb) > 1 else "") if kb else "-"
                 del r["대상(Object)"]
 
+        if names_failed and any("대상(Object)" in r for r in rows):
+            # 이름을 못 읽으면 대상 칸은 id 앞 8자다 -- 말없이 내면 객체 이름처럼 읽힌다(R977 P3). 앞서 실패를 말한 머리말
+            # (종류 조회 실패, 문장 속 이름 확인 실패 -- 모두 같은 getResources)이 있으면 그 머리말 안에 적는다: 머리말 둘이
+            # 이어지면 첫 줄이 실패 안내로만 길어지고, smoke 시험이 보는 "'esx08' 이름 확인 실패" 가 첫머리에서 밀린다.
+            # Without names the object column holds the first 8 characters of the id, which read as names when
+            # nothing says so (R977 P3). A lead that already reports a failure (kind lookup, a sentence name's
+            # lookup -- the same getResources) takes the remark inside it: two leads in a row only lengthen the
+            # first line with failure notes and push "'esx08' 이름 확인 실패" off its start.
+            unfiltered = "(all objects, unfiltered): "
+            if unfiltered in lead:
+                if lead.startswith(self._KIND_LEAD):
+                    lead = lead.replace("객체 종류 조회 실패(object kind lookup failed)",
+                                        "객체 종류·이름 조회 실패(object kind/name lookup failed)", 1)
+                lead = lead.replace(unfiltered, "(all objects, unfiltered), 대상은 id 앞 8자(ids shown): ", 1)
+            else:
+                # 호출 쪽의 머리말 뒤에 붙인다 -- 상태 색 이유·종류 인자 경로는 답이 그 머리말로 시작하지 않으면 한 번 더 붙여서
+                # 앞에 두면 머리말이 두 번 나갔다(R984 P2-1: "esx08 이 왜 노란색이야?", 상한 1,000 도 넘음).
+                # After the caller's lead: the colour-reason and kind-argument paths add their lead again when the
+                # answer does not start with it, so placed in front the lead went out twice (R984 P2-1, over a 1,000 cap).
+                lead = lead + "객체 이름 조회 실패(name lookup failed) -- 대상은 id 앞 8자(ids shown): "
+
         used = {"op_id": alert_op.op_id, "groups": len(rows)}
         if no_object:
             # 첫 줄과 같이 자른다(_said_names): `used` 도 나가는 글이라 여기의 1,211자만으로 상한 1,000 을 넘었다(#767 O-39).
@@ -11297,11 +15240,15 @@ class ToolService:
         # 대상은 첫 줄에 -- 표가 잘리면 "어느 객체의 알람인지" 가 사라진다(QA 2026-10-15).
         short = (lead + f"{when}"
                  + (f"이름에 '{held}' 포함된 {kind_word}({kind}) 객체의 " if name and kind and kind_word else
-                    (f"{head_kind}대상(object) '{name}' " if name else "") + (f"{kind_word}({kind}) 객체의 " if kind else ""))
+                    (f"{head_kind}대상(object) '{name}' " if name else "") + (f"{kind_word}({kind}) 객체의 " if kind else "")
+                    + (f"{self._VSAN_TARGET}의 " if vsan_only else "")
+                    + (f"{picked_label}의 " if picked_label and pick.without else f"{picked_label} " if picked_label else ""))
                  + (f"알람 이름에 '{topic}' 포함된 " if topic else "")
                  # Totals on the first line: once the table is cut to fit, its Active column no longer adds up
                  # to the whole and "진행 중 몇 건?" had no answer (admin QA on #16, 2026-10-20).
-                 + f"알람 {len(alerts)}건(진행 중 {active}건, 해소 {len(alerts) - active}건)이 있습니다.")
+                 + (f"알람 {len(alerts)}건(진행 중 {active}건, 해소된 알림 제외 -- resolved excluded)이 있습니다."
+                    if left_out else
+                    f"알람 {len(alerts)}건(진행 중 {active}건, 해소 {len(alerts) - active}건)이 있습니다."))
         if len(every) >= self._ALERT_PAGE:
             # 가득 찬 쪽에서 센 수는 하한이다(리뷰 R806-3) -- 건수 꼴("알람 N건(진행 중 …")은 그대로 두고(게이트웨이가 그 꼴을
             # 읽는다) 뒷말만 바꾼다. / A count off a full page is a lower bound (review R806-3): the "알람 N건(진행 중 …"
@@ -11345,6 +15292,9 @@ class ToolService:
                 short += f" {'/'.join(t_names)} 단계 {t_n}건을 표시합니다(showing level)."
         if len(every) >= self._ALERT_PAGE:
             short += f" {self._PAGE_MORE}."
+
+        if pick is not None:
+            short += f" {f'{pick.label} 알림' if pick.without else '그 밖의 알림'} {other}건은 뺐습니다(excluded)."
 
         n_all = t_n if tiered else len(rows)
         # vSAN 객체 안내는 대상의 결론 문장 바로 뒤, 잘림·아래 단계 안내보다 앞 -- render 가 재는 첫 줄 안에 있어 길면 표 행이 준다.
@@ -11505,7 +15455,9 @@ class ToolService:
     _ALERT_GROUPS = (("object", re.compile(r"(?:대상|객체|호스트|vm|가상\s*머신|클러스터|데이터\s*스토어)\s*별|"
                                            r"가장\s*(?:많이|자주)\s*(?:발생|걸린|뜬|난)\S*\s*"
                                            r"(?:대상|객체|호스트|vm|가상\s*머신|클러스터|데이터\s*스토어)|by\s*object")),
-                     ("crit", re.compile(r"심각도\s*별|등급\s*별|severity|criticality|by\s*level")),
+                     # "심각도 종류별 알림 몇 개야" 가 아래 name 꼴의 "종류별" 에 걸려 알림 이름별로 나갔다(#943 9번).
+                     # "심각도 종류별" matched the name shape's "종류별" below and grouped by alert name (#943 item 9).
+                     ("crit", re.compile(r"심각도\s*(?:종류|단계|등급)?\s*별|등급\s*별|severity|criticality|by\s*level")),
                      ("name", re.compile(r"종류\s*별|종류는|이름\s*별|가장\s*(?:자주|많이)|자주\s*(?:발생|뜨|나)|빈도|"
                                          r"most\s*(?:frequent|common)|top\s*alerts?")))
     # 알림이 걸린 객체의 종류. 질문이 종류를 말하면 그 종류 객체의 알림만.
@@ -11518,6 +15470,136 @@ class ToolService:
     # NSX·vSAN·Supervisor 객체는 다른 어댑터의 다른 종류에 알림이 걸린다 -- 종류로 거르면 있는 알림이 0건이 됐다
     # ("NSX 호스트 전송 노드 알림", "vSAN 클러스터 경보", QA 7c5bad6 H4). 그런 말이 있으면 종류로 거르지 않는다.
     _ALERT_KIND_OFF = re.compile(r"nsx|vsan|edge|엣지|전송\s*노드|transport|supervisor|슈퍼바이저|vks|쿠버네티스|kubernetes")
+
+    # 이름 없는 "CPU 알림"·"메모리 부족 알림 있어?"·"CPU, 메모리 알림 있어?" 는 진행 중 알림 전체(158 에서 45건)로 나갔다 -- CPU·메모리
+    # 낱말이 조건이 아니었다(#943 8번). 158 의 알림 이름은 "VM CPU utilization …"·"Region Quota Memory usage …" 처럼 CPU·Memory 를 낱말로
+    # 쓴다(12-09 B, 47건 전체). 둘을 같이 말하면 둘 중 하나다 -- _ALERT_TOPICS 의 묶음은 모두 맞아야 하므로 따로 둔다. 이름이 있는 문장은
+    # 이 조건을 쓰지 않는다: 그쪽은 이름 옆 낱말(maybe)의 규칙이 이미 정한다(616-R2-1).
+    # Nameless "CPU 알림", "메모리 부족 알림 있어?", "CPU, 메모리 알림 있어?" listed every active alert (45 on 158): the
+    # CPU/memory word filtered nothing (#943 item 8). Alert names on 158 spell CPU and Memory as words (B, 12-09, all 47).
+    # Both said means either one, while every _ALERT_TOPICS group must match, so this is kept apart. A sentence with a
+    # name does not use it: the rule for words beside a name (maybe) already decides there (616-R2-1).
+    _ALERT_RESOURCE = (("cpu", re.compile(r"(?<![a-z])cpu(?![a-z])|씨피유")),
+                       ("memory", re.compile(r"메모리|(?<![a-z])memory(?![a-z])")))
+    # vSAN 객체의 알림. 이름에 "vSAN" 이 없는 vSAN 알림이 있다 -- 158 의 vSAN Cluster 알림 4건 중 CRITICAL 둘("Ping test with large/small
+    # packet size between all VMKernel adapters …")은 이름에 vSAN 이 없다(12-09 B, #943 3번). 그래서 이름이 아니라 객체 종류로 고르고,
+    # 종류를 못 본 vSAN 디스크 등은 이름의 "vsan" 으로도 받는다(둘 중 하나). 디스크 종류 이름은 158 에서 본 적이 없다(알림이 없었다).
+    # Alerts on vSAN objects. Some carry no "vSAN" in the name: two CRITICAL ones of the four on 158's vSAN Cluster are
+    # "Ping test …" (B, 12-09, #943 item 3). So the object kind picks them, and a name holding "vsan" counts too for kinds
+    # not seen yet (vSAN disks had no alert on 158, so their kind name was never read there).
+    _VSAN_TARGET = "vSAN 객체(vSAN objects)"
+    _ALERT_VSAN = re.compile(r"(?<![a-z])vsan(?![a-z])|브이샌")
+    # 받는 문장은 허용 목록이다(리뷰 R977-1): 주제 낱말·알림 낱말을 떼고 남은 낱말이 모두 아래 묻는 말·잇는 말·조사뿐일 때만 조건을 건다.
+    # 1회차는 물리치는 말을 목록으로 막았는데 "vSAN 외 알림"·"vSAN만 빼고"·"빼구"·"non-vsan alerts"·"alerts other than vsan"·
+    # "vSAN 알림은 필요 없고 CPU 알림"·"vSAN 알림 빼지 말고 다" 가 새어 뺀 것만 보여 주거나 거짓 0건을 냈다 -- 모르는 낱말이 하나라도
+    # 남으면 main 그대로(진행 중 목록)다. 심각도·기간·조건 낱말도 남는 낱말이다(요약 경로는 목록 경로의 "심각도 … 만" 줄이 없다, R977 P3).
+    # Accepted sentences are an allow-list (review R977-1): with the topic and alert words taken off, every word left must
+    # be an asking word, a joining word or a particle below. Round 1 blocked turning-down words by a list and leaked
+    # ("vSAN 외", "vSAN만 빼고", "non-vsan alerts", "other than vsan", "필요 없고", "빼지 말고"), showing only what was
+    # turned down or a false zero. Any word left over keeps main's answer; severity, period and condition words count
+    # as left over too (the summary path lacks the list path's severity line, R977 P3).
+    _ALERT_TOPIC_REST = re.compile(
+        r"(?:알림|알람|경보|경고|얼럿|alerts?|alarms?|관련(?:된|한|해서)?|쪽|부족|중(?:에|에서)?|랑|이랑|하고|및|와|과|또는|이나|나"
+        r"|보여\s*줘|보여|줘|주세요|줄래|알려\s*줘|알려|있어|있나|있니|있는지|있나요|있어요|있습니까|확인(?:해\s*줘)?|목록|리스트|현황|조회"
+        r"|없는지"
+        r"|다|전부|모두|좀|해\s*줘|뭐야|뭐|어떤|거|것|게|지금|현재|진행\s*중|진행|show|me|list|any|are|is|there|the|all|get|what|which"
+        r"|please|and|or|current|active|만|은|는|이|가|을|를|의|도|에|에서|들|요)"
+        r"(?:은|는|이|가|을|를|의|만|도|에|에서|들|요)?")
+    _ALERT_NONE_ASKED = re.compile(r"(?<![가-힣])(?:없어요?|없나요?|없니|없습니까)(?=\s*(?:[?？]|[\s.!~]*$))")
+    _ALERT_TOPIC_KINDS = re.compile(r"(?<![a-z])(?:vms?|hosts?|clusters?|datastores?)(?![a-z])|가상\s*머신|호스트|클러스터|데이터\s*스토어")
+
+    def _alert_topic_only(self, low: str, topics, kinds: bool) -> bool:
+        """topics 의 낱말과 알림 낱말(kinds 면 종류 낱말도)을 뗀 나머지가 모두 허용 낱말인가. / Whether, with the topic words
+        and alert words (and kind words when kinds) taken off, only allowed words are left."""
+        # "없어?" 는 "있어?" 와 같은 물음이다("오늘 vSAN 알림 없어?", #956 O-62) -- 문장 끝이나 물음표 앞에서만: "CPU 알림 없어 메모리 알림",
+        # "vSAN 없어 알림 보여줘" 의 "없어" 는 묻는 말이 아니다(#1153 QA P3-8).
+        # "없어?" asks the same as "있어?" (#956 O-62), only at the end of the sentence or before a question mark: in "CPU 알림
+        # 없어 메모리 알림" it asks nothing (#1153 QA P3-8).
+        rest = self._ALERT_NONE_ASKED.sub(" ", low)
+        for rx in topics:
+            rest = rx.sub(" ", rest)
+        if kinds:
+            rest = self._ALERT_TOPIC_KINDS.sub(" ", rest)
+        for tok in re.split(r"[\s,.?!·/~()\[\]\"'“”‘’:;]+", rest):
+            if tok and not self._ALERT_TOPIC_REST.fullmatch(tok):
+                return False
+        return True
+
+    # A relative period is no turning-down word: the alert body already carries it (startTimeRange) and the summary
+    # says it in its 기간(Period) row, so "지난 24시간 vSAN 알림" / "어제 CPU 알림" keep the vSAN / CPU filter instead of
+    # the whole period list (#956 O-61). Taken off only when _parse_time_range reads the sentence -- a phrase the reader
+    # does not take would leave the body unbounded while the filter claimed a period. Severity and condition words stay
+    # left over (R977 P3: the summary path has no severity line).
+    # 분 단위와 영어의 "in/over/for/during the" 머리도 같은 기간 꼴이다 -- 읽는 쪽은 "지난 30분"·"in the last 24 hours" 를
+    # 읽는데 이 꼴이 몰라 "분"·"in" 이 남는 낱말이 되었고, 조건이 말없이 빠진 그 기간 알림 전부가 나갔다(#956 O-62).
+    # Minutes and the English "in/over/for/during the" head are the same period shape: the reader takes "지난 30분" and
+    # "in the last 24 hours", but this pattern did not, so "분"/"in" were left over and the filter fell away unsaid (#956 O-62).
+    _ALERT_PERIOD = re.compile(
+        r"(?:지난|최근|과거)\s*\d{1,3}\s*(?:분|시간|일|주|개월|달)(?:\s*(?:간|동안|동안의|간의))?"
+        r"|(?:지난|이번|저번)\s*(?:주|달)(?:\s*(?:동안|동안의))?|오늘|어제|그저께"
+        r"|(?<![a-z])(?:(?:in|over|for|during)\s+the\s+)?(?:last|past)\s+\d{1,3}\s*"
+        r"(?:minutes?|mins?|hours?|days?|weeks?)(?![a-z])"
+        r"|(?<![a-z])(?:in\s+the\s+)?(?:today|yesterday|last\s+week)(?![a-z])")
+
+    def _alert_period_off(self, low: str) -> str:
+        if not self._ALERT_PERIOD.search(low) or self._parse_time_range(low) is None:
+            return low
+        return self._ALERT_PERIOD.sub(" ", low)
+
+    def _alert_resource_topic(self, text: str) -> Tuple[str, ...]:
+        """이름 없는 알림 문장의 CPU·메모리 조건(알림 이름에서 찾을 말, 둘이면 둘 중 하나). 받는 꼴은 _alert_topic_only(종류 낱말은
+        받는다 -- 종류 조건이 함께 걸린다). vSAN 낱말이 같이 있으면 받지 않는다.
+        The CPU/memory filter of a nameless alert sentence (with both, either one). Accepted shapes: _alert_topic_only
+        (kind words allowed, the kind filter applies with it). Not with a vSAN word beside it."""
+        low = self._alert_period_off((text or "").lower())
+        said = [(word, rx) for word, rx in self._ALERT_RESOURCE if rx.search(low)]
+        if not said or self._ALERT_VSAN.search(low) or not self._alert_topic_only(low, [rx for _, rx in said], True):
+            return ()
+        return tuple(word for word, _ in said)
+
+    def _alert_vsan_asked(self, text: str) -> bool:
+        """vSAN 객체의 알림을 묻는가. 받는 꼴은 _alert_topic_only 이고 종류 낱말은 "클러스터" 만(vSAN 클러스터 객체 자신) -- vSAN 데이터스토어는
+        Datastore, vSAN 호스트는 HostSystem 종류라 "vSAN 데이터스토어·호스트 알림" 을 vSAN 객체로 좁히면 그 알림이 빠졌다(R977-2).
+        Whether the vSAN objects' alerts are asked. Accepted shapes: _alert_topic_only, the only kind word "cluster" (the
+        vSAN cluster object itself): a vSAN datastore is a Datastore and a vSAN host a HostSystem, so narrowing "vSAN
+        데이터스토어/호스트 알림" to vSAN objects dropped their alerts (R977-2)."""
+        low = (text or "").lower()
+        if not self._ALERT_VSAN.search(low):
+            return False
+        rest = re.sub(r"클러스터|(?<![a-z])clusters?(?![a-z])", " ", self._alert_period_off(low))
+        return self._alert_topic_only(rest, [self._ALERT_VSAN], False)
+
+    def _alert_topics_unapplied(self, request: str) -> List[str]:
+        """이름 없는 알림 문장이 말한 vSAN·CPU·메모리 가운데 조건으로 걸지 않을 것(위 두 판정이 받지 않은 것).
+        The vSAN / CPU / memory words a nameless alert sentence said that no filter will take (the two checks above declined).
+
+        허용 목록(R977-1)은 남는 낱말이 하나라도 있으면 조건을 걸지 않는다 -- 맞는 규칙이지만 첫 줄은 그것을 말하지 않아, "지난 24시간 심각
+        vSAN 알림"·"지난 24시간 vSAN 말고 알림" 이 그 기간 알림 전부를 vSAN 답처럼 냈다(#956 O-62). 허용 목록을 넓히는 대신 걸지 않은
+        조건을 첫 줄에 적는다: 어떤 낱말이 남든 같은 한 줄이라 꼴이 새지 않는다.
+        The allow-list (R977-1) applies no filter when any word is left over -- right, but the first line did not say so, and
+        "지난 24시간 심각 vSAN 알림" or "… vSAN 말고 알림" gave the whole period's alerts as if they were the vSAN answer (#956
+        O-62). Rather than widen the allow-list, the first line names the filter not applied: one line whatever word is
+        left over, so no shape leaks."""
+        low = (request or "").lower()
+        # 따옴표 이름 조건에 든 낱말은 이미 걸렸다 -- '"CPU usage" 알림' 이 그 이름으로 거른 답에 "CPU 조건은 거르지 않음" 이라 했다(#1153 QA P2-4).
+        # A word inside the quoted alert-name filter is applied already: '"CPU usage" 알림' was filtered by that name and its
+        # answer said the CPU filter was not (#1153 QA P2-4).
+        named = " ".join(w for grp in self._alert_name_filter(request or "") for w in grp)
+        out: List[str] = []
+        if self._ALERT_VSAN.search(low) and not self._ALERT_VSAN.search(named) and not self._alert_vsan_asked(request):
+            out.append("vSAN")
+        # "NSX 엣지 알림 있어?" 가 진행 중 알림 전체를 말없이 냈다(159 12-29). / Every active alert came out for it with no word.
+        out += [word for word, rx in (("NSX", r"(?<![a-z0-9_.-])nsx(?:-t)?(?![a-z0-9_.-])"), ("엣지(edge)", r"엣지|(?<![a-z0-9_.-])edges?(?![a-z0-9_.-])"))
+                if re.search(rx, low) and not re.search(rx, named)]
+        said = [word for word, rx in self._ALERT_RESOURCE if rx.search(low) and not rx.search(named)]
+        if said and not self._alert_resource_topic(request):
+            out += [{"cpu": "CPU", "memory": "메모리(memory)"}[w] for w in said]
+        return out
+
+    @staticmethod
+    def _is_vsan_kind(kind) -> bool:
+        k = str(kind or "").lower()
+        return k.startswith("virtualsan") or k.startswith("vsan") or k in ("cachedisk", "capacitydisk")
 
     def _alert_group(self, request: str) -> Optional[str]:
         low = request.lower()
@@ -11593,7 +15675,13 @@ class ToolService:
         if span is not None:
             body["startTimeRange"] = {"startTime": span[0], "endTime": span[1]}
             # 시간 범위를 물으면 활성만이 아니라 그 기간의 알림 전부를 봐야
-            # 한다(이미 해소된 것 포함). activeOnly 를 끈다.
+            # 한다(이미 해소된 것 포함). activeOnly 를 끈다. 해소된 것을 빼라고 했으면 읽은 뒤에 거른다(_resolved_out) -- 기간과 함께 켜서
+            # 보내면 거절하거나 무시하는 서버에서 틀린 답이 된다. / Resolved alerts to be left out are filtered after the read: sent
+            # together with a period, activeOnly may be refused or ignored by the server.
+            body["activeOnly"] = False
+        # 해소된 것만 물었으면 기간이 없어도 진행 중만 읽지 않는다 -- activeOnly 로 읽고 진행 중을 빼면 늘 0건이었다(#1166 Codex P2).
+        # Resolved only: never fetch active-only, period or not -- filtering an active-only page always left nothing (#1166 Codex P2).
+        if self._resolved_only(request):
             body["activeOnly"] = False
         return body
 
@@ -11647,21 +15735,98 @@ class ToolService:
         "이 질문에 해당하는 값을 Operations 에서 찾지 못했습니다(no data) -- 값이 0 이라는 뜻이 아닙니다. "
         "대상 이름이나 기간을 붙여 다시 물어봐 주시거나, 제품 용어의 뜻이라면 문서 쪽(vCenter MCP)이 답합니다.")
 
-    def _no_bare_empty(self, request: str, out: Dict[str, Any]) -> Dict[str, Any]:
+    @staticmethod
+    def _failure_said(out: Dict[str, Any], name: str = "") -> str:
+        """할 말이 없는 실패에 붙일 한국어 한 줄, 아니면 "". 조회 실패와 채우지 못한 인자, 찾지 못한 이름이 영어 내부 문구("TimeoutError: …", "missing required query parameter(s)",
+        "no object named …")뿐이라 그대로 화면에 나갔다(#1134 F-3). error 와 detail 은 그대로다.
+        One Korean line for a failure that carries no words for the user, else "". A failed read, an argument that could not be filled and a name not found held only an internal
+        English sentence, which was shown as it was (#1134 F-3). The error code and the detail stay."""
+        error, detail, status = out.get("error"), str(out.get("detail") or ""), out.get("status")
+        if re.search("[가-힣]", detail):
+            return ""
+        if error == "request_failed" or not error and out.get("ok") is False and isinstance(status, int) and status >= 400:
+            why = f"HTTP {status}" if not error else detail.split(":")[0].strip() or "request failed"
+            return f"Operations 조회에 실패했습니다({why}). 값이 없다는 뜻이 아닙니다. 잠시 뒤 다시 물어보거나 Operations 연결과 계정을 확인해 주세요."
+        if error == "invalid_arguments" and detail.startswith("missing required"):
+            return "이 서버가 아직 답하는 방법을 모르는 질문입니다(no route). 대상 이름·종류·metric·기간 중 빠진 것을 붙여 다시 물어봐 주세요."
+        if error == "not_found" and name:
+            return f"'{name}' 이름의 객체를 Operations 에서 찾지 못했습니다(not found). 이름을 확인해 주세요."
+        if error == "unverified_name" and name:
+            return f"Operations 의 응답에 이름이 없어 '{name}' 의 값인지 확인하지 못했습니다(name not confirmed). 다른 객체의 값일 수 있어 답하지 않았습니다."
+        return ""
+
+    def _no_bare_empty(self, request: str, out: Dict[str, Any], name: str = "") -> Dict[str, Any]:
         """Replace a successful-but-empty answer that says nothing with one that says so.
 
         `note` is not counted as saying something: it can be a remark about response shape. An
         answer that carries rows, a headline or a reply is returned unchanged, and so is an error.
         """
-        if not isinstance(out, dict) or out.get("error"):
+        if not isinstance(out, dict):
             return out
-        if not out.get("ok") or out.get("data") not in ({}, [], None):
+        said = "" if any(out.get(k) for k in ("reply", "suggested_reply", "fallback_reply", "headline", "redirect")) else self._failure_said(out, name)
+        if said:
+            return {**out, "suggested_reply": said}
+        if out.get("error"):
+            return out
+        # 빈 목록만 든 몸체({"values": []})도 빈 답이다 -- "demand 지표가 무슨 뜻이야" 가 resources/stats 의 {"values": []} 를
+        # ok 로 받아 글자 하나 없이 나갔다(#1134 6번, 158).
+        # A body holding only empty containers ({"values": []}) is empty too: a metric-meaning question got the stats
+        # call's {"values": []} as ok with not one word (#1134 item 6, 158).
+        data = out.get("data")
+        hollow = isinstance(data, dict) and all(v in ({}, [], None, "") for v in data.values())
+        if not out.get("ok") or (data not in ({}, [], None) and not hollow):
             return out
         if any(out.get(k) for k in self._ANSWER_KEYS):
             return out
         op = ((out.get("used") or {}).get("op_id")) if isinstance(out.get("used"), dict) else None
         return self._cannot_answer(f"{op or 'the chosen operation'} returned no data for {request!r}",
                                    self.EMPTY_BODY_REPLY, prefix=False)
+
+    def _time_said(self, request: str) -> str:
+        """말로 쓴 시간("지난 한 시간")은 숫자로: 버리고 전체를 냈다(158 12-29). / A length in words as digits; it was dropped and everything given."""
+        if self._parse_time_range(request) is None:
+            digits = asked_shapes.in_digits(request)
+            request = digits if self._parse_time_range(digits) is not None else request
+        return request
+
+    async def _asked_again(self, request: str, name: str, budget: Optional[int] = None, **kw) -> Optional[Dict[str, Any]]:
+        """같은 뜻의 다른 문장으로 답하고 다른 점은 첫 줄에 말하는 물음들(asked_shapes 의 둘째 묶음), 아니면 None.
+        Questions answered through another sentence of the same meaning, the difference said on the first line; None for any other."""
+        cap = budget or self.config.max_response_chars
+
+        async def ask(sentence: str, who: str = "", line: str = "") -> Dict[str, Any]:
+            got = await self.query(request=sentence, name=who, budget=max(cap - wire_len(line), 1) if line else budget, **kw)
+            if line and isinstance(got, dict) and not got.get("error"):
+                self._say_beside(got, line)
+            return got
+        if asked_answers.kind_argument(name):
+            load = asked_shapes.load_rank(request)
+            if load is not None:
+                out = await ask(load.request, line=load.note)
+                # 디스크 지연은 순위의 키에 값이 없으면 전의 표를 낸다: 보이던 것을 줄이지 않게. / Latency keeps its old table when the ranked key has no value.
+                if "지연" in load.request and out.get("error") in ("no_data", "no_metric", "not_found"):
+                    return None
+                if out.get("error") == "no_data" and not out.get("suggested_reply"):
+                    out["suggested_reply"] = f"'{load.request}' 의 값이 Operations 에 없습니다(no data)."
+                return out
+            top = kw.get("top")
+            short = asked_shapes.short_rank(request, top if isinstance(top, int) else 0)
+            if short is not None and asked_shapes.usage_field(METRIC_FIELD.get() or "", short.request):
+                out = await ask(short.request, line=short.note)
+                # 순위의 키에 값이 없으면 전의 표. / With no value under the ranked key, the table there was.
+                return None if out.get("error") in ("no_data", "no_metric", "not_found") else out
+            if asked_shapes.there(request):
+                line = "'거기' 가 어디인지 읽지 못해, 이 VCF Operations 의 전체 알림입니다(place not read, all alerts here). 이름을 붙이면 그 대상만 봅니다."
+                return await ask(re.sub(r"^\s*(?:거기|저기|그쪽|그곳)(?:에서?|에는|는|엔)?", "", request).strip(), line=line)
+        who = asked_shapes.fine(request)
+        if who and (asked_answers.kind_argument(name) or first_label(name) == first_label(who)):
+            if await self._kinds_of(who) & {"VirtualMachine", "HostSystem", "ClusterComputeResource"}:
+                return await ask(f"{who} 알림 보여줘", who, "괜찮은지를 판정한 것이 아니라 이 대상에 걸린 진행 중 알림입니다(active alerts, not a verdict).")
+        if not asked_answers.kind_argument(name) and asked_shapes.spike_time(request):
+            return await ask(asked_shapes.spike_time(request), name, "튄 시각을 따로 찾은 것이 아니라 기간의 추이입니다(the trend, spikes not searched).")
+        if (not name or asked_shapes.POINTER_NAME.fullmatch(name)) and asked_shapes.points_at(request):
+            return await self._which_unless_single(request, "VirtualMachine" if asked_shapes.points_at(request) == "VM" else "HostSystem")
+        return None
 
     async def query(
         self,
@@ -11682,14 +15847,720 @@ class ToolService:
             # The gateway's marked call (#659 G-04, admin decision 11-19): the kinds of the Operations objects of that
             # name, nothing else. Paging and chart memory stay as they are: the gateway may discard this answer.
             return await self._object_kinds(request[len(KIND_MARK):].strip() or name)
+        request = self._time_said(request)
+        out = await self._asked_again(request, name, query=query, select=select, limit=limit, sort=sort, top=top, budget=budget)
+        if out is not None:
+            return out
+        # "esx08 업타임 추이": 추이 낱말을 떼고 지금 값을 답한다(uptime.trend_alone, #1179). 지표 표가 읽는 지표를 말했으면 그 지표의 추이다.
+        # "esx08 업타임 추이" is answered with the value now (uptime.trend_alone, #1179); a sentence that names a metric of the table keeps its trend.
+        if uptime.trend_alone(request, name) is not None:
+            out = await self.uptime_trend(request, name, query=query, select=select, limit=limit, sort=sort, top=top, budget=budget)
+            if out is not None:
+                return out
+            token = uptime.AS_MAIN.set(True)
+            try:
+                return await self.query(request=request, name=name, query=query, select=select, limit=limit, sort=sort, top=top, budget=budget)
+            finally:
+                uptime.AS_MAIN.reset(token)
+        off = phrases.LEARNT_OFF.get()
+        request = timeofday.days_kept(trend.than_then(request, name))
+        if not off and not slowdown.asks(request, name):
+            request = timeofday.night_deed(request)
+        if not off and self._read_as_before(self._without_own_name(request, name)):
+            token = phrases.LEARNT_OFF.set(True)
+            try:
+                return await self.query(request=request, name=name, query=query, select=select, limit=limit, sort=sort, top=top, budget=budget)
+            finally:
+                phrases.LEARNT_OFF.reset(token)
+        if off and not timeofday_before.AS_BEFORE.get() and self._named_hours_metric(request):
+            token = timeofday_before.AS_BEFORE.set(True)
+            try:
+                return await self.query(request=request, name=name, query=query, select=select, limit=limit, sort=sort, top=top, budget=budget)
+            finally:
+                timeofday_before.AS_BEFORE.reset(token)
+        request = self._without_own_name(request, name)
+        if not (off and timeofday_before.AS_BEFORE.get()):
+            request = timeofday.as_read(request)
+        night, request = self._night_hour_read(request, name)
         # 제품 보안 인증 질문은 어느 경로보다 먼저 -- 뒤에서 걸리면 인증서 목록·엉뚱한 오퍼레이션이 먼저 불린다(#230).
         # A certification question first, before any route that could take "CC 인증서" for a certificate list.
         cert = certification_topic(request)
         if cert is not None:
             return topic_result(cert)
-        out = await self._query_routed(request=request, name=name, query=query, select=select,
-                                       limit=limit, sort=sort, top=top, budget=budget)
-        return self._no_bare_empty(request, out)
+        # 낮은 쪽 순위 꼴의 과거형·맨 CPU("어제 CPU 낮았던 VM") -- 지표 낱말 표에 과거형을 넣으면 다른 지표를 이겼으므로(#952 r5·r6)
+        # 표는 그대로 두고 이 꼴의 문장만 지금 꼴로 읽는다(_low_canonical, 관리자 12-22 #956 O-58).
+        # The low shape's past forms and bare CPU read in the present form; the metric table stays (#952 r5·r6).
+        request = await self._rank_canonical(request, name)
+        ranked = asked_shapes.ranking(request)
+        if ranked != request and "지연" not in ranked:        # latency is _asked_again's, which keeps the old table when no value is there
+            request, name = ranked, "" if asked_answers.kind_argument(name) else name         # name="VM" names no object
+        # 곁에 말한 지표가 있으면 뺀 문장으로 본다: "sc-fill01 CPU 추이, 스왑도" 의 "스왑" 이 남아 맨 "CPU" 를 읽지 못했다.
+        # Read without a metric said aside: the "스왑" left over kept a bare "CPU" from being read.
+        whole, plain = request, self._without_aside(request)
+        named = self._bare_metric_named(self._whole_trend_named(plain), name)
+        request = named if named != plain or plain == request else request
+        aside = self._aside_words(whole)
+        METRICS_READ.set(set())
+        CARRY_SEEN.set(getattr(self, "_last_metric", None))
+        WHOLE_READ.set(False)
+        carried = self._carried_metric(request, name)
+        if carried is not None:
+            request, word = carried
+        use: Dict[str, Any] = {"sent": []}
+        unread = (timeofday.until(request, int(time.time() * 1000)) or (self._hours_beyond(request, name) or self._hours_unread(request) or not off and self._month_to_come(request) or "", None)
+                  if self._end_unread(request, name) else None)
+        now = int(time.time() * 1000)
+        ago = None if unread else timeofday.ago(request, now) or timeofday.points(timeofday.without_deadline(request, now), now)
+        beside = self._unused(unread[0]) if unread else self._time_unread(ago.unread) if ago and ago.unread else ""
+        to_come = "" if beside else timeofday.end_to_come(request, now)
+        hours = None if beside or to_come or ago else timeofday.nearest_hours(self._without_interval(request), now)
+        beside = beside or (self._end_cut(to_come) if to_come else timeofday.hours_line(hours) if hours else "")
+        day_said = "" if off or beside or unread else self._weekday_unread(request, now) or self._days_unfiltered(request, now)
+        against = self._not_compared(request)
+        if against:
+            budget = max((budget or self.config.max_response_chars) - wire_len(against) - 4, 1)
+        if night:
+            budget = max((budget or self.config.max_response_chars) - wire_len(night), 1)
+        if beside or day_said:
+            budget = max((budget or self.config.max_response_chars) - wire_len(beside or day_said), 1)
+        # "전체 기간 알림" 의 한마디도 자리를 먼저 뗀다: 진행 중 179건의 표가 상한을 채워 짧은 꼴도 못 들어갔다(159 12-23). /
+        # So does the remark on the whole period: a table of 179 active alerts filled the cap and even its short form was left out.
+        remark = self._whole_period_of_active_alerts(request)
+        kept = (wire_len(remark) if remark else 0) + (len(self._left_out_notes(aside)[1]) if aside else 0)
+        room = max((budget or self.config.max_response_chars) - kept, 1) if kept else budget
+
+        async def routed(room: Optional[int]) -> Optional[Dict[str, Any]]:
+            token = PERIOD_USE.set(use)
+            try:
+                return await self._query_routed(request=request, name=name, query=query, select=select,
+                                                limit=limit, sort=sort, top=top, budget=room)
+            except NotCome:
+                return None
+            finally:
+                PERIOD_USE.reset(token)
+        out = await routed(room)
+        if HOURS_USE.get() is not None:
+            HOURS_USE.get()["judged"] = True
+        refused = self._period_not_used(use, out) or (use["hours"] if self._hours_dropped(use, out) else None)
+        idle = "" if unread or refused is not None else self._period_idle(request, use, out, now)
+        if idle:
+            # 자리는 넘칠 때만 뗀다: 기간을 쓰는 답은 행을 잃지 않는다. / Room is taken only where it runs over: an answer that uses its period keeps its rows.
+            cap = budget or self.config.max_response_chars
+            if wire_len(out) + wire_len(idle) > cap:
+                out = await routed(max(cap - wire_len(idle), 1))
+        if out is None or refused is not None:
+            paging.clear()              # 보이지 않은 목록을 "나머지" 가 잇지 않게 / no "나머지" of a list that was not shown
+            out = refused or use["refusal"]          # 지표 기억도 거절을 보고 지운다(아래) / the metric memory sees the refusal below
+        turned = str(out.get("suggested_reply") or "").startswith("시간대 조건(") or out.get("error") and timeofday.CLOCKS.search(whole)
+        business = None if not turned or off and self._named_hours_metric(whole) else self._business_day(whole) if off else self._business_day(whole, name)
+        if business is not None:
+            asked, line = business
+            cap = budget or self.config.max_response_chars
+            out = await self.query(request=asked, name=name, query=query, select=select, limit=limit, sort=sort, top=top, budget=max(cap - wire_len(line), 1))
+            if not out.get("error"):
+                self._say_beside(out, line)
+            return out
+        out = self._no_bare_empty(request, out, name)
+        # "esx08 호스트 swap 추이": 모르는 지표라 기본 지표를 막았더니 종류 낱말이 이름만 든 호스트 목록을 불렀다. 추이를 물은 답이 아니다.
+        # With the default metric stopped, the kind word called up a bare list of hosts: no answer to a trend question.
+        if (isinstance(out, dict) and "(list only)" in str(out.get("reply")) and self._asks_for_a_trend(request)
+                and self._unknown_metric_said(request.lower())):
+            out = self._cannot_answer(f"no metric is known for {request!r}", self.EMPTY_BODY_REPLY, prefix=False)
+        self._say_whole_period_not_applied(request, out, budget)
+        self._say_resource_left_out(request, out, budget)
+        self._say_aside_left_out(whole, out, budget)
+        self._remember_metric(request, out)
+        began = ago.span[0] if ago and ago.span else 0
+        began = began if isinstance(began, int) else int(began.timestamp() * 1000)
+        if to_come:
+            began = (self._parse_time_range(request, now) or (0,))[0]
+        elif hours:
+            began = hours.span[0]
+        if beside and (hours or out.get("ok") is not False and not out.get("error")) and (
+                use.get("unread") if unread else any(abs(b - began) <= 3_600_000 for b in use["sent"])):
+            self._say_beside(out, beside)
+        elif day_said and (use["sent"] or "day not read" in day_said) and out.get("ok") is not False and not out.get("error"):
+            self._say_beside(out, day_said)
+        elif idle and isinstance(out, dict) and not out.get("error"):
+            self._say_beside(out, idle)
+        if night and use["sent"] and isinstance(out, dict) and out.get("ok") is not False and not out.get("error"):
+            self._say_beside(out, night)
+        if carried is not None:
+            self._note_carried(out, word)
+        if against and isinstance(out, dict) and isinstance(out.get("reply"), str) and not out.get("error") and not self._COMPARED_IN_REPLY.search(out["reply"]):
+            out["reply"] = f"{out['reply'].rstrip()}\n\n{against}"
+        return out
+
+    @staticmethod
+    def _hours_beyond(request: str, name: str = "") -> str:
+        """읽지 않는 시각의 말, 없으면 "". 밤의 시각을 읽지 못하면("간밤 2시 이후") 낮 2시로 답하지 않는다. / The hours not read, else "": an hour of the night that is not is no hour of the afternoon."""
+        if phrases.LEARNT_OFF.get():
+            return ""
+        night = "" if slowdown.asks(request, name) else timeofday.night_hour(request)[0]
+        return timeofday.hours_beyond(request) or ("" if night.startswith("어젯밤") else night)         # "어젯밤" 은 그 밤의 답이 있다(_night_hour_read) / of "어젯밤" there is the whole night's answer
+
+    def _night_hour_read(self, request: str, name: str) -> Tuple[str, str]:
+        """("간밤 2시" 를 읽은 한 줄, 읽은 문장). 느려짐과 히트맵은 시각을 스스로 읽는다. / The line that says how it was read, and the sentence as read. The slowdown and the heatmap read their own clocks."""
+        if phrases.LEARNT_OFF.get() or slowdown.asks(request, name) or heatmap.asks(request, name):
+            return "", request
+        said, read = timeofday.night_hour(request)
+        if not read and said.startswith("어젯밤"):
+            return f"'{said[3:].strip()}' 은(는) 적용하지 않고 어젯밤 전체로 읽었습니다(hour not applied).", request
+        return (f"'{said}' 는 그 시각 앞뒤 1시간으로 읽었습니다(one hour either side)." if said and "부터 " in read else "", read) if read else ("", request)
+
+    _MORE_OR_LESS = re.compile(r"보다\s*(?:더\s*|덜\s*|훨씬\s*|많이\s*|좀\s*)*(?:높|낮|많|적|크|큰|작|늘|줄|느|빠르|올라|떨어|심해|나빠|좋아|어때|어떤)")
+    _COMPARED_IN_REPLY = re.compile(r"비교|대비|견주|변화|증가|감소|차이|compar", re.I)
+
+    def _not_compared(self, request: str) -> str:
+        """"오늘 CPU 어제보다 높아?": 오늘의 값만 내면서 어제와 견주지 않았다는 말이 없었다. / Today's value alone was given, with no word that it was not set against yesterday's."""
+        then = phrases.than(request) if self._MORE_OR_LESS.search(request or "") else ""
+        return f"'{then}'보다 어떤지는 견주지 않은 답입니다(not compared)." if then else ""
+
+    def _business_day(self, request: str, name: str = "") -> Optional[Tuple[str, str]]:
+        """하루의 업무 시간("어제 업무 시간 알림")을 시각으로 쓴 문장과 그 정의를 말하는 한 줄, 하루로 읽히지 않으면 None. 시각을 거르지 않는 길도 하루의 한 구간은 기간으로
+        읽는다(결정 12-25). "야간" 은 22~06시지만 어제의 밤이 어느 밤인지 정해지지 않아 되묻는다.
+        The sentence with one day's business hours written as clocks, and the line that says which they are; None when no one day is read. A route that
+        filters by no hour still reads a stretch of one day. Of "야간" the hours are known (22-06) but not which night is yesterday's: asked back."""
+        if timeofday.hours_at_odds(request):
+            return None                                 # "어제 업무 시간 22시부터 6시까지": 되물을 것을 시각만으로 답했다 / asked back, not answered by the clocks alone
+        both = timeofday.business_hours_compared(request)
+        if both:
+            # 대상 하나의 지표일 때만: 여러 값을 견주는 표는 시각을 거르지 않는다. / One object's metric only: the table of many values filters by no hour.
+            a, b = timeofday.BUSINESS_HOURS
+            return ((both, f"업무 시간은 {a:02d}~{b}시로 읽었습니다(business hours).")
+                    if self._sentence_object(f"{name} {both}".strip()) and trend.split_periods(both, self._parse_time_range) else None)
+        found = timeofday.business_hours_of(request)
+        if found is None:
+            return None
+        bare, asked = found
+        now = int(time.time() * 1000)
+        if timeofday.nearest_hours(asked, now) or timeofday.each_days_hours(asked):
+            return None                                 # 날을 말하지 않았거나 여러 날이다 / no day said, or many
+        span = self._parse_time_range(asked, now)
+        if timeofday.CLOCKS.search(bare):
+            return (asked, "업무 시간은 함께 말한 시각으로 읽었습니다(business hours).") if span and span[1] - span[0] <= 86_400_000 else None
+        a, b = timeofday.BUSINESS_HOURS
+        midnight = (int(span[0]) + 9 * 3_600_000) // 86_400_000 * 86_400_000 - 9 * 3_600_000 if span else 0
+        if span is None and not self._not_come(asked) or span and span != (midnight + a * 3_600_000, min(midnight + b * 3_600_000, now)):
+            return None
+        weekday = timeofday._dt.datetime.fromtimestamp(midnight / 1000, timeofday.KST).weekday() if span else 0
+        off = f" 그날은 {'토일'[weekday - 5]}요일입니다." if weekday > 4 else ""
+        return asked, f"업무 시간은 {a:02d}~{b}시로 읽었습니다(business hours).{off}"
+
+    _ACTIVE_ONLY_READ = "진행 중인 알림만 봤고 해소된 알림은 세지 않음(active alerts only)."
+
+    def _whole_period_of_active_alerts(self, request: str) -> str:
+        """진행 중 알림만 답할 "전체 기간 알림" 이면 붙일 한마디, 아니면 "". / The remark for a whole period answered with the active alerts."""
+        said = trend.whole_period(request)
+        if not said or said == "전체로" or self._parse_time_range(request) is not None:
+            return ""
+        return f" '{said}' 은(는) 적용하지 않음 -- {self._ACTIVE_ONLY_READ}" if (self._detect_alert_query(request) or {}).get("activeOnly") else ""
+
+    def _say_whole_period_not_applied(self, request: str, out: Any, budget: Optional[int]) -> None:
+        """"전체 기간 알림" 은 진행 중인 알림, "CPU 전체 기간 추이"(이름 없음)는 최근 7일이 답이다 -- 물은 전체 기간이 아니라고 첫 줄에 적는다.
+        "전체 기간 알림" is answered with the active alerts and a nameless "CPU 전체 기간 추이" with seven days: the first
+        line says the whole period that was asked is not what this answer covers."""
+        said = trend.whole_period(request)
+        # "클러스터 CPU 추이 전체로" 의 "전체로" 는 모든 클러스터일 수 있다. / There "전체로" may mean every cluster.
+        if (not said or said == "전체로" or not isinstance(out, dict) or out.get("error") or not isinstance(out.get("reply"), str)
+                or WHOLE_READ.get() or self._CURRENT_ONLY.strip() in out["reply"] or self._CURRENT_ONLY_SHORT.strip() in out["reply"]):
+            return                                    # 현재 값이라는 말이 이미 있다 / it already says these are current values
+        # 시간대 조건의 답은 그 말("주말")을 뺀 문장에서 기간을 읽는다: "전체 기간 주말" 은 7일이었는데 "주말" 이 읽은 기간으로 보여 말이 없었다.
+        # A time-of-day answer reads its period without those words: "주말" looked like the period read and nothing was said.
+        mask = self._time_mask(request) if out["reply"].startswith("시간대 조건(time filter)") else None
+        if self._parse_time_range(mask[3] if mask else request) is not None:
+            return
+        alerts = self._detect_alert_query(request) if "alerts" in str((out.get("used") or {}).get("op_id")).lower() else None
+        # "전체 기간 해결된 알림" 은 진행 중만이 아니라 시간 제한 없이 읽는다(#1166): 전체를 읽고 "적용하지 않음" 이라 적으면 거짓이다.
+        # Resolved alerts are read with no time limit (#1166): that is the whole period, and the note would be false.
+        if alerts and not alerts.get("activeOnly") and not alerts.get("startTimeRange"):
+            return
+        where = "범위는 이 답에 적힌 대로(whole period not applied)."
+        if alerts and alerts.get("activeOnly"):
+            where = self._ACTIVE_ONLY_READ
+        self._tell_on_the_first_line(out, (f" '{said}' 은(는) 적용하지 않음 -- {where}", f" ('{said}' 미적용, not applied)"), budget)
+
+    def _tell_on_the_first_line(self, out: Dict[str, Any], notes: Sequence[str], budget: Optional[int]) -> None:
+        """상한에 드는 첫 꼴을 첫 줄 끝에. 이미 넘은 답에는 그 꼴 그대로(더 줄일 자리가 없다). / The first note that fits the cap."""
+        first, sep, rest = out["reply"].partition("\n")
+        cap = budget or self.config.max_response_chars
+        over = wire_len(out) > cap
+        if not first.rstrip().endswith((".", ")", ":")):
+            first = first.rstrip() + "."  # "… 구간 최대 CPU 은(는)" 으로 이어 읽히지 않게. / Else the note reads as part of the sentence.
+        for note in notes:
+            told = first + note + sep + rest
+            if over or wire_len(dict(out, reply=told)) <= cap:
+                out["reply"] = told
+                return
+
+    def _say_resource_left_out(self, request: str, out: Any, budget: Optional[int]) -> None:
+        """"esx08 CPU 메모리 지난 7일" 은 메모리만 답한다 -- 답하지 않은 자원을 첫 줄에. / The resources asked and not answered."""
+        read = METRICS_READ.get()
+        if isinstance(out, dict) and not out.get("error") and isinstance(out.get("used"), dict):
+            # 카탈로그 답: "esx08 CPU 메모리 스왑 추이" 는 "메모리 스왑" 과 CPU 를 답한다 -- 메모리 자체의 사용률은 없다. / A catalogue
+            # answer read "메모리 스왑" as one metric, so memory usage itself is not in it.
+            keys = [str(k) for k in out["used"].get("attributes") or []]
+            if keys and re.search(r"cpu|씨피유", request, re.I) and re.search(r"(?:메모리|memory|mem)\s*(?:스왑|swap|벌룬|balloon)", request, re.I) \
+                    and any(k.startswith("cpu|") for k in keys) and not any(k.startswith("mem|") and "usage" in k.lower() for k in keys):
+                self._tell_left_out(out, "메모리 사용률", budget)
+                return
+        if not read or not isinstance(out, dict) or out.get("error") or not isinstance(out.get("reply"), str):
+            return
+        said = list(self._BARE_RESOURCE.finditer(request))
+        ends = [m.start() for m in said[1:]] + [len(request)]
+        asked = dict.fromkeys(m.lastgroup for m, end in zip(said, ends)
+                              if not re.search(r"말고|빼고|제외|아니|아닌|아님|대신|됐고|없이", request[m.end():end])
+                              and not re.search(r"(?<![a-z])(?:not|without|except|excluding|instead\s+of)\s*$", request[:m.start()], re.I))
+        got = {"cpu" if k.startswith("cpu|") else "mem" if k.startswith("mem|") else "net" if k.startswith("net|")
+               else "disk" if re.match(r"diskspace|virtualDisk|datastore", k) else "" for k in read}
+        left = [k for k in asked if k not in got]
+        if not left or not got & set(asked):
+            return
+        self._tell_left_out(out, "·".join({"cpu": "CPU", "mem": "메모리", "disk": "디스크", "net": "네트워크"}[k] for k in left), budget)
+
+    def _aside_words(self, request: str) -> str:
+        """곁에 말한 지표 낱말들("스왑·경합"). net 은 자원 안내가 맡는다. / Those words; net is left to the resource note."""
+        return "·".join(dict.fromkeys(re.sub(r"(?:은|는|이|가|을|를|도|만|과|와|랑|이랑|의|에|으로|로)$", "", m.group(0))
+                                      for m in self._other_metric_words((request or "").lower())[1] if m.group(0) != "net"))
+
+    @staticmethod
+    def _usage_listed(request: str) -> List[str]:
+        return [word for word, _ in catalog._usage_list((request or "").lower())]
+
+    _ASIDE_KEYS = ((r"스왑|스와핑|swap", "swap"), (r"벌룬|벌루닝|balloon", "vmmemctl|balloon"), (r"경합|컨텐션|contention", "contention"), (r"코스|co-?stop", "costop"),
+                   (r"압축|compress", "compress"), (r"오버헤드|overhead", "overhead"), (r"entitlement", "entitle"))
+
+    def _say_aside_left_out(self, request: str, out: Any, budget: Optional[int], metric: bool = False) -> None:
+        """지표로 답한 답에만, 곁에 말한 지표는 여기 없다고 첫 줄에. / On an answer that gives a metric: the one said aside is not here."""
+        words = self._aside_words(request)
+        if not words or not isinstance(out, dict) or out.get("error") or not isinstance(out.get("reply"), str):
+            return
+        used = out.get("used") if isinstance(out.get("used"), dict) else {}
+        if used.get("attributes"):
+            keys = " ".join(map(str, used["attributes"])).lower()
+            words = "·".join(w for w in words.split("·") if w not in self._usage_listed(request)
+                             and not any(re.search(said, w, re.I) and re.search(key, keys) for said, key in self._ASIDE_KEYS))      # a column of it is there
+        if words and (metric or METRICS_READ.get() or used.get("statKey") or used.get("statKeys") or used.get("attributes")) and out["reply"][:1] not in ("|", "`"):
+            self._tell_left_out(out, words, budget)
+
+    @staticmethod
+    def _left_out_notes(words: str) -> Tuple[str, str]:
+        return f" {words} 은(는) 이 답에 없음 -- 따로 물어봐 주세요(one metric per answer).", f" ({words}: 이 답에 없음)"
+
+    def _tell_left_out(self, out: Dict[str, Any], words: str, budget: Optional[int]) -> None:
+        # 표가 상한을 다 쓴 답에는 이 말이 들어갈 자리가 없었다(상한 1,200·2,000). 행은 두고, 기간 안내 문장의 자리에 적는다.
+        # A table that used up the cap left no room for this. The rows stay; the period remark gives its place.
+        cap = budget or self.config.max_response_chars
+        if wire_len(out) + len(f" ({words}: 이 답에 없음)") > cap:
+            for remark in (self._NO_PERIOD_SAID, self._WHOLE_PERIOD_SAID):
+                out["reply"] = out["reply"].replace(remark, "", 1)
+            if wire_len(out) + len(f" ({words}: 이 답에 없음)") > cap:
+                out.pop("note", None)           # 기간은 첫 줄에 있다 / the period is on the first line
+        self._tell_on_the_first_line(out, self._left_out_notes(words), budget)
+
+    _WHOLE_TREND = re.compile(r"((?:cpu|메모리|memory|디스크|네트워크|사용률|사용량|온도|전력|지연)\s+)전체(?=\s*(?:추이|추세|그래프|차트))"
+                              r"|((?<![\w.\-])[a-z][a-z0-9.\-]*\d[a-z0-9.\-]*(?:의|은|는)\s+)전체(?=\s*(?:cpu|메모리|memory|디스크|네트워크)(?:(?!(?<!사)용량|capacity)[^?]){0,12}(?:추이|추세|그래프|차트))", re.I)
+    # "esx08의 전체 리소스 사용량 추이" 의 "전체" 는 뺀다: 한 대상의 "리소스 사용량 추이" 와 같은 물음이다. / There the word adds nothing.
+    _WHOLE_USAGE = re.compile(r"전체\s+(?=(?:(?:리소스|자원)\s*)?(?:사용량|사용률)\s*(?:추이|추세|그래프|차트))")
+
+    def _whole_trend_named(self, request: str) -> str:
+        """"esx08의 CPU 전체 추이"·"esx08의 전체 CPU 추이" 의 "전체" 는 기간이다 -- 문장이 대상 하나를 말하고 종류 낱말("VM 들의 …")이 없을 때만. 대상이 없으면 환경 전체다.
+        There "전체" is the period: only with one object named and no kind word; without an object it is the environment."""
+        text = request or ""
+        if (len(text) > 200 or not (self._WHOLE_TREND.search(text) or self._WHOLE_USAGE.search(text)) or trend.whole_period(text)
+                or overall.SCOPE_NAME.search(text)
+                or re.search(r"(?<![a-z])(?:vm|host|cluster|datastore)s?(?![a-z])|가상\s*머신|호스트|클러스터|데이터\s*스토어", text, re.I)
+                or len(set(sum(scope.candidates(text), []))) != 1):
+            return request
+        if self._WHOLE_USAGE.search(text):
+            return self._WHOLE_USAGE.sub("", text, count=1)
+        return self._WHOLE_TREND.sub(lambda m: (m.group(1) or m.group(2)) + "전체 기간", text, count=1)
+
+    # 자원 이름만 말한 한 대상의 시계열("esx08 CPU 지난 7일", name=esx08 + "CPU 추이"). 지표 낱말 표에 맨 "cpu" 를 넣으면 "CPU 코어 수"·
+    # "CPU 경합" 까지 사용률이 되므로 표는 두고, 이 꼴의 문장만 지표를 말한 꼴로 읽는다. 전에는 no_match 이거나, "esx08 디스크 추이" 처럼
+    # 이름 속 "esx" 의 기본 지표인 CPU 사용률이 디스크의 답이었다.
+    # One object's series that names the resource only. A bare "cpu" in the metric table would make "CPU 코어 수" and "CPU 경합"
+    # usage as well, so the table stays and only a sentence of this shape is read as the one naming its metric. It was no_match,
+    # or, for "esx08 디스크 추이", the CPU usage the "esx" in the name defaults to.
+    _BARE_RESOURCE = re.compile(
+        r"(?<![a-z0-9_.\-가-힣])(?:(?P<cpu>cpu|씨피유|프로세서|processor)|(?P<mem>메모리|memory|mem|램|ram)|(?P<disk>디스크|disk|스토리지|storage)"
+        # 맨 "net" 은 추이·기간 앞에서만 네트워크다: "net errors"·"net usage" 는 그 말대로 찾는다. / A bare net only before a trend or period.
+        r"|(?P<net>네트워크|network|net(?=\s*(?:$|[,/]|추이|추세|trend|지난|최근|어제|오늘|last\s))))(?=$|[^a-z0-9_.\-가-힣]|(?:의|이|가|은|는|을|를|와|과|랑|이랑|하고|도)(?![가-힣])|\s*(?:사용|추이|추세))", re.I)
+    _RESOURCE_METRIC = {"cpu": "CPU 사용률", "mem": "메모리 사용률", "disk": "디스크 사용량", "net": "네트워크 사용량"}
+    _BARE_LEFT = re.compile(
+        r"어땠(?:어요?|나요?|지)|값(?=\s|$|[은이을?])|그래프(?:로)?|차트(?:로)?|그려\s*(?:줘|주세요)?|평균|최대|최소|최고|최저|피크|얼마(?:야|나|예요|인가요|였어|지)?|뭐야|몇\s*번|횟수"
+        r"|\d+(?:\.\d+)?\s*%\s*(?:를|을)?\s*(?:초과(?:한)?|넘은|넘는|넘었어|이상|이하|미만)|(?<![가-힣])적(?=\s|$)|호스트|클러스터"
+        r"|(?<![a-z])(?:charts?|graphs?|plot|average|avg|max|min|peak|yesterday|today|this|what|is|was|how|much|to|a|hosts?|clusters?)(?![a-z])", re.I)
+
+    def _bare_metric_named(self, request: str, name: str = "") -> str:
+        """지표를 말한 꼴로 고친 문장, 또는 그대로. 받는 것은 허용 목록이다: 자원 낱말 하나, 대상(name 또는 문장의 이름 하나), 그리고 나머지가
+        기간·추이·묻는 말뿐일 때.
+        The sentence with its metric named, or as it was. An allow-list: one resource word, an object (`name` or one name in the
+        sentence), and nothing else but period, trend and asking words."""
+        text = request or ""
+        if len(text) > 200:
+            return request
+        said = list(self._BARE_RESOURCE.finditer(text))
+        if len(said) != 1:
+            return request
+        given = (name or "").strip()
+        plain = trend.without_whole_period(text)
+        plain = timeofday.without_time_of_day(plain) or plain           # "9am-6pm" is shaped like a name
+        named = [t for t in dict.fromkeys(sum(scope.candidates(plain), [])) if t.lower() != given.lower()]
+        if (given and (named or given.lower() in overall._GENERIC_NAMES)) or (not given and len(named) != 1):
+            return request
+        series = self._SERIES_ASK.search(text) or trend.whole_period(text) or self._parse_time_range(text)
+        # A kind word beside a bare resource is another question ("storage 클러스터") unless a series is asked.
+        if not series and (not given or re.search(r"호스트|클러스터|(?<![a-z])(?:host|cluster)s?(?![a-z])", text, re.I)):
+            return request
+        rest = text[:said[0].start()] + " " + text[said[0].end():]
+        for obj in [given] + named:
+            if obj:
+                rest = re.sub(r"(?<![a-z0-9_.\-])" + re.escape(obj) + r"(?![a-z0-9_\-])", " ", rest, flags=re.I)
+        rest = trend.without_whole_period(rest)
+        rest = timeofday.without_time_of_day(rest) or rest
+        # 요일은 한 낱말로 견준다: 묻는 말의 "요" 가 빠져 "월"·"일" 로 남았다. / A weekday is held as one word: with the "요" of asking words off it, "월" and "일" were left.
+        weekday = re.compile(r"(?<![가-힣])[월화수목금토일]요일(?:에는|에|의|은|는)?(?![가-힣])")
+        left = self._CARRY_LEFT.sub(" ", self._BARE_LEFT.sub(" ", weekday.sub(" ", rest))).split() + weekday.findall(rest)
+        if left:
+            # 남은 낱말은 기간 읽기가 쓰는 말이어야 한다("9월 21일", "새벽"): 빼면 읽은 기간이 달라진다.
+            # What is left must be words the period reader uses: without them the period is another one.
+            if len(left) > 6 or not self._reads_the_words(text, left, int(time.time() * 1000)):
+                return request
+        kind = said[0].lastgroup
+        if kind in ("disk", "net") and "%" in text:
+            return request                      # these two are read in GB and KBps: "90% 초과" would be counted as 90 GB
+        full = text[:said[0].start()] + self._RESOURCE_METRIC[kind] + text[said[0].end():]
+        key = self._detect_stat_key(text)
+        if key is not None and (kind == "cpu" or key == self._detect_stat_key(full)):
+            return request                      # already read as asked
+        return full
+
+    _BARE_MEMORY = ("memory", "mem", "ram", "메모리", "램")
+    # 맨 CPU 낱말도 같은 이유로 사용률이다(#1054): 표에 맨 "cpu" 가 없어 아래 unknown_metric_field 가 "CPU" 를 모르는 지표로 막았을 것이다.
+    # A bare CPU word reads as usage for the same reason (#1054): the table has no bare "cpu", so the unknown-field check
+    # would have refused metric="CPU".
+    _BARE_CPU = ("cpu", "씨피유", "프로세서", "processor")
+
+    def bare_memory_metric(self, request: str, metric: str) -> str:
+        """metric 칸이 맨 메모리(또는 CPU) 낱말 하나이고 문장(request)이 지표를 말하지 않을 때만 "memory usage"("cpu usage") -- 문장이
+        CPU ready·디스크 지연을 말했는데 칸의 "memory" 가 이겨 말없이 메모리 사용률이 됐다(#1043 QA r5 P2-C). 그 밖에는 칸을 그대로 둔다.
+        A bare memory (or CPU) word in the metric field reads as usage only when the sentence names no metric of its own."""
+        low = (metric or "").strip().lower()
+        if low not in self._BARE_MEMORY and low not in self._BARE_CPU:
+            return metric
+        from . import vmotion
+        try:
+            said = vmotion._names_a_metric(self, self._BARE_USE.sub(" ", request or ""))
+        except Exception:
+            said = True
+        return metric if said else ("memory usage" if low in self._BARE_MEMORY else "cpu usage")
+
+    def field_key(self, request: str, key: str) -> bool:
+        """metric 칸의 아는 statKey 를 그 키 그대로 쓸 것인가. 문장에 지표가 없으면 칸이 유일한 말이다. 있으면 main 처럼 합친 문장이 정하되, 되읽으면
+        다른 키가 되는 칸(mem|consumed_average, vgpu, capacity …)은 문장이 다른 자원을 말하지 않는 한 그대로 쓴다.
+        Whether a known statKey of the metric field is used as it is. With no metric in the sentence the field is the only word on it.
+        Otherwise the joined sentence decides, as on main; a key whose word reads back as another one is still used, unless the
+        sentence speaks of another resource."""
+        def family(word: str) -> str:
+            return next((k for k, rx in (("gpu", r"gpu|지피유"), ("cpu", r"cpu|processor|씨피유|프로세서|ready|레디"), ("mem", r"mem|ram|메모리|램"), ("net", r"net|네트워크")) if re.match(rx, word, re.I)), "disk")
+        said = {family(m.group(0)) for m in self._METRIC_SUBJECT.finditer(request or "")}
+        if not said and not self._sentence_names_table_metric(request):
+            return True
+        back = self._detect_stat_key(suggest._METRIC_WORD[key])
+        same = back == key or {back, key} <= set(overall.CPU_KEYS)
+        return not same and (not said or family(re.sub(r"^v(?=gpu)", "", key)) in said)
+
+    # 지표 이름이 아니라 "무엇을 재는지" 를 말하지 않는 칸 값 -- 비어 있는 것과 같이 본다(종류 기본값 그대로): 모델은 "사용률 추이" 에
+    # metric="usage"·"performance" 를 자주 붙인다. 이 낱말만으로 된 칸은 막지 않는다.
+    # Field values that name no measure at all count as empty (the kind default stays): the model often sends metric="usage"
+    # or "performance" with a usage trend. A field made only of these words is not refused.
+    # 기간·추세·집계 낱말도 무엇을 재는지 말하지 않는다(#1056 QA r1 P3-1: metric="사용률 추이"·"지난 24시간"·"avg" 가 no_metric 이었다).
+    # Period, trend and aggregate words name no measure either (QA r1 P3-1: metric="사용률 추이", "지난 24시간", "avg" ended in no_metric).
+    _VAGUE_FIELD = frozenset(("usage", "utilization", "utilisation", "performance", "perf", "metric", "metrics", "stat", "stats",
+                              "value", "values", "%", "percent", "pct", "성능", "사용률", "사용량", "사용", "지표", "값", "수치", "현황", "상태",
+                              "추이", "추세", "흐름", "변화", "이력", "trend", "trends", "history", "graph", "chart", "그래프", "차트",
+                              "avg", "average", "평균", "max", "maximum", "최대", "min", "minimum", "최소", "peak", "피크", "sum", "total",
+                              "합계", "전체", "current", "latest", "now", "현재", "최근", "지난", "과거", "last", "past", "recent",
+                              "hour", "hours", "hr", "hrs", "day", "days", "week", "weeks", "month", "months", "시간", "일", "주",
+                              "분", "개월", "달", "동안", "간", "기간", "period", "over", "the", "of", "in", "for", "and",
+                              "time", "series", "시계열", "all", "overall", "summary", "요약",
+                              # 사용률의 다른 표기와 자리 채움 값도 무엇을 재는지 말하지 않는다(A 리뷰 #1056 4번: 사용율·이용률·점유율·
+                              # resource usage·None·auto 가 no_metric 이었다). / Other spellings of usage and placeholders (A's
+                              # review of #1056, item 4): 사용율, 이용률, 점유율, resource usage, None, auto stopped with no_metric.
+                              "사용율", "이용률", "점유율", "리소스", "자원", "resource", "resources",
+                              "none", "null", "n/a", "na", "auto", "any", "default", "기본", "없음"))
+    # 데이터스토어의 "용량·공간" 은 종류 기본값(diskspace|used)이 답이다 -- 데이터스토어 질문에만(VM 의 "용량" 은 CPU 기본값으로 떨어지므로 막는다).
+    # Storage words on a datastore are answered by the kind default (diskspace|used); only there -- on a VM "용량" fell to CPU.
+    _STORAGE_FIELD = frozenset(("용량", "capacity", "storage", "스토리지", "space", "공간", "disk", "디스크", "datastore", "데이터스토어",
+                                "used", "free", "여유", "소비", "consumed", "provisioned", "할당"))
+    _DATASTORE_DEFAULT = "diskspace|used"
+
+    def _sentence_names_table_metric(self, request: str) -> bool:
+        """문장이 지표 낱말 표의 **구절**(두 낱말 이상: "네트워크 사용량", "디스크 지연", "cpu ready")이나 수식 없는 "지연 추이" 를 말하는가.
+        맨 낱말 하나("메모리", "latency")는 세지 않는다 -- "esx08 메모리 경합 추이" 의 "메모리" 가 표에 맞아 metric="memory contention" 을
+        지나가게 했고(#1056 QA r2 P1-A), vmotion._names_a_metric 의 맨 지표 낱말(memory·swap·net·disk)은 표에 없는 지표를 말한
+        문장도 "지표를 말했다" 로 읽었다. 맨 memory/CPU 칸은 bare_memory_metric 이 따로 다룬다.
+        Whether the sentence names a multi-word phrase of the metric table or an unqualified "지연 추이". A single bare word
+        ("메모리", "latency") does not count: it let metric="memory contention" through on "esx08 메모리 경합 추이" (QA r2 P1-A),
+        and vmotion._names_a_metric's bare words read sentences about unknown metrics as naming one."""
+        # 구절은 원문에서 찾는다 -- 맨 "사용률·사용량" 을 지운 뒤 보면 "네트워크 사용량" 구절이 사라진다(두 낱말 구절만 세므로 지울 까닭이 없다).
+        # Phrases are matched on the sentence as is: stripping the bare "사용률·사용량" first lost "네트워크 사용량" itself.
+        low = (request or "").lower()
+        if not low.strip():
+            return False
+        if self._bare_latency_trend(low):
+            return True
+        if type(self)._STAT_KEY_KEYS is None:
+            type(self)._STAT_KEY_KEYS = sorted(self._STAT_KEYS, key=len, reverse=True)
+        low_ns = low.replace(" ", "")
+        for w in type(self)._STAT_KEY_KEYS:
+            if " " in w.strip() and (w in low or w.replace(" ", "") in low_ns):
+                return True
+        return False
+
+    # 이름꼴 낱말(글자와 **숫자**가 섞임: esx08, ks-mgmt-cl01, esx09-holodeck-911b)은 대상이지 지표가 아니다 -- 문장에도 그대로 있을 때만.
+    # 점·줄표·밑줄만으로 이름꼴을 보면 vSphere 카운터 이름(mem.usage.average, mem_contention, memory-contention)이 이름이 되어
+    # 칸 전체가 "지표를 말하지 않음" 으로 읽혀 CPU 기본값이 나갔다(#1056 QA r3 P1).
+    # A name-shaped word (letters mixed with digits) is the object, not a metric -- and only when the sentence has it too.
+    # Dots, hyphens or underscores alone made vSphere counter names (mem.usage.average, mem_contention) look like names (QA r3 P1).
+    _NAME_SHAPED = re.compile(r"(?=.*[a-z])(?=.*[0-9])[a-z0-9][a-z0-9._-]*")
+
+    def unknown_metric_field(self, metric: str, request: str = "", stat_key: Optional[str] = None, name: str = "") -> bool:
+        """metric 칸에 값이 있는데 지표 낱말 표(_STAT_KEYS)의 어느 낱말도 들어 있지 않으면 True -- 그대로 두면 문장 쪽의 종류 기본값(CPU)이 이겨
+        metric="memory contention"·"swap"·"net usage" 가 말없이 CPU 사용률로 답했다(#1054, 158·main 둘 다; 규칙 1). 맨 memory/CPU 는
+        bare_memory_metric 이 먼저 사용률로 바꾸고, 무엇을 재는지 말하지 않는 낱말만의 칸(_VAGUE_FIELD)과 빈 칸은 모르는 것이 아니다.
+        문장(request)이 지표를 말하면 문장이 이긴다(#1043 r5; #1056 QA r1 P2-1 -- "esx08 네트워크 사용량 추이" + metric="network" 가 no_metric
+        이었다). 문장을 되읊은 낱말(이름·기간)은 칸의 뜻이 아니다. 데이터스토어 기본값(stat_key)이 답인 저장소 낱말만의 칸도 아는 칸이다(P2-2).
+        True when the metric field has a value that contains no word of the metric table: left alone, the sentence's kind default
+        (CPU) won and metric="memory contention" was answered as CPU usage (#1054). Bare memory/CPU are mapped first; a field of
+        vague words only, or an empty one, is not unknown. A sentence that names a metric wins (QA r1 P2-1); words echoing the
+        sentence are not the field's meaning; storage words answered by the datastore default are known (P2-2)."""
+        low = (metric or "").strip().lower()
+        if not low:
+            return False
+        # 맨 memory/CPU 낱말은 아는 칸이다: 문장이 지표를 말하지 않으면 bare_memory_metric 이 사용률로 바꿨고, 말했으면 문장이 이긴다
+        # (#1043 r5 P2-C) -- 158 에서 metric="memory" + "CPU ready 추이" 가 모르는 칸으로 읽혀 카탈로그로 빠졌다.
+        # A bare memory/CPU word is a known field: mapped to usage when the sentence names no metric, otherwise the sentence
+        # wins (#1043 r5 P2-C); on 158 metric="memory" with "CPU ready 추이" was read as unknown and fell to the catalog.
+        if low in self._BARE_MEMORY or low in self._BARE_CPU:
+            return False
+        # 문장이 표의 지표 구절을 말했으면 칸은 보지 않는다(#1043 r5 "문장이 이긴다"; QA r1 P2-1). 맨 낱말 하나는 세지 않는다(QA r2 P1-A).
+        # The sentence naming a table phrase wins (QA r1 P2-1); a single bare word does not count (QA r2 P1-A).
+        if self._sentence_names_table_metric(request):
+            return False
+        name_low = (name or "").strip().lower()
+        req_low = (request or "").lower()
+        words = [w for w in re.findall(r"[a-z0-9가-힣%|_.:/-]+", low) if re.search(r"[a-z0-9가-힣%]", w)]
+        # 낱말이 하나도 없는 칸("?", "*", "-")은 빈 칸이다 -- 표 대조로 떨어져 no_metric 이었다(A 리뷰 #1056 4번).
+        # A field with no word at all ("?", "*", "-") is empty; it fell to the table check and stopped (A's review, item 4).
+        if not words:
+            return False
+
+        def says_nothing(w: str) -> bool:
+            # 숫자·"24h" 꼴, 대상 이름(name 인자, 또는 문장에도 있는 이름꼴 낱말)도 무엇을 재는지 말하지 않는다 -- 문장에 있는 낱말이면
+            # 다 빈 칸으로 보던 규칙은 "esx08 swap 추이" + metric="swap" 을(QA r2 P1-A), 숫자 없는 이름꼴은 "mem.usage.average" 를
+            # 지나가게 했다(QA r3 P1).
+            # Numbers, "24h", the object name (the name argument, or a name-shaped word the sentence has too) say nothing;
+            # "any word of the sentence" let "swap" through (QA r2 P1-A), name shapes without a digit let "mem.usage.average"
+            # through (QA r3 P1).
+            return (w in self._VAGUE_FIELD or bool(re.fullmatch(r"\d+[a-z가-힣%]*", w)) or w == name_low
+                    or (bool(self._NAME_SHAPED.fullmatch(w)) and w in req_low))
+        if words and all(says_nothing(w) for w in words):
+            return False
+        if stat_key == self._DATASTORE_DEFAULT and words and all(says_nothing(w) or w in self._STORAGE_FIELD for w in words):
+            return False
+        if self._EN_RANK_BY.fullmatch(low) or self._bare_latency_trend(low):
+            return False
+        if type(self)._STAT_KEY_KEYS is None:
+            type(self)._STAT_KEY_KEYS = sorted(self._STAT_KEYS, key=len, reverse=True)
+        low_ns = low.replace(" ", "")
+        # 카운터 이름꼴(cpu.usage, cpu_usage, mem.usage.average)은 점·밑줄을 띄어 표와 대조한다(#1059 3번). mem_contention 처럼 표에
+        # 없는 쪽은 그대로 모르는 칸이다. / Counter names compare with dots and underscores as spaces (#1059 item 3); mem_contention
+        # stays unknown.
+        low_dot = self._counter_spaced(low)
+        return not any(w in low or w.replace(" ", "") in low_ns or w in low_dot for w in type(self)._STAT_KEY_KEYS)
+
+    def _forget_unless_changed(self, seen) -> None:
+        """끝난 호출이 읽은 기억이 아직 그대로면 지운다 -- 그 사이 다른 호출이 다시 적었으면 그것을 둔다(#1043 QA P2-1).
+        Forget the carried metric only if it is still the one this call read; a call beside it may have written it since."""
+        if getattr(self, "_last_metric", None) is seen and seen is not None:
+            self._last_metric = None
+
+    def _note_carried(self, out, word: str) -> None:
+        """이은 답의 첫 줄 덧말 -- 상한 안에서만: 온 문장, 짧은 문장, 그래도 넘으면 used 에만. 답은 이미 상한 사다리를 거쳤으므로
+        덧말을 그냥 붙이면 그만큼 넘쳤다(158, 상한 1,500 에서 1,548 -- #1036 B 사후 리뷰 P2).
+        The carried answer's first-line note, only within the cap: full, short, else in `used` only; the answer had already
+        been fitted, so prepending it overflowed (158: 1,548 at a 1,500 cap, B's post-merge review of #1036)."""
+        if not isinstance(out, dict) or not isinstance(out.get("reply"), str):
+            return
+        used = out.get("used") if isinstance(out.get("used"), dict) else None
+        cap = self.config.max_response_chars
+        reply = out["reply"]
+        if used is not None:
+            used["carried_metric"] = word
+        for head in (f"(앞 답의 지표 '{word}' 로 읽음 -- 다른 지표는 지표 이름을 붙여 물어 주세요.)\n",
+                     f"(앞 답의 지표 '{word}' 로 읽음)\n", ""):
+            out["reply"] = head + reply
+            if not cap or wire_len(out) <= cap:
+                return
+        if used is not None:
+            used.pop("carried_metric", None)
+
+    # 지표 낱말 없이 이어 묻는 추이("esx09-holodeck-911b 사용 추세 지난 24시간동안")는 앞 답의 지표를 잇는다 -- 159 12-11:
+    # "VM 메모리 사용률 상위 5개" 바로 뒤의 이 문장이 종류 기본값(CPU 사용률)으로 답했다. 잇는 것은 15분 안, 앞 답이 지표를
+    # 낱말로 말했고(CPU 기본값이 아님) 그 답에 이 문장의 객체 이름이 나왔을 때만; 이은 답은 첫 줄에 그렇다고 적는다.
+    # A trend asked with no metric word right after a metric answer that showed the object carries that metric (159
+    # 12-11: memory top 5, then "<vm> 사용 추세" answered CPU). Only within 15 min, for a non-CPU metric the earlier
+    # sentence named, when this sentence's object was in that answer; the first line says so.
+    _CARRY_SECONDS = 900
+    # 추세·추이 낱말이 있어야 잇는다("사용" 만으로는 "사용 중인 데이터스토어"·"사용자" 가 걸렸다, #1036 QA P2-1).
+    # A trend word is required: "사용" alone caught "사용 중인 데이터스토어" and "사용자" (#1036 QA P2-1).
+    _CARRY_ASK = re.compile(r"추세|추이|(?<![a-z])trends?(?![a-z])", re.I)
+    # 다른 경로가 답하는 낱말이 있으면 잇지 않는다: vMotion 횟수(#767 O-48), 관계도·그림, 용량·목록·히트맵·알림(#1036 QA P1-1·P1-2·P2-1).
+    # Words another route answers stop the carry: vMotion counts, relationship drawings, capacity, lists, heatmaps, alerts.
+    _CARRY_NOT = re.compile(r"vmotion|브이모션|관계|토폴로지|topology|그려|그래프|graph|차트|chart|다이어그램|diagram|(?<!사)용량|capacity"
+                            r"|목록|list|히트맵|heatmap|알림|알람|alert|이벤트|event|느려|드롭|drop|스냅샷|snapshot", re.I)
+    # 자원을 말하지 않은 "사용률·사용량" 은 지표 낱말이 아니다 -- 그대로 두면 "esx08 사용률 추이" 가 늘 CPU 였다(P2-2).
+    # A bare "사용률·사용량" names no resource: left in, "esx08 사용률 추이" was always CPU (P2-2).
+    _CARRY_LEFT = re.compile(
+        # 긴 꼴을 먼저 -- "지난" 이 먼저 지워지면 "지난주" 의 "주" 가 남아 잇지 않았다(#1036 QA r3 P2).
+        # Longer forms first: "지난" taken first left the "주" of "지난주" behind (QA r3 P2).
+        r"이번\s*주|지난\s*주|저번\s*주|지난\s*달|지난|최근|과거|어제|오늘|그제|하루"
+        r"|\d+\s*(?:분|시간|일|주일|주|개월|달)(?:\s*(?:동안|간|치))?"
+        r"|\d+\s*(?:hours?|hrs?|h|days?|d|weeks?|w|mins?|minutes?)(?![a-z])|동안|부터|까지|지금"
+        r"|(?<![a-z])(?:last|past|recent|hours?|days?|weeks?|for|the|in|of|show|me)(?![a-z])"
+        r"|사용\s*(?:률|량)?|추세|추이|(?<![a-z])(?:usage|trends?)(?![a-z])"
+        r"|보여\s*(?:줘|주세요|줄래)?|알려\s*(?:줘|주세요|줄래|줄\s*수\s*있어)?|확인\s*(?:해\s*(?:줘|주세요))?|조회|봐\s*(?:줘|주세요)"
+        r"|궁금해(?:요)?|어때(?:요)?|있어|어떻게\s*돼|좀|는|은|의|이|가|를|을|도|요|만|[?.!,~\s()]", re.I)
+    _BARE_USE = re.compile(r"(?<![가-힣a-z])사용\s*(?:률|량)?(?![가-힣])")
+
+    def _carried_metric(self, request: str, name: str):
+        last = getattr(self, "_last_metric", None)
+        if not last or time.monotonic() - last[2] > self._CARRY_SECONDS:
+            return None
+        from . import vmotion
+        text = request or ""
+        if not self._CARRY_ASK.search(text) or self._CARRY_NOT.search(text):
+            return None
+        if vmotion._names_a_metric(self, self._BARE_USE.sub(" ", text)):
+            return None
+        key, rows = last[0], last[1]
+        low = text.lower()
+        tokens = [t for t in re.findall(r"[a-z0-9][a-z0-9._-]{2,}", low) if re.search(r"[a-z]", t) and re.search(r"\d|-|\.", t)]
+        # 허용 목록(KOREAN-PHRASING-CHECKLIST "새 답은 허용 목록"): 이름·기간·"사용(률·량)"·추세 낱말·묻는 말·조사를 떼고 남는 것이
+        # 없을 때만 잇는다 -- 막는 목록이던 2회차는 "스토리지 사용률 추이"·"vCPU 사용 추이"·"상태 추이" 를 메모리로 답했다(#1036 QA r2).
+        # Allow-list: only when nothing is left after the names, the period, "사용(률·량)", the trend word, asking words and
+        # particles; the block list let "스토리지 사용률 추이" and "상태 추이" carry memory.
+        if name and len(name) >= 3:
+            tokens.insert(0, name.lower())
+        # 앞 답의 행 이름과 이름으로 맞춘다(같거나 FQDN 의 호스트 부분) -- 부분 문자열은 "vm1" 이 vm10 에 걸렸다(P3-1).
+        # Matched against the earlier answer's row names (equal, or the host part of an FQDN): a substring took vm1 for vm10.
+        # 짧은 이름과 FQDN 은 양쪽으로 맞춘다 -- 운영자는 esx08 로, 답은 esx08.rainbow.lab 로 적어 서로 바꿔 부르면 잇지 못했다(#1039 QA P2-1).
+        # Short names and FQDNs fit both ways: asked "esx08", answered "esx08.rainbow.lab", the mixed call did not carry (P2-1).
+        def fits(a: str, b: str) -> bool:
+            return slowdown.name_fits(a, b) or slowdown.name_fits(b, a)
+        # 측정은 name 객체로 하므로, name 을 줬으면 그것이 앞 답에 있어야 한다 -- 문장의 다른 이름이 맞아 name 객체에
+        # 앞 지표를 붙였다("name=ks-cam, esx09-holodeck-911b 사용 추세" → ks-cam 메모리, #1039 QA P3-2).
+        # The `name` object is the one measured, so a given name must be in the earlier answer (QA P3-2).
+        if name and len(name) >= 3 and not any(fits(name.lower(), r.lower()) for r in rows):
+            return None
+        hit = next((t for t in tokens if any(fits(t, r.lower()) for r in rows)), None)
+        if hit is None:
+            return None
+        # 앞 답의 행 이름으로 맞은 이름(과 같은 객체의 다른 꼴)만 뗀다 -- 이름처럼 생긴 측정 낱말("co-stop")은 남아 막는다.
+        # Only the matched name and other spellings of it are removed: a name-shaped measure word ("co-stop") stays.
+        same = sorted({t for t in tokens if t == hit or fits(t, hit)}, key=len, reverse=True)
+        rest = low
+        for t in same:
+            rest = rest.replace(t, " ")
+        # 지표 낱말은 문장 속 가장 긴 꼴 뒤에 -- 짧은 꼴 뒤에 넣으면 FQDN 가운데로 들어갔다("esx08 메모리 사용률.rainbow.lab", QA r2 P3).
+        # The metric word goes after the longest spelling in the sentence; after the short one it split the FQDN.
+        hit = next((t for t in same if t in low), hit)
+        rest = self._CARRY_LEFT.sub(" ", rest)
+        if re.search(r"[0-9a-z가-힣]", rest):
+            return None
+        # 사람이 읽을 낱말: "…사용률" 이 든 것을 먼저, 그다음 짧은 것("램 사용" 보다 "메모리 사용률").
+        # The word shown: one with "사용률" first, then the shortest.
+        words = sorted((w for w, k in self._STAT_KEYS.items() if k == key and re.search(r"[가-힣]{2}", w)),
+                       key=lambda w: ("사용률" not in w, len(w)))
+        if not words:
+            return None
+        word = words[0]
+        text = self._BARE_USE.sub(" ", text)
+        low = text.lower()
+        if hit in low:
+            at = low.index(hit) + len(hit)
+            return re.sub(r"\s+", " ", text[:at] + f" {word}" + text[at:]).strip(), word
+        return re.sub(r"\s+", " ", f"{word} {text}").strip(), word
+
+    @staticmethod
+    def _row_names(out) -> List[str]:
+        """The first cell of each table row of an answer (`reply` or `data.table`), and `data` rows' names."""
+        names: List[str] = []
+        texts = []
+        if isinstance(out, dict):
+            texts.append(str(out.get("reply") or ""))
+            d = out.get("data")
+            if isinstance(d, dict):
+                texts.append(str(d.get("table") or ""))
+            elif isinstance(d, list):
+                names += [str(r.get("name")) for r in d if isinstance(r, dict) and r.get("name")]
+        for t in texts:
+            for line in t.splitlines():
+                m = re.match(r"\s*\|\s*([^|]+?)\s*\|", line)
+                if m and not re.fullmatch(r"[-: ]+", m.group(1)):
+                    names.append(m.group(1).strip("*` "))
+        return [n for n in names if n]
+
+    def _remember_metric(self, request: str, out) -> None:
+        # 지표를 낱말로 말한 성공한 답만 기억한다(다른 질문이 오면 지운다 -- 이어보기 paging 과 같은 수명 규칙).
+        # Only a successful answer whose sentence named a metric is kept; any other question clears it.
+        from . import vmotion
+        try:
+            ok = isinstance(out, dict) and out.get("ok") is not False and not out.get("error")
+            key = self._detect_stat_key(request) if ok and vmotion._names_a_metric(self, request) else None
+        except Exception:
+            key = None
+        rows = self._row_names(out) if key else []
+        # 한 객체의 추이 답은 표 첫 칸이 구간·평균이라 그 객체 이름이 행에 없다 -- 그 이름도 기억해야 같은 객체를 다시
+        # "사용량 추이" 로 물었을 때 잇는다(#1037 QA r2 P2-A: 추이 뒤 둘째 추이가 CPU 로 답했다).
+        # A one-object trend answer's first cells are periods and averages, so its object is remembered by name too.
+        if key and isinstance(out, dict):
+            used = out.get("used") if isinstance(out.get("used"), dict) else {}
+            for k in ("resolved_name", "resource"):
+                v = used.get(k)
+                if isinstance(v, str) and v.strip() and v.strip() not in rows:
+                    rows.append(v.strip())
+        if key and key not in vmotion._CPU_DEFAULTS and rows:
+            # 같은 지표면 앞 기억의 이름을 이어 둔다 -- 나란히 부른 두 호출("esx08 이랑 esx10 사용 추이")에서 먼저 끝난 쪽이 기억을
+            # 자기 이름 하나로 덮어, 다음 차례에 esx10 이 잇지 못했다(#1043 QA 하네스 R14·R4r). 지표가 다르면 새로 시작한다.
+            # Same metric: the earlier names are kept -- the call that finished first beside another overwrote the memory with
+            # its own name and the other object no longer carried (#1043 QA R14, R4r). Another metric starts afresh.
+            prev = getattr(self, "_last_metric", None)
+            stamp = time.monotonic()
+            # 이 호출이 읽은 뒤 형제 호출이 적은 같은 지표만 합친다 -- 차례로 부른 답(이은 답 포함)은 바꿔 적고 지금 시각을 받는다:
+            # 이은 답이 앞 시각을 물려받자 순위 15분 뒤 이어 묻는 둘째 추이가 CPU 로 끊겼다(#1043 QA r3 P2-B).
+            # Only a sibling's write since this call read is merged; a sequential answer, carried or not, replaces with now
+            # (inheriting the ranking's time cut the next follow-up at 15 minutes after the ranking, QA r3 P2-B).
+            if (prev and prev is not CARRY_SEEN.get() and prev[0] == key
+                    and stamp - prev[2] <= self._CARRY_SECONDS):
+                # 형제 호출이 적은 같은 지표: 이름을 합치되 그쪽 시각을 둔다(수명을 늘리지 않게).
+                # A sibling's write of the same metric: names merged, its time kept (no longer life).
+                rows = list(dict.fromkeys(list(prev[1]) + rows))[-200:]
+                stamp = prev[2]
+            self._last_metric = (key, rows, stamp)
+        else:
+            # 다른 질문·CPU 기본값은 기억을 지운다 -- 다만 이 호출이 읽은 뒤 나란히 돈 호출이 다시 적은 기억은 둔다: 메모리 순위 뒤
+            # CPU 순위와 이은 추이를 같은 턴에 부르면 CPU 순위가 뒤에 끝나며 이은 추이가 적은 메모리 기억을 비웠다(#1054, #1043 B P3-1).
+            # 호출 밖에서(CARRY_SEEN 이 비어 있을 때) 부르면 전처럼 지운다.
+            # Another question or the CPU default forgets the memory, except what a sibling call wrote since this call read it:
+            # a CPU ranking finishing after the carried trend in the same turn emptied the memory that trend had just written
+            # (#1054, B's #1043 P3-1). Called outside a tool call (CARRY_SEEN empty) it clears as before.
+            seen = CARRY_SEEN.get()
+            prev = getattr(self, "_last_metric", None)
+            if seen is None or prev is None or prev is seen:
+                self._last_metric = None
 
     async def _object_kinds(self, name: str) -> Dict[str, Any]:
         """이름이 정확히 맞는(slowdown.name_fits: 같거나 FQDN 의 호스트 부분) 지금 있는 객체들의 종류. 읽기 실패는 실패로.
@@ -11759,6 +16630,31 @@ class ToolService:
         except ArgumentError as exc:
             return bad_argument(exc, query)
         request = self.gpu_alias(request)
+        # "esx08 말고 esx09 알림" 은 esx09 의 알림이다: 둘 다의 알림이었다(#1195). / The alerts of esx09; those of both were given.
+        # 원인·해결 방법을 묻는 갈래는 전체를 내고 빼지 않았다고 말한다: 그대로 둔다(#1243). / The branch with how to fix them gives all and says so: left as it is.
+        if self._detect_alert_query(request) is not None and not self._asks_alert_fix(request):
+            asked, kept = self._alerts_instead(request, name)
+            if asked != request:
+                again = functools.partial(self._query_routed, request=asked, name=kept, query=query, select=select, limit=limit, sort=sort, top=top)
+                out = await again(budget=budget)
+                # 남은 이름이 객체가 아니거나 조회가 실패하면("all objects, unfiltered") 전체 알림이고, 거기에는 빼라는 esx08 도 있다. / With no object of the name kept, or its lookup failed, it is all alerts, those of the one set aside among them.
+                if isinstance(out, dict) and "전체 알림(all objects" in str(out.get("reply")):
+                    lead = self._alerts_without(request, [n for n in self._alert_name_tokens(request) if n not in self._alert_name_tokens(asked)])
+                    out = await again(budget=max((budget or self.config.max_response_chars) - wire_len(lead), 1)) if lead else out
+                    if lead and isinstance(out, dict) and isinstance(out.get("reply"), str):
+                        out["reply"] = lead + out["reply"]
+                return out
+            said = self._alert_name_tokens(request)
+            if said and {n.lower() for n in said} <= _names_kept_in(request, polite=True) and (not name or name.strip().lower() in {n.lower() for n in said}):
+                request, name = self._without_names(request, said), ""          # "esx08 제외하지 마세요 알림": 전체다 / of all of them
+        within = self._alerts_within(request, name) if self._detect_alert_query(request) is not None else None
+        if within is not None:
+            lead, asked, kept = within
+            out = await self._query_routed(request=asked, name=kept, query=query, select=select, limit=limit, sort=sort, top=top,
+                                           budget=max((budget or self.config.max_response_chars) - wire_len(lead), 1))
+            if isinstance(out, dict) and isinstance(out.get("reply"), str) and not out.get("error"):
+                out["reply"] = lead + out["reply"]
+            return out
         # "다음 변화점 보여줘": 느려진 대상의 다음 T ±2시간 그래프(slowchart.py, 2026-10-30) -- 맡긴 변화점이 있을 때만,
         # 목록의 "나머지 보여줘" 보다 먼저. / "Next change point": the next T ±2h chart, only while one is pending.
         if slowchart.asks_next(request) and (not name or slowchart.pending_for(name)):
@@ -11768,14 +16664,33 @@ class ToolService:
             return self._next_page(budget)
         paging.clear()
         slowchart.clear()
+        # "bvx-mcp 실사용 용량" 은 디스크 사용량이다: 카탈로그가 CPU 용량(MHz)을 냈다(158 12-28). / A VM's used capacity is its disk's; the CPU's MHz were given.
+        out = await vm_space.answer(self, request, name, budget)
+        if out is not None:
+            return out
+        request = vm_space.as_disk_usage(request)
+        # 문장 전체의 꼴로 읽는 물음들(159 12-29, asked_shapes). / Questions read by the shape of the whole sentence.
+        out = await asked_answers.answer(self, request, name, budget)
+        if out is not None:
+            return out
+        cause = asked_shapes.alert_cause(request)
+        if cause != request:
+            blocked = unsupported_topic(request)
+            if blocked is not None and blocked.key == "documentation":
+                request = cause
 
         # 1-연결 끊김) "호스트가 Not Responding 된 원인" 은 주제 게이트보다 먼저
         #    본다. 게이트의 문서 낱말에 "원인이 뭐" 가 있어 이 질문이 vCenter 문서
         #    검색으로 넘어갔을 것이다. 해결 "방법"·"절차" 를 묻는 문장은 문서
         #    질문이 맞으므로 게이트에 맡긴다.
+        disconnect_declined = False
         if (self._asks_about_disconnect(request)
                 and not any(w in request.lower() for w in ("방법", "절차", "how to", "kb"))):
-            return await self._disconnect_query(request, name, budget)
+            # None: a glued device name that is no host -- the steps below answer it as main did.
+            out = await self._disconnect_query(request, name, budget)
+            if out is not None:
+                return out
+            disconnect_declined = True
         # 1-알림 권고) "<알림 이름> 알림 조치 방법은?" -- 게이트의 "조치 방법" 에 걸리기 전에.
         #    질문에 실제 알림 정의 이름이 없으면 None 이라 아래로 그대로 간다.
         #    상세·원인·"어떤" 을 물으면 권고보다 먼저 그 알림의 증상을 객체별로(_alert_detail_query).
@@ -11794,8 +16709,19 @@ class ToolService:
             fix_body = self._detect_alert_query(request)
             fix_op = self.index.get("post_suite_api_api_alerts_query")
             if fix_op is not None and fix_body and fix_body.get("startTimeRange"):
-                return await self._alert_summary(request, fix_op, fix_body, budget,
-                                                 name=name or "", fix=True)
+                if self._hours_beyond(request, name).startswith(("간밤", "지난")):
+                    return self._end_unread(request, name)          # "간밤 2시 배포 이후 esx08 장애 해결 방법": 낮 2시의 알림이었다 / were the alerts of the afternoon
+                # 문장 속 대상을 읽지 않아 "어제 esx08 알림 원인" 이 인프라 전체의 알림이었다(#1243 QA 2회차). / The object named in the sentence was not read, and all of the
+                # infrastructure's alerts were given for it.
+                if name and self._argument_left_out(request, name):
+                    name = ""
+                found, asked_as, known_w, failed_w = await self._alert_sentence_names(request) if not name else ([], request, {}, [])
+                without = self._alerts_without(request, found)
+                if without or any(re.search(rf"(?<![A-Za-z0-9_.\-]){re.escape(n)}\s*(?:을|를|은|는|만)?\s*(?:제외|이?외(?:의|에|에는)?\s)", request) for n in found):
+                    # "어제 esx08 외 2대 알림 원인"·"esx08 제외 없이": 그 esx08 만이 아니다. 전처럼 전체. / Not of esx08 alone; all of them, as it was.
+                    return await self._alert_summary(request, fix_op, fix_body, budget, lead=without, fix=True)
+                scoped = (await self._alert_scoped(asked_as, fix_op, fix_body, budget, found, known=known_w or None, failed=failed_w or None, fix=True)) if found else None
+                return scoped if scoped is not None else await self._alert_summary(request, fix_op, fix_body, budget, name=name or "", fix=True)
 
         # 2) 이 서버가 다루지 않는 주제는 검색보다 먼저 걸러낸다. 없는 것을
         #    찾겠다고 인덱스를 뒤지면 엉뚱한 오퍼레이션을 호출하고, 사용자에게는
@@ -11806,6 +16732,10 @@ class ToolService:
         if docs is not None:
             return docs
         blocked = unsupported_topic(request)
+        # 트러블슈팅 방법 꼴은 이름 없는 문장의 것이다 -- 이름을 name 인자로 따로 넘긴 "트러블슈팅 알려줘" 는 main 의 그 객체 알림(R981b P2-2).
+        # The troubleshooting how-to shape is for nameless sentences; with a separate name argument, main's alerts (R981b P2-2).
+        if name and blocked is not None and blocked.key == "documentation" and troubleshoot_howto_only(request):
+            blocked = None
         # 2-문서) 문서 코퍼스(API_DOCS_DB)가 켜져 있으면 문서 질문은 거기서 찾아 답한다.
         #    찾은 것이 없으면 전처럼 게이트 안내 -- 코퍼스에 없다고 "없다" 고 답하지 않는다.
         if self.config.docs_db and (self._asks_docs(request)
@@ -11829,8 +16759,8 @@ class ToolService:
                 slowdown.asks(request, name or "") or netdrop.asks(request, name or "")
                 or vmotion.asks(request, name or "")):
             judged = slowdown._AGO.sub(" ", request)
-        unread = self._unread_time(judged, masked_ok=bool(name) and self._detect_stat_key(request) is not None,
-                                   name=name or "")
+        unread = self._unread_at_the_door(judged, masked_ok=bool(name) and self._detect_stat_key(request) is not None,
+                                          name=name or "")
         if unread is not None:
             return unread
         # 2-GPU 운영) GPU 온도·전력·유휴·작업 순위 등(2026-10-14 질문 목록). 문서 게이트 뒤에 둔다
@@ -11841,7 +16771,7 @@ class ToolService:
         health = await self._health_reason_query(request, name or "", budget)
         if health is not None:
             return health
-        shared = await self._shared_routes(request, name or "", budget)
+        shared = await self._shared_routes(request, name or "", budget, disconnect_declined=disconnect_declined)
         if shared is not None:
             return shared
 
@@ -11864,7 +16794,7 @@ class ToolService:
         # 이름이 온 호출은 한 시계열을 묻는 문장일 때만 -- name + "vSAN 지연 알림 보여줘" 가 알림 길 대신 지연 시계열로 갔다(QA R2-1).
         # With a name only a one-series sentence: name + "vSAN 지연 알림 보여줘" went to the latency series, not the alerts.
         if self._asks_vsan_latency(request) and (not name or (
-                self._SERIES_ASK.search(request) and not self._NOT_ONE_SERIES.search(request))):
+                self._asks_one_series(request))):
             out = await self._vsan_latency_query(request, budget, name or "")
             if out is not None:
                 return out
@@ -11889,12 +16819,12 @@ class ToolService:
         # Seen before the name block: inside the no-name block only, "vSAN 클러스터 상태 보여줘" with the cluster as
         #   `name` fell to the named path and returned raw node status (ONLINE) while vSAN was RED (#387).
         if self._asks_vsan_usage_or_resync(request):
-            out = await self._vsan_query(request, budget)
+            out = await self._vsan_query(request, budget, name or "")
             # _vsan_query 는 name 을 받지 않고 vSAN 클러스터 전부를 답한다. vSAN 클러스터가 아닌 name("esx08")이 오면
             # 그 이름이 말없이 버려지므로 첫 줄에 적는다(A 리뷰 #399 P2 2, 규칙 1).
             # _vsan_query answers every vSAN cluster; a `name` that is not one ("esx08") would be dropped silently, so
             # the head line says so (A's review on #399).
-            short = (name or "").lower().split(".")[0]
+            short = first_label(name)      # 끝 공백이 든 name 이 "맞지 않아" 줄을 만들었다(#960 r3 N9)
             if short and isinstance(out, dict) and isinstance(out.get("reply"), str) and short not in out["reply"].lower():
                 # 잘라 인용한다(_said_names): 이 줄은 _vsan_query 가 표를 상한에 맞춘 뒤에 붙으므로 3,700자 `name` 이 상한
                 # 2,800 에서 4,766자를 만들었다(#767 O-39·O-40).
@@ -11909,6 +16839,17 @@ class ToolService:
         # sentence's one name goes down the named path below.
         if not name:
             name = self._sentence_object(request)
+        elif self._NOT_AN_OBJECT.fullmatch(name.strip()) and self._detect_optimization(request) is not None:
+            # 모델이 name 에 종류·판정 낱말("undersized", "VM")을 넣으면 이름 경로로 가 no_match 였다(#1164).
+            # A kind or verdict word in `name` ("undersized", "VM") took the named path to no_match (#1164).
+            name = ""
+        elif name and "줄여도" in request and (self._detect_optimization(request) or ("",))[0] == "rightsize" and await self._kinds_of(name) == {"VirtualMachine"}:
+            # "bvx-mcp 메모리 줄여도 돼?" 는 이름이 문장에만 있을 때와 같은 물음이다: 메모리 사용률 추이였다. / The same question as with the name in the sentence only.
+            return await self._optimization_query(request, *self._detect_optimization(request), name=name)
+        if name and self._asks_admission(request) and "ClusterComputeResource" in await self._kinds_of(name):
+            # "HA Admission Control … 어느 쪽이 맞아?" + name=클러스터 가 no_match 였다 -- 근거 표는 이름 없는 길에만 있었다(#1164).
+            # With name=<cluster> this was no_match: the evidence table was on the nameless path only (#1164).
+            return await self._ha_query(request, budget, name)
         if name:
             # 이름 + 알림 -> 그 대상의 알림 요약. 지표·카탈로그로 가면 "esx08 GPU 온도 알림 있어?"
             # 에 현재 온도 값이 나갔다(2026-10-12).
@@ -11918,6 +16859,10 @@ class ToolService:
             if (alert_body is not None and any(w in request.lower() for w in self._DEFINITION_WORDS)
                     and self.index.get("getAlertDefinitions") is not None):
                 return await self._alert_definitions_query(f'{request} "{name}"', budget)
+            if alert_body is not None and alert_op is not None and self._argument_left_out(request, name):
+                # "esx08 빼고 알림" 의 esx08 이 name 으로 오면 바로 그 esx08 의 알림이었다(#1195). / The esx08 of "esx08 빼고 알림" in `name`: its own alerts were given.
+                return await self._alert_summary(self._without_names(request, self._alert_name_tokens(request)), alert_op, alert_body, budget,
+                                                 lead=self._alerts_without(request, self._alert_name_tokens(request), every=True))
             if alert_body is not None and alert_op is not None:
                 # 인자 이름도 문장 이름과 같이 낱말로 읽고, 문장에만 있는 이름을 더한다 -- "esx08과 esx09 알림 현황" 에 모델이
                 # name="esx08" 만 넣으면 esx09 가 말없이 빠졌다(관리자 QA #447 F2).
@@ -11971,7 +16916,34 @@ class ToolService:
                 if out is not None:
                     return out
             stat_key = self._detect_stat_key(request)
-            if stat_key is not None:
+            # 이름 없는 ops_get_metric 이 넘긴 metric 칸이 표에 없는 값이면 여기서 멈춘다(#1054, QA r2 P1-B) -- 이름 있는 길과 같은
+            # 차례(전용 경로·알림 뒤, 카탈로그 → 넘김 → no_metric). ops_query 자체의 호출(칸 없음)은 그대로다.
+            # An unknown metric field handed over by the name-less ops_get_metric stops here (#1054, QA r2 P1-B), in the
+            # named path's order (after the routes: catalog, hand-over, no_metric). Plain ops_query calls have no field.
+            # 키가 없는 문장도 칸이 왔으면 여기서 멈춘다 -- #1059 뒤 경합·스왑 낱말이 문장의 키를 지우므로(stat_key None) 검사를 지나
+            # 검색으로 떨어져 no_match 가 됐다. / A sentence with no key stops here too when a field came: after #1059 the
+            # contention / swap words clear the sentence's key, and the check was skipped on the way to no_match.
+            field = METRIC_FIELD.get()
+            unknown = bool(field) and self.unknown_metric_field(field, METRIC_REQUEST.get() or request, stat_key, name)
+            if field and (unknown or stat_key is None):
+                out = await self._catalog_for_name(request, name, budget, field=unknown)
+                if out is not None:
+                    return out
+                moved = alert_checks.handover(request, name)
+                if moved is not None:
+                    return moved
+                return {"error": "no_metric",
+                        "detail": f"'{field if unknown else request}' 에서 지표를 알아내지 못했습니다.",
+                        "next_step": ("CPU 사용률 / CPU ready / 메모리 사용률 / "
+                                      "디스크 지연 중 하나로 말해 주세요.")}
+            # 영어 순위 꼴은 이름 붙은 지표 질문이 아니다 -- "top 5 hosts by memory" + name=클러스터 가 그 클러스터 자신의
+            # 메모리 시계열로 답했다(main 은 no_match, r4 P2-1). VM 순위는 위의 scope 경로가 이미 받았다. "… by cpu usage"·
+            # "… by memory usage" + name 은 main 도 그 시계열로 답하던 꼴인데 같이 막힌다(순위 질문에 객체 하나의 시계열이라
+            # 같은 틀린 답 -- r5 F2, 호스트 순위로 답하는 것은 후속).
+            # An English ranking is no named-metric question: with name=<cluster> "top 5 hosts by memory" answered the
+            # cluster's own memory series (main: no_match). "... by cpu usage" with a name was that series on main too and
+            # is stopped with it -- one object's series for a ranking question was the same wrong answer.
+            if stat_key is not None and not self._EN_RANK_BY.fullmatch(request.lower()):
                 out = await self._metric_query(request, name, stat_key,
                                                budget)
                 # 되묻기(name_ambiguous, #638)도 ok 다 -- offer 가 후보 칩을 지표 칩으로 덮어쓰면 고를 길이 사라진다.
@@ -11986,6 +16958,12 @@ class ToolService:
                             if stat_key == self._DS_LATENCY else []),
                         budget or self.config.max_response_chars, wire_len, asked=request)
                 return out
+            # 표에 없는 지표 낱말(경합·스왑·벌룬 …)은 카탈로그의 그 항목, 없으면 no_metric 으로 멈춘다(#1059; A 리뷰 #1056 1번) --
+            # 검색으로 떨어진 no_match 는 "무엇을 못 읽었는지" 를 말하지 않았다.
+            # A metric word the table lacks is the catalog's item or stops with no_metric (#1059; A's item 1): the search's
+            # no_match did not say what was not read.
+            if stat_key is None and self._other_metric_said(request.lower()):
+                return await self._other_metric_answer(request, name, None, budget)
             # 지표가 아니면 카탈로그(속성 포함)로: "esx08 BIOS 버전".
             out = await self._catalog_for_name(request, name, budget)
             if out is not None:
@@ -12001,7 +16979,7 @@ class ToolService:
             # 기간 대비 비교(종류 특정 없음) -> 용량·성능·장애 한 표. 알림 감지보다
             # 먼저 -- "장애" 낱말에 걸려 지난달 알림 목록만 나갔다(질문 18).
             if self._asks_to_compare(request):
-                return await self._compare_periods(request, budget)
+                return await self._compare_periods(weekspan.as_seven_days(request), budget)
             # "가장 시급한 개선 항목" -> Operations 판정 항목을 규칙 순서로(질문 19).
             if any(w in request.lower() for w in self._PRIORITY_WORDS):
                 return await self._priority_query(request, budget)
@@ -12028,42 +17006,30 @@ class ToolService:
                     # 내면 "esx99 알림 있어?" 가 esx99 의 알림인 양 읽힌다(관리자 QA #447 2·3번). 판단은 _alert_scoped 하나.
                     # When no name was confirmed (lookup failed / no such object) the whole list goes out, but the first line
                     # says so (admin QA on #447, items 2 and 3). One decision, in _alert_scoped.
-                    found = self._alert_name_tokens(request)
-                    # `name` 없이 온 "vSAN Cluster(ks-mgmt-cl01) 알림 보여줘" 는 괄호 안 낱말(컴퓨트 클러스터)에 'vsan' 조건으로
-                    # 읽혔다(R447-5, #581). vSAN 안내 줄의 칩이 바로 이 문장이라, `name` 이 올 때(#617 A-2)와 같은 판정을 여기도
-                    # 쓴다: 문장에 "<낱말 1~3개>(<읽은 이름>)" 꼴이 있을 때만 한 번 조회하고, 그 이름의 객체가 있으면 그것이 대상.
-                    # 괄호 앞이 종류 낱말·군말뿐이면("호스트(esx08)") 조회하지 않는다. 이름이 괄호 밖에도 따로 있으면 둘 다 대상이다.
-                    # Without `name`, "vSAN Cluster(ks-mgmt-cl01) 알림 보여줘" read as the word in the brackets (the compute
-                    # cluster) plus a 'vsan' filter (R447-5, #581). The vSAN remark's chip is this very sentence, so the
-                    # judgement used when `name` comes (#617 A-2) applies here too: only with "<1-3 words>(<the name
-                    # read>)" in the sentence is there one lookup, and an object so named is the target. Kind words and
-                    # filler before the bracket ("호스트(esx08)") mean no lookup. A name also written outside stays a target.
-                    asked_as, known_w = request, {}
-                    failed_w: List[str] = []
-                    for tok in list(found):
-                        lost: List[Tuple[str, str]] = []
-                        long_name, got_w, written = await self._alert_wrapped_name(asked_as, tok, lost)
-                        if lost:
-                            # 조회가 실패한 괄호 꼴 이름을 대상 자리에 두고 "확인 실패" 로 넘긴다(QA 619-3) -- 다시 묻지 않는다.
-                            # The bracketed name whose lookup failed takes the target's place, marked as failed (QA 619-3).
-                            long_name, written = lost[0]
-                            failed_w.append(long_name)
-                        if not long_name:
-                            continue
-                        alone = tok in self._alert_name_tokens(asked_as.replace(written, " "))
-                        asked_as = asked_as.replace(written, long_name)
-                        found = [x for t in found for x in ([long_name, tok] if t == tok and alone else
-                                                           [long_name] if t == tok else [t])]
-                        known_w.update(got_w)
+                    without = self._alerts_without(request, self._alert_name_tokens(request), every=True)
+                    if without:
+                        return await self._alert_summary(self._without_names(request, self._alert_name_tokens(request)), alert_op, alert_body, budget, lead=without)
+                    found, asked_as, known_w, failed_w = await self._alert_sentence_names(request)
                     scoped = (await self._alert_scoped(asked_as, alert_op, alert_body, budget, found,
                                                        known=known_w or None, failed=failed_w or None)) if found else None
                     if scoped is not None:
                         return scoped
+                # 말했지만 걸지 않는 vSAN·CPU·메모리 조건은 첫 줄이 말한다(#956 O-62, _alert_topics_unapplied). 요약은 머리말로,
+                # 목록은 "알림(Alerts) …" 머리줄 안에서 -- 게이트웨이가 그 머리로 목록을 알아본다(charts·issues).
+                # A vSAN / CPU / memory filter said but not applied is said on the first line (#956 O-62): as the summary's
+                # lead, and inside the list's "알림(Alerts) …" head line, which the gateway reads to know the list.
+                unapplied = self._alert_topics_unapplied(request)
+                not_applied = ((f" 질문의 {'·'.join(unapplied)} 조건은 거르지 않았습니다(filter not applied).",
+                                f" {'·'.join(unapplied)} 조건 미적용.") if unapplied else ())
+                not_applied_lead = (f"질문의 {'·'.join(unapplied)} 조건은 거르지 않음(filter not applied) -- "
+                                    if unapplied else "")
                 if alert_op is not None and (any(w in request.lower() for w in self._SUMMARY_WORDS)
                                              or self._alert_name_filter(request)
+                                             or self._alert_resource_topic(request)
+                                             or self._alert_vsan_asked(request)
                                              or self._alert_group(request) is not None
                                              or self._alert_kind(request) is not None):
-                    return await self._alert_summary(request, alert_op, alert_body, budget)
+                    return await self._alert_summary(request, alert_op, alert_body, budget, lead=not_applied_lead)
                 if alert_op is not None:
                     # 기본 열: 리소스 목록의 LIST_COLUMNS 와 같은 이유. alert
                     # 레코드는 resourceId(36자)·impact 까지 실려 1,000자에 2행밖에
@@ -12075,9 +17041,15 @@ class ToolService:
                     # 166 ... 나머지 161개" 로 옮겼다(2026-10-14 bvx-merged). 다른 전용 경로처럼
                     # 완성된 답(첫 줄 + 표)으로 낸다: 행이 3배 가볍고, 수는 실제로 보인 행 수다.
                     # Operations 에는 "나머지 보여줘" 이어보기가 없어 좁혀 묻는 안내를 붙인다.
+                    # 해소된 것만 거르려면 status 가 있어야 한다 -- select="alert,startTime" 이 status 를 지워 진행 중이 그대로 남았다(#1166 Codex P2).
+                    # The resolved-only filter needs `status`: a projection without it kept the active rows (#1166 Codex P2).
+                    resolved_only = self._resolved_only(request)
+                    left_out = not resolved_only and self._resolved_out(request) and not alert_body.get("activeOnly")
+                    status_added = bool((resolved_only or left_out) and select and "status" not in select)
                     out = await self.invoke_api(alert_op.op_id, body=alert_body,
-                                                select=(select + ",resourceId" if select and "resourceId" not in select
-                                                        else select) or self.ALERT_COLUMNS,
+                                                select=((select + ",resourceId" if select and "resourceId" not in select
+                                                         else select) + (",status" if status_added else "")
+                                                        if select else self.ALERT_COLUMNS),
                                                 sort=sort, top=0, limit=0, budget=500000)
                     failed = self._alert_read_failed(out)
                     if failed is not None:
@@ -12086,8 +17058,19 @@ class ToolService:
                     # 0건이면 빈 목록 대신 0건 표(같은 기간 전체 알림·지금 진행 중인 심각 알림).
                     # 빈 목록은 "select matched no fields" 와 함께 나가 모델이 문장을 지어냈다
                     # (2026-10-12 "지난 24시간 심각도 높은 알림은?").
+                    # 해소된 것만 물었으면 목록에서도 진행 중을 뺀다(#1165) -- 0건이면 요약 길이 같은 조건으로 "0건" 을 말한다.
+                    # Resolved only (#1165): active rows leave the list too; with none left the summary says "0" under the same condition.
+                    # 가득 찬 쪽(1000건)에서 거른 수는 하한이다 -- 600건이 남아도 다음 쪽에 더 있을 수 있다(#1166 Codex P2).
+                    # A count filtered off a full page is a lower bound (#1166 Codex P2).
+                    page_full = len(rows) >= 1000
+                    if resolved_only or left_out:
+                        rows = [r for r in rows if (str(r.get("status") or "").upper() == "ACTIVE") == left_out]
+                        if status_added:
+                            rows = [{k: v for k, v in r.items() if k != "status"} for r in rows]
                     if not rows:
-                        return await self._alert_summary(request, alert_op, alert_body, budget)
+                        return await self._alert_summary(request, alert_op, alert_body, budget, lead=not_applied_lead)
+                    if left_out:
+                        alert_body = dict(alert_body, activeOnly=True, cut=page_full)      # what is left is an active list; nothing is sent again
                     if out.get("sort_not_applied"):
                         top = 0
                     # "가장 심각한 알람 5개" -- API 순서(최근 순)로 자르면 심각도와 무관한 5개다.
@@ -12132,38 +17115,40 @@ class ToolService:
                                        if named_lv else rows)
                         if picked_rows:
                             return self._oldest_alert_list(picked_rows, want, cap, alert_op, names_failed=names_failed,
-                                                           crit=named_lv or None, read=len(rows))
+                                                           crit=named_lv or None, read=len(rows),
+                                                           remark=tuple(self._active_period_note(alert_body) + x
+                                                                        for x in not_applied or ("", "")))
                     if alert_body.get("activeOnly") and not sort and not top:
                         listed = self._tiered_alert_list(request, rows, want, cap, alert_body, alert_op,
-                                                       names_failed=names_failed)
+                                                       names_failed=names_failed, remark=not_applied)
                         return await self._offer_alert_chips(
                             listed, listed.pop("_shown_alerts", []), [suggest.NEXT_TEXT["alert_week"]],
                             request, cap)
                     # 한 번에 받는 알림은 한 페이지(1000건)까지다. 그 이상이면 정확한 총수를 모른다.
-                    total_txt = f"{total}건 이상(1000+)" if total >= 1000 else f"{total}건"
+                    more = total >= 1000 or (resolved_only and page_full)
+                    total_txt = (f"{total}건 이상(1000+)" if total >= 1000 else
+                                 f"{total}건 이상(읽은 1000건 안에서, more may exist)" if more else f"{total}건")
                     crit = alert_body.get("alertCriticality")
                     scope = (f" 심각도 {'/'.join(crit)} 만(severity filter)." if crit else "")
                     rng = alert_body.get("startTimeRange")
                     period = (f" 기간(period) {self._kst(rng['startTime'])} ~ {self._kst(rng['endTime'])}"
-                              f" (startTime 기준, 해소된 알림 포함 -- resolved included).") if rng else ""
+                              + (" (startTime 기준, 해소된 알림만 -- resolved only)." if self._resolved_only(request) else
+                                 " (startTime 기준, 해소된 알림 포함 -- resolved included).")) if rng else (
+                        " 해소된 알림만, 전체 기간(resolved only, all time)." if self._resolved_only(request) else "")
                     used = {"op_id": alert_op.op_id, "method": "POST", "path": alert_op.full_path}
 
                     # The object names are decoration, but silence about a failed lookup is not: every
                     # row then shows '-' and the operator cannot tell "no object" from "not read" (11-02 QA).
                     unread = self._NAMES_FAILED_NOTE if names_failed else ""
 
-                    def render(k):
+                    def render(k, rm=""):
                         head = (f"알림(Alerts) {total_txt} 중 {k}건 표시(showing {k} of "
-                                f"{total}{'+' if total >= 1000 else ''})." + scope + period + unread)
+                                f"{total}{'+' if more else ''})." + scope + rm + period + unread)
                         if k < total:
                             head += " " + paging.rest_note(k, total)
                         return {"status": "ok", "ok": True,
                                 "reply": self._reply_with_table(head, rows[:k]), "used": used}
-                    k = want
-                    result = render(k)
-                    while wire_len(result) > cap and k > 1:
-                        k -= 1
-                        result = render(k)
+                    result, k = self._fit_rows_with_remark(render, want, cap, not_applied)
                     paging.remember("알림(Alerts)", rows, k, self.config.paging, caveat=unread)
                     # 표는 API 순서지만 칩은 심각한 것부터 -- INFORMATION·WARNING 의 조치 질문이 CRITICAL 보다 먼저 나왔다(QA 612-5).
                     # The table keeps the API order; the chips go worst first (QA 612-5).
@@ -12215,7 +17200,28 @@ class ToolService:
             # 모델이 이런 질문을 ops_query 로 보내면 카탈로그가 조건을 버리고 현재값
             # 표(CPU MHz)를 냈다(2026-10-08 "3개월 이상 CPU 5% 미만 유휴 VM").
             mkind = self._detect_resource_kind(request)
-            mkey = self._detect_stat_key(request) if mkind else None
+            mkey = self._detect_stat_key(request) if mkind and (not self._joint_metrics(request.lower()) or self._contention_beside(request.lower())) else None
+            # 종류 낱말이 이름 앞에 온 문장("호스트 esx08 사용 추세 …")은 순위 갈래로 와서 metric 칸 검사를 지나쳤다 -- metric="memory
+            # contention" 이 호스트 CPU 상위 5 순위였다(A 리뷰 #1056 2번). 칸이 표에 없으면 여기서도 멈춘다.
+            # A kind word before the name takes the ranking branch past the field check: metric="memory contention" became a
+            # host CPU top-5 (A's review of #1056, item 2). An unknown field stops here too.
+            field = METRIC_FIELD.get()
+            unknown = bool(field) and mkind and self.unknown_metric_field(field, METRIC_REQUEST.get() or request, mkey)
+            # 표에 없는 지표(스왑·경합·벌룬 …)의 순위·추이·조건은 카탈로그의 현재 값이 답이다 -- base 는 메모리 사용률 순위(조용히 틀림)였다(#1068 QA r1).
+            # A ranking, trend or threshold on a metric the table lacks is answered with the catalog's current values; on base it was the
+            # memory usage ranking, silently wrong (QA r1).
+            if (mkind and mkey is None and not field and self._other_metric_said(request.lower())
+                    and (self.ranks_or_filters(request) or self._asks_for_a_trend(request))):
+                return await self._other_metric_answer(request, "", self._catalog_kind(request) or mkind, budget)
+            no_metric = {"error": "no_metric",
+                         "detail": f"'{field if unknown else request}' 에서 지표를 알아내지 못했습니다.",
+                         "next_step": ("CPU 사용률 / CPU ready / 메모리 사용률 / "
+                                       "디스크 지연 중 하나로 말해 주세요.")}
+            # 모르는 칸은 이름 속 "esx" 의 기본 지표만 막고 아래 길은 main 그대로다: 여기서 멈췄더니 카탈로그의 모델·업타임·IOPS 와 목록·상태까지 101문이
+            # no_metric 이었다(#1188 QA). 카탈로그에도 없으면 그때 멈춘다. / An unknown field only stops the default metric of a name's "esx"; the
+            # routes below stay main's. Stopping here lost 101 answers (model, uptime, IOPS, lists). No catalog item either: stop then.
+            defaulted = unknown and mkey is not None
+            mkey = None if defaulted else mkey
             # 스냅샷 용량은 VM 지표다. 종류를 말하지 않아도 VM 전체의 합계·순위로(데모 질문 43).
             if mkind is None and self._detect_stat_key(request) == self._SNAPSHOT_KEY:
                 n, descending = self._detect_top_n(request) or (5, True)
@@ -12250,11 +17256,132 @@ class ToolService:
                 out = await self._usage_pct_query(request, mkind, budget)
                 if out is not None:
                     return out
+            # 순위로 가지 않은 "… CPU·메모리 적게 쓰는 VM 5개" -- 카탈로그의 현재값 표 대신 되묻는다(_little_used_unread).
+            # 지표가 읽혔는지는 보지 않는다: 한국어 "메모리" 는 늘 지표로 읽혀 그 조건이 메모리 문장을 뺐다(#967 r1 P2-1).
+            # 데이터스토어 공간·사용률 표가 먼저다: 두 물음을 이은 "데이터스토어 여유 공간 그리고 메모리 적게 쓰는 호스트 3대" 는
+            # main 의 공간 표가 앞 물음의 답이었다(#967 r2 P3-1).
+            # Not ranked above: asked back instead of the catalogue's table. Whether a metric was read is not tested --
+            # Korean "메모리" always reads as one, which kept every memory sentence out. After the datastore-space
+            # and usage-% tables: joined to a question they answer, main's table for that question stays.
+            # 지난 일로 말한 순위("CPU 많이 쓴 VM 상위 5개", "메모리 많이 썼던 호스트 3대")는 지금 꼴("많이 쓰는")과 같은 순위다 --
+            # 카탈로그의 현재값 표(MHz)가 나갔다(#956 O-58, #943 1번). 과거형을 지표 낱말 표(_STAT_KEYS)에 넣은 두 회차는 그 꼴이
+            # 문장이 말한 다른 지표를 이겼다("CPU 많이 쓴 VM 메모리 사용률 top 5" 가 CPU, #952 r5·r6). 그래서 표는 그대로 두고, 위의
+            # 순위 경로가 받지 않은 문장만 여기서 과거형을 지금 꼴로 바꿔 같은 판단(지표·높은 쪽·개수)을 한 번 더 한다 -- 바꾼
+            # 문장의 지표가 원래 문장이 읽은 지표와 다르면(원래 문장이 다른 지표를 말함) 받지 않는다.
+            # A ranking said in the past tense ("CPU 많이 쓴 VM 상위 5개") is the same ranking as the present form; the catalog
+            # gave its current-value table. Putting the past tense in _STAT_KEYS twice made it beat another metric the sentence
+            # named (#952 r5·r6), so the table stays and only a sentence the rank route above left is re-read in the present form
+            # -- and only when that reading's metric agrees with the one the original sentence read.
+            if mkind:
+                present = self._present_heavy(request)
+                if present is not None and self._past_rank_only(request):
+                    pkey = self._detect_stat_key(present)
+                    if pkey and (mkey is None or mkey == pkey) and self._asks_high_usage(present):
+                        n, descending = self._ranking_count(present)
+                        return await self._topn_query(request, pkey, mkind, n, descending, budget,
+                                                      as_reply=True, own_series=True)
+            if mkind and (self._little_used_unread(request) or self._bare_low_cpu_unread(request)):
+                return self._low_side_ask_back()
             ckind = self._catalog_kind(request)
+            # "esx08 업타임"(name 인자 없음)은 no_match, "esx08 호스트 업타임" 은 모든 호스트의 표였다(#956 O-59). 문장의 이름 하나가
+            # 호스트·VM 으로 확인되고 말한 종류와 맞을 때만 그 하나로 -- "ks-mgmt-cl01 호스트 업타임" 의 클러스터는 범위라 main 그대로.
+            # "esx08 업타임" without `name` was no_match and "esx08 호스트 업타임" every host's table (#956 O-59). Narrowed only
+            # when the one name resolves to a host or VM of the kind said; a cluster there is a scope and keeps main's table.
+            up_name, version_said = uptime.named(request), ""
+            if up_name:
+                kinds = await self._kinds_of(up_name)
+                up_kind = next((k for k in self._CATALOG_KINDS if k in kinds), None)
+                # 짧은 이름이 호스트이자 VM 이고(중첩 ESXi 등) 문장이 종류를 말하지 않았으면 고르지 않는다 -- VM 이 먼저라
+                # 호스트를 물었는데 VM 표가 나왔다(#1127 QA F1). / A short name that is both a host and a VM, with no kind
+                # said, is not narrowed: VirtualMachine comes first and a host asked about got the VM's table.
+                if ckind is None and {"HostSystem", "VirtualMachine"} <= kinds:
+                    up_kind = None
+                # 주소로 등록된 호스트는 그 하나로(12-24). / A host registered by its address is answered alone.
+                address = uptime.is_address(up_name) and ckind in (None, "HostSystem", "VirtualMachine")
+                if address:
+                    up_kind = ckind or up_kind or "HostSystem"
+                if up_kind in ("HostSystem", "VirtualMachine") and ckind in (None, up_kind):
+                    out = await self._catalog_query(request, up_kind, up_name, budget)
+                    if address and out is not None and out.get("error") == "not_found":
+                        # 조회 실패는 없음이 아니다. / A failed lookup is not "no such host".
+                        why = self._read_failed(await self.invoke_api("getResources", query={"resourceKind": up_kind, "name": [up_name]}, limit=100, budget=500000))
+                        if why:
+                            return {"error": "read_failed", "detail": f"resource lookup failed: {why}",
+                                    "suggested_reply": f"'{up_name}' 이름을 Operations 에서 조회하지 못했습니다({why}). 없다는 뜻이 아닙니다. 잠시 뒤 다시 물어봐 주세요."}
+                        if uptime.is_version(up_name):
+                            version_said = f"'{up_name}' 은(는) 버전으로 읽어 이 표를 거르지 않았습니다(read as a version, not filtered by it)."
+                        out = None
+                    if out is not None:
+                        return out
+                # 숫자가 든 이름 꼴이 Operations 에 없으면 없다고 답한다("vm-list"·"esxi-hosts" 는 이름인지 알 수 없어 전체 표 그대로, 관리자 측 결정 12-28) -- "esxi01 업타임" 은 이름 속 "esxi" 가, "without-vm01
+                # 업타임" 은 이름 속 "vm" 이 종류 낱말로 읽혀 이름을 버린 호스트·VM 전체 표가 그 이름의 답처럼 나갔다(#1179, 158 12-23,
+                # 관리자 결정 12-23). 종류 낱말은 이름 밖에서 읽는다: "esx08 호스트 업타임"·"esxi 업타임"·"VM 업타임" 은 main 그대로다.
+                # 조회가 실패했으면 없다고 하지 않고 읽지 못했다고 한다(조건 3).
+                # A name shape with a digit that Operations does not hold is said to be absent ("vm-list" and "esxi-hosts" may be no name and keep the table): the "esxi" in "esxi01 업타임"
+                # and the "vm" in "without-vm01 업타임" were read as kind words and the whole host / VM table answered for the name
+                # (#1179, manager decision 12-23). The kind word is read outside the name; a failed lookup is "not read", not absent.
+                beside = re.sub(r"(?<![A-Za-z0-9_.\-])" + re.escape(up_name) + r"(?![A-Za-z0-9_.\-])", " ", request, flags=re.I)
+                if not kinds and ckind is not None and re.search(r"[0-9]", up_name) and not uptime.is_product_version(up_name) and self._catalog_kind(beside) is None:
+                    # 없다고 하기 전에 한 번 더 본다(_name_held, #1192 QA U-2). 있으면("found") 여기서 답하지 않고 main 의 길로 간다.
+                    # Looked up once more before "absent" (_name_held, #1192 QA U-2); a name that is held goes on as on main.
+                    held = await self._name_held(up_name)
+                    if held == "unread":
+                        return self._lookup_failed(up_name)
+                    if held == "cut":
+                        return self._cannot_answer(
+                            f"the name lookup for {up_name!r} was cut at {self._NAME_ROWS} rows; neither found nor absent",
+                            f"'{up_name}' 과 이름이 겹치는 객체가 많아 목록의 일부만 읽었습니다(only part of the list was read). "
+                            "그래서 있는지 확인하지 못했습니다. 전체 이름으로 다시 물어봐 주세요.", prefix=False)
+                    if held in ("absent", "near"):
+                        # 줄여 부른 이름일 수 있으면 비슷한 이름을 함께 말한다(#1249 QA). / A shortened name may be meant: the closest are named with it.
+                        like = await self._names_like(up_name) if held == "near" else ""
+                        return {"error": "not_found",
+                                "detail": f"'{up_name}' 이름의 객체가 Operations 에 없습니다(not found).",
+                                "suggested_reply": f"'{up_name}' 이름의 객체가 Operations 에 없습니다(not found). {like or '이름을 확인해 주세요. '}"
+                                                   "전체는 '호스트 업타임' 또는 'VM 업타임' 으로 물어봐 주세요.",
+                                "used": {"name": up_name}}
+                # "esxi7 호스트 업타임": 이름을 버린 호스트 전체의 표였다(#1195 O-72). 표는 그대로 두고 그 이름으로 거르지 않았다고 말한다. / The table of every host with the name dropped: the table
+                # stays, and it is said that it is not filtered by that name.
+                # "esxi7" 꼴만: 버전일 수도 이름일 수도 있다. / Of the shape "esxi7" only, which may be a version or a name.
+                elif not kinds and ckind is not None and re.fullmatch(r"esxi[-_]?\d{1,2}", up_name, re.I):
+                    held = await self._name_held(up_name)
+                    version_said = ("" if held == "found" else f"'{up_name}' 이름은 조회하지 못해 거르지 않은 전체입니다(name lookup failed, not filtered)." if held == "unread"
+                                    else f"'{up_name}' 이름의 객체를 찾지 못해 거르지 않은 전체입니다(no such name found, not filtered).")
+            elif uptime.plain_name(request):
+                word = uptime.plain_name(request)
+                own = await self._kinds_of(word) & {"HostSystem", "VirtualMachine"}
+                if len(own) == 1 and ckind in (None, *own):
+                    out = await self._catalog_query(request, own.pop(), word, budget)
+                    if out is not None and not out.get("error"):
+                        return out
             if ckind is not None:
-                out = await self._catalog_query(request, ckind, "", budget)
+                in_name = uptime.only_in_a_name(request)
+                if in_name and await self._kinds_of(in_name):
+                    # "app-uptime VM 조회" 가 모든 VM 의 업타임이었다(#1195 O-68): 있는 객체의 이름 속 낱말은 물은 항목이 아니다("vm-uptime 보여줘" 는 전처럼 업타임). / The word inside the name
+                    # of an object that is there is no attribute asked for; "vm-uptime 보여줘" names none and is the uptime as before.
+                    beside = f"'{in_name}' 로 거르지 않은 전체입니다(not filtered by it)."
+                    out = await self._catalog_query(self._without_names(request, [in_name]), ckind, "", max((budget or self.config.max_response_chars) - wire_len(beside), 1))
+                    if out is not None and not out.get("error"):
+                        self._say_beside(out, beside)
+                elif self._other_metric_said(request.lower()):
+                    which = await self._which_unless_single(request, ckind)
+                    if which is not None:
+                        return which
+                    # "ks-mgmt-cl01 VM 스왑" 이 다른 클러스터의 VM 까지 말없이 냈다(#1188 QA P2-2). / Every cluster's VMs came out unsaid.
+                    out = await self._catalog_scoped(request, ckind, budget)
+                else:
+                    out = await self._catalog_query(request, ckind, "", max((budget or self.config.max_response_chars) - wire_len(version_said), 1) if version_said else budget)
+                    if version_said and out is not None and not out.get("error"):
+                        self._say_beside(out, version_said)
+                    elif out is not None and not out.get("error") and not uptime.asked(request):
+                        # 표가 답일 때만 이름을 조회한다. 업타임 표는 전처럼 클러스터 이름으로 좁히지 않는다. / Looked up only when the table is the answer; not for uptime.
+                        within = await self._catalog_place(request, ckind)
+                        if within is not None:
+                            out = await self._catalog_query(request, ckind, "", budget, within=within)
                 if out is not None:
                     return out
+            if defaulted:
+                return no_metric
             # "ks-mgmt-cl01 vMotion VMkernel MTU 보여줘": 알림 답의 확인 칩(#384)이 이 도구로 돌아왔고 위의 전용 경로가 아무것도
             # 받지 않았으면 vCenter 로 넘긴다 -- 이 서버는 VMkernel 어댑터의 MTU 를 읽지 않는데, 여기서 아래로 내려가면 객체 목록
             # (이름·종류·id)이나 no_match 가 답처럼 나갔다. 맨 앞(_shared_routes)에 두었을 때는 느려짐·관계 문장을 빼앗았다(리뷰 621-1).
@@ -12275,9 +17402,11 @@ class ToolService:
                     # 확인할 곳을 먼저(2026-10-12 캡처 7번: "어디서 보는지" 가 없었다).
                     return self._cannot_answer(
                         f"{kind} listing cannot show {asked!r}; maintenance pre-check is vCenter's.",
+                        # 끝이 "이 정보: 0건" 이었더니 "유지보수 모드인 호스트 있어?" 에 모델이 "없습니다" 로 옮겼다(158 12-28). 읽지 않은 것은 수로 적지 않는다.
+                        # It ended in "0건" and the model told the user there is none (158). What was not read is given no number.
+                        "이 정보는 vCenter 가 가지고 있습니다. Operations 는 확인하지 않았으니 있는지는 vCenter 에 물어보세요(not checked here, ask vCenter). "
                         "확인할 곳(Where to check): vCenter > 클러스터 > 모니터 > vSAN > "
-                        "Data Migration Pre-check (데이터 이동량·소요 시간). "
-                        "VCF Operations에 있는 이 정보: 0건(not in Operations).", prefix=False)
+                        "Data Migration Pre-check (데이터 이동량·소요 시간).", prefix=False)
                 return self._cannot_answer(
                     f"{kind} listing cannot show {asked!r}; no route answers it yet.",
                     f"'{asked}' 정보: 이 서버의 목록(이름·상태)에 0건(not in this list).")
@@ -12311,6 +17440,15 @@ class ToolService:
                                 return suggest.offer(
                                     listed, suggest.for_listing(kind=kind, korean=suggest.wants_korean(request)),
                                     budget or self.config.max_response_chars, wire_len, asked=request)
+                        # 다른 제품의 질문(로그·흐름·Avi·보안 그룹)과 대상 없는 지시어("이 VM …")는 원시 종류 목록의 답이 아니다(#1134) --
+                        # 묻지 않은 객체의 GREEN 표가 나갔다. 원시 목록 바로 앞, 정리된 목록(_kind_list_answer)이 받지 않은 뒤라 바뀌는 것은
+                        # 원시 목록뿐이다 -- 그 앞에 두었을 때 "그 VM 목록 다시 보여줘"·"이 호스트들 목록" 이 정리된 목록 대신 되묻기가
+                        # 됐다(#1141 QA R1). / Another product's question and a pointer with no object get no raw kind list
+                        # (#1134). Only after the tidy list declined, right before the raw call: ahead of _kind_list_answer
+                        # it took list sentences such as "그 VM 목록 다시 보여줘" away from their tidy table (#1141 QA R1).
+                        elsewhere_out = self._elsewhere_answer(request, kind)
+                        if elsewhere_out is not None:
+                            return elsewhere_out
                         out = await self.invoke_api(
                             resources_op.op_id, query=q,
                             select=select or self.LIST_COLUMNS,
@@ -12320,11 +17458,21 @@ class ToolService:
                         out["used"] = {"op_id": resources_op.op_id,
                                        "method": resources_op.method.upper(),
                                        "path": resources_op.full_path}
+                        # 모델이 열·정렬을 직접 고른 호출은 그 열 그대로 둔다 -- 첫 줄의 표는 이름·건강·상태·수집뿐이다.
+                        # A call whose columns or order the model chose keeps them: the first-line table has the four list columns only.
+                        if not select and not sort:
+                            out = self._raw_list_reply(out, kind, budget, request)
                         return suggest.offer(
                             out, suggest.for_listing(
                                 kind=kind,
                                 korean=suggest.wants_korean(request)),
                             budget or self.config.max_response_chars, wire_len, asked=request)
+                # 이 스펙의 getResources 가 resourceKind 로 거르지 못하면 정리된 목록 없이 아래 검색의 원시 목록으로 간다 -- 같은 판정을
+                # 여기서 한다(정리된 목록을 빼앗을 일이 없는 자리). / A spec whose getResources cannot filter by kind has no tidy
+                # list and falls to the search's raw list below: the same check here, where no tidy list can be lost.
+                elsewhere_out = self._elsewhere_answer(request, kind)
+                if elsewhere_out is not None:
+                    return elsewhere_out
 
         # 이름이 있는 문장의 같은 넘김(위 이름 없는 블록의 주석, #384 · 621-1): 지표·알림·카탈로그가 받지 않은 뒤.
         # The same hand-over for a sentence with a name (see the no-name block above): after metric, alerts and catalog.
@@ -12420,6 +17568,23 @@ class ToolService:
             return self._cannot_answer(
                 f"best match {chosen.op_id} needs a path parameter this question cannot fill.",
                 "Operations에서 고를 수 있는 정보(confident match): 0건.")
+        # "CPU 많이 쓰는 거 top 5" 처럼 종류가 없는 순위는 검색이 통계 topn 오퍼레이션을 골라 "missing required query parameter(s): topN" 이라는
+        # 내부 오류가 답이었다(#1134 F-3). ops_top_n 의 no_kind 와 같이 되묻는다. / A ranking with no kind made the search pick the
+        # stats topn operation, and its internal error was the answer (#1134 F-3). Asked back as ops_top_n's no_kind does.
+        if query is None and chosen.full_path.rstrip("/").endswith("/stats/topn"):
+            return {"error": "no_kind",
+                    "detail": "순위를 매길 대상 종류(kind)를 질문에서 찾지 못했습니다.",
+                    "suggested_reply": ("순위를 매길 대상 종류와 지표를 함께 적어 다시 물어봐 주세요(예: \"CPU 사용률 상위 5개 VM\", "
+                                        "\"메모리 사용률 상위 5개 호스트\").")}
+        # 검색이 종류 없이 일반 자원 목록(getResources)을 골랐을 때도 위 종류 목록과 같은 두 가지(#1134): 다른 제품의 질문은 그 제품으로,
+        # 목록에는 무엇을 나열했는지 첫 줄을. / The search picking the generic resource list without a kind gets the same two
+        # things as the kind list above (#1134): another product's question names that product, and the list gets a first line.
+        all_resources = (not name and not select and not sort and self.index.get("getResources") is chosen)
+        if all_resources:
+            from . import elsewhere
+            other = elsewhere.owner_topic(request)
+            if other is not None:
+                return topic_result(other)
         out = await self.invoke_api(chosen.op_id, query=query, select=select,
                                     sort=sort, top=top, limit=limit,
                                     budget=self._room_for_used(budget))
@@ -12429,6 +17594,8 @@ class ToolService:
         out.pop("request", None)
         out["used"] = {"op_id": chosen.op_id, "method": chosen.method.upper(),
                        "path": chosen.full_path}
+        if all_resources and not self._asks_health_reason(request):
+            out = self._raw_list_reply(out, "", budget, request)
         # 대상 없는 "상태가 빨간 이유" 가 여기서 빈 data 를 ok 로 받으면 모델이 이유를 지어낸다(A3) -- 확인하지 못했다고.
         # An unnamed "why is it RED" landing here with an empty body made the model invent a reason (A3).
         if (bool(out.get("ok")) and out.get("data") in ({}, [], None)
@@ -12539,3 +17706,21 @@ def _error_hint(status: int) -> str:
         409: "Conflicting state (object busy, or already in the target state).",
         500: "VCF Operations internal error; check the Operations node logs (analytics/api).",
     }.get(status, f"VCF Operations returned HTTP {status}.")
+
+
+class _BySentence:
+    """한 이름의 두 벌: 때를 둘 이상 말한 문장을 답하는 동안(phrases.LEARNT_OFF)은 전의 것. / Two of one name: while a sentence of more than one time is answered, that of before."""
+
+    def __init__(self, before, now):
+        self.before, self.now = before, now
+
+    def __get__(self, obj, cls=None):
+        chosen = self.before if phrases.LEARNT_OFF.get() or self.now is None else self.now
+        return chosen.__get__(obj, cls) if hasattr(chosen, "__get__") else chosen
+
+
+from . import tools_before  # noqa: E402  (it is made of this module's own names)
+
+for _name, _before in vars(tools_before.Before).items():
+    if _name[:2] != "__":
+        setattr(ToolService, _name, _BySentence(_before, vars(ToolService).get(_name)))

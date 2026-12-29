@@ -95,18 +95,17 @@ class TestHostMemoryConsumed(unittest.TestCase):
 
     def test_a_week_over_week_comparison_also_converts_kb_to_gb(self):
         # QA 2차 11-04 (high): the compare path averaged raw KB and labelled it GB: "23854477.98 GB -> 29569217.18 GB".
+        st.pin_clock_kst(self, weekday=2)
         l = lab()
         for rid, (before, after) in {"v1": (1.5, 2.0), "v2": (22.75, 28.2)}.items():
-            l.series[(rid, "mem|consumed_average")] = (
-                [(st.NOW - (335 - i) * 3_600_000, before * GB) for i in range(168)]
-                + [(st.NOW - (167 - i) * 3_600_000, after * GB) for i in range(168)])
+            l.series[(rid, "mem|consumed_average")] = st.two_weeks(before * GB, after * GB)
         svc = st.service(l)
         out = asyncio.run(svc._topn_query("지난주 대비 이번 주 esx08 호스트 메모리를 가장 많이 점유하게 된 VM",
                                           "mem|usage_average", "VirtualMachine", 3, True, None, as_reply=True))
         reply = out["reply"]
         self.assertIn("mem|consumed_average", json.dumps(out), reply)
         self.assertIn("28.2", reply)
-        self.assertIn("+5.4", reply)        # week-boundary averaging makes it 5.42, not exactly 5.45
+        self.assertIn("+5.45", reply)
         self.assertNotIn("29569217", reply)
 
     def test_the_gb_value_is_the_kb_value_divided_twice_by_1024(self):

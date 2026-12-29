@@ -36,7 +36,7 @@ fi
 BRANCH="$(git rev-parse --abbrev-ref HEAD)"
 SHA="$(git rev-parse --short HEAD)"
 git fetch -q origin || true
-git branch -r --contains HEAD 2>/dev/null | grep -q . \
+grep -q . < <(git branch -r --contains HEAD 2>/dev/null) \
   || echo "WARNING: ${SHA} is not on GitHub yet -- push it, or update.sh on the VM cannot find it later."
 
 APPVER="$(sed -n 's/^__version__ = "\(.*\)"/\1/p' gateway/src/brcm_mcp/__init__.py)"

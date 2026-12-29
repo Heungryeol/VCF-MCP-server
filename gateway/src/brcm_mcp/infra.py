@@ -52,7 +52,7 @@ import re
 from dataclasses import dataclass, replace
 from typing import Any, Awaitable, Callable, Dict, List, NamedTuple, Optional, Tuple
 
-from . import infrafleet, infratopo, infraver
+from . import envswitch, infrafleet, infratopo, infraver
 from .incident import FAILED, Asker, _chars, _seconds, alarm_rows
 from .vmtopo import fitting_or_last, wire_len
 
@@ -84,7 +84,7 @@ Call = Callable[[str, Dict[str, Any]], Awaitable[Optional[Dict[str, Any]]]]
 
 def enabled() -> bool:
     """BRCM_INFRA=off sends "VMware 인프라 현황" where it went before (Operations' VCF fleet picture)."""
-    return os.getenv("BRCM_INFRA", "on").strip().lower() not in ("off", "0", "false", "no")
+    return envswitch.on("BRCM_INFRA")
 
 
 def cap() -> int:
@@ -474,6 +474,50 @@ def kind_label(host: str, release: str = "") -> str:
     if not platform:
         return f"vCenter {top[0]}.{top[1]}"
     return kind_of(platform, [{"release": release}])[0]
+
+
+# "8.0 vCenter 에 VM 몇 대 있어" (159, 12-29): the 9.x vCenter's VMs, since a vCenter is chosen by its name alone. The whole sentence or nothing -- a
+# vCenter by its version (or 레거시), one kind of object, and a list or a count of it -- so an upgrade, a document, a "말고", a period and every other
+# word keep the answer they had. "vSphere 8" and a bare "8.0 호스트" may be the hosts' own ESXi version: those are only told whose answer it is.
+_VC_WORD = r"(?:vcenter|브이센터)(?:\s*(?:서버|server))?"
+_VC_NUMBER = r"(?P<{0}>[6-9](?:\.\d{{1,2}})?)(?:\.x)?(?:\s*버전)?"
+_LISTED = (r"\s*(?:(?:에|에서|의|에\s*있는)\s+|\s)(?P<ask>(?:(?:켜진|꺼진)\s*)?(?:vms?|가상\s*머신|(?:esxi\s*)?호스트|클러스터|데이터\s*스토어)\s*(?:은|는|이|가|들)?\s*"
+           r"(?:목록|리스트|(?:총\s*)?(?:몇\s*(?:대|개)|개수|수|대수)|용량)(?:\s*(?:을|를|은|는|이|가))?(?:\s*(?:야|예요|이야|인가요|인지|있어요?|있나요?|있습니까|있는지|돼요?))?"
+           r"(?:\s*(?:좀\s*)?(?:(?:보여|알려)\s*(?:줘요?|주세요|줄래요?)|(?:조회|확인)(?:\s*해\s*(?:줘요?|주세요))?))?)\s*[?.!~]*")
+_BY_VERSION = re.compile(rf"\s*(?:(?P<vc>{_VC_WORD}\s*(?:버전\s*)?{_VC_NUMBER.format('a')}|{_VC_NUMBER.format('b')}\s*{_VC_WORD}|(?:레거시|legacy)\s*{_VC_WORD})"
+                         rf"|vsphere\s*(?:버전\s*)?{_VC_NUMBER.format('c')}|(?P<d>[6-9]\.\d))(?={_LISTED})", re.I)
+
+
+class ByVersion(NamedTuple):
+    said: str                                             # "8.0", "" for 레거시
+    ask: str                                              # what is asked of it: "VM 몇 대 있어"
+    vcenter: bool                                         # the sentence says vCenter: that one is meant
+
+
+def vcenter_by_version(request: str) -> Optional[ByVersion]:
+    """The vCenter a list or a count is asked of by its version or as the legacy one; None for any other sentence."""
+    text = " ".join((request or "").split())
+    if len(text) > 80:
+        return None
+    m = _BY_VERSION.match(text)
+    ask = re.fullmatch(_LISTED, text[m.end():], re.I) if m else None
+    if ask is None:
+        return None
+    return ByVersion(m.group("a") or m.group("b") or m.group("c") or m.group("d") or "", ask.group("ask"), bool(m.group("vc")))
+
+
+def _is_version(release: str, said: str) -> bool:
+    return release == said or release.startswith(said + ".")
+
+
+async def of_version(asked: ByVersion, estate: List["Infra"]) -> Tuple[List["Infra"], bool]:
+    """(the infrastructures of that version, whether every vCenter's version is known). Asked only where not read yet."""
+    if not asked.said:
+        return [i for i in estate if i.platform == LEGACY], True
+    if any(s.host and not known_release(s.host) for i in estate for s in i.sites):
+        await read_rows(estate)
+    hits = [i for i in estate if any(_is_version(known_release(s.host), asked.said) for s in i.sites)]
+    return hits, all(known_release(s.host) for i in estate for s in i.sites)
 
 
 def infra_of(host: str, estate: List["Infra"]) -> Optional["Infra"]:
@@ -1781,7 +1825,7 @@ _VERSION_WORD = re.compile(r"버전|version", re.I)
 
 
 def versions_on() -> bool:
-    return os.environ.get("BRCM_INFRA_VERSIONS", "on").strip().lower() not in ("off", "false", "0", "no")
+    return envswitch.on("BRCM_INFRA_VERSIONS")
 
 
 def _asks_versions(w: "_Words") -> bool:

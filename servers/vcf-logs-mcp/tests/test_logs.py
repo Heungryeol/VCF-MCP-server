@@ -6,11 +6,14 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import io
 import json
 import os
 import re
 import sys
+import tarfile
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -203,8 +206,16 @@ def service(client=None, cap=2800, docs=None):
     return LogsService(cfg, PatternIndex.load([]), client or FakeClient(), docs)
 
 
+_CLOCK = (timewin.now_ms, service_module.now_ms, time.time)
+
+
 def run(coro):
-    return asyncio.run(coro)
+    # The lines are dated from NOW, the moment this file was loaded, and the service reads the clock: on a busy machine the suite
+    # runs past ten minutes, and what was "5 minutes ago" had left the last ten. One time for both, unless the test sets its own.
+    if (timewin.now_ms, service_module.now_ms, time.time) != _CLOCK:
+        return asyncio.run(coro)
+    with mock.patch.object(timewin, "now_ms", lambda: NOW), mock.patch.object(service_module, "now_ms", lambda: NOW):
+        return asyncio.run(coro)
 
 
 class TestColonClockTimes(unittest.TestCase):
@@ -235,6 +246,185 @@ class TestTimeWindow(unittest.TestCase):
         for q in ("VCF 9.1 로그 보여줘", "esx08-01 로그 보여줘"):
             with self.subTest(q):
                 self.assertTrue(timewin.parse_window(q)[2].startswith("기본"), timewin.parse_window(q))
+
+    def test_last_week_and_this_week_are_the_calendar_weeks(self):
+        # Admin decision 2026-12-22, the same weeks as Operations (weekspan.py) and vCenter.
+        from logs_mcp.timewin import KST
+
+        def at(text):
+            return int(dt.datetime.fromisoformat(text).replace(tzinfo=KST).timestamp() * 1000)
+        now, week = at("2026-12-22T14:00"), 7 * 86_400_000
+        last, this = at("2026-12-14"), at("2026-12-21")
+        for q in ("지난주 esx08 로그", "지난 주 esx08 로그", "저번 주 에러 로그", "esx08 logs last week",
+                  "이번 주 말고 지난주 로그", "이번 주가 아니라 지난주 로그", "logs in last week's window", "logs in the last week's window"):
+            self.assertEqual(timewin.parse_window(q, now), (last, this, "지난주(월~일)"), q)
+        for q in ("이번 주 esx08 로그", "이번주 에러 로그", "금주 에러 로그", "esx08 logs this week",
+                  "지난주 말고 이번 주 로그", "지난주가 아니라 이번주 로그", "지난주가 아닌 이번 주 로그", "logs this week, not last week"):
+            self.assertEqual(timewin.parse_window(q, now), (this, now, "이번 주 월요일 0시부터"), q)
+        for q in ("지난주부터 esx08 로그", "지난주와 이번 주 로그", "지난주 아니면 이번 주 로그", "logs since last week"):
+            self.assertEqual(timewin.parse_window(q, now)[:2], (last, now), q)
+        for q in ("일주일 로그", "최근 일주일 로그", "지난 7일 로그", "지난 1주 로그", "지난주 대비 에러 로그", "지난주 빼고 에러 로그", "지지난주 로그",
+                  "logs in the last week", "logs over the last week",
+                  "errors in the past week", "past week 에러 로그", "지난 한 주 로그", "최근 한주간 에러 로그", "지난 한 주 동안 로그", "지난 1주일 로그"):
+            self.assertEqual(timewin.parse_window(q, now)[:2], (now - week, now), q)
+        for q in ("지난 주요 로그", "이번 주요 로그", "전주 로그", "지난 한 주소 로그", "past weekend logs"):
+            self.assertTrue(timewin.parse_window(q, now)[2].startswith("기본 24시간"), q)
+        self.assertEqual(timewin.parse_window("지난 주말 로그", now)[:2], (at("2026-12-19"), at("2026-12-21")))   # no week, and since 12-28 no last 24 hours
+        # A weekday of a week was dropped, and the last seven days or 24 hours read (#1195).
+        for q, day in (("지난주 수요일 로그", "2026-12-16"), ("이번 주 월요일 로그", "2026-12-21")):
+            self.assertEqual(timewin.parse_window(q, now)[0], at(day), q)
+        for said, a, b in (("2026-12-20T23:59", "2026-12-07", "2026-12-14"), ("2026-12-21T00:00", "2026-12-14", "2026-12-21"),
+                           ("2027-01-01T10:00", "2026-12-21", "2026-12-28"), ("2027-01-04T00:05", "2026-12-28", "2027-01-04")):
+            self.assertEqual(timewin.parse_window("지난주 로그", at(said))[:2], (at(a), at(b)), said)
+            self.assertEqual(timewin.parse_window("이번 주 로그", at(said))[:2], (at(b), at(said)), said)
+
+    def test_one_of_two_days(self):
+        # #1170 Q-8. Not the other day at once, or a clock, a range or a third day beside them: as it was.
+        from logs_mcp.timewin import KST
+
+        def at(text):
+            return int(dt.datetime.fromisoformat(text).replace(tzinfo=KST).timestamp() * 1000)
+        now, today, yesterday = at("2026-12-22T14:00"), at("2026-12-22"), at("2026-12-21")
+        for q in ("어제 말고 오늘 로그", "어제가 아니라 오늘 에러 로그", "esx08 어제가 아닌 오늘 로그"):
+            self.assertEqual(timewin.parse_window(q, now), (today, now, "오늘 0시부터"), q)
+        for q in ("어제 아니면 오늘 로그", "오늘 아니면 어제 로그"):
+            self.assertEqual(timewin.parse_window(q, now), (yesterday, now, "어제 0시부터"), q)
+        for q in ("오늘이 아니라 어제 로그", "오늘 말고 어제 로그", "그제 말고 어제 로그", "어제와 오늘 비교 로그", "어제 대비 오늘 로그",
+                  "어제 말고도 오늘 로그", "어제 로그 말고 오늘 로그", "어제 말고 오늘부터 로그", "어제 말고 오늘과 비교 로그", "그제, 어제 말고 오늘 로그"):
+            self.assertEqual(timewin.parse_window(q, now), (yesterday, today, "어제 하루"), q)
+        self.assertEqual(timewin.parse_window("어제 말고 오늘 3시간 로그", now)[2], "지난 3시간")
+        # With a clock the day turned down was the one read (sentence QA of 725d5b1f): the hour is of the day that is kept.
+        for q, day in (("어제 말고 오늘 9시 로그", today), ("어제 아니면 오늘 9시 로그", yesterday)):
+            self.assertEqual(timewin.parse_window(q, now)[2], "그 시각 앞뒤 1시간", q)
+            self.assertEqual(timewin.parse_window(q, now)[0], day + 8 * 3600 * 1000, q)
+
+    def test_since_yesterday_and_counted_days(self):
+        # #1170: "어제부터 오늘까지" ended last midnight, and "지난 이틀 동안" was the default 24 hours.
+        from logs_mcp.timewin import KST
+
+        def at(text):
+            return int(dt.datetime.fromisoformat(text).replace(tzinfo=KST).timestamp() * 1000)
+        now, today, yesterday, day = at("2026-12-22T14:00"), at("2026-12-22"), at("2026-12-21"), 86_400_000
+        for q in ("어제부터 오늘까지 로그", "어제부터 지금까지 esx08 로그", "어제부터 에러 로그", "어제 이후 로그"):
+            self.assertEqual(timewin.parse_window(q, now), (yesterday, now, "어제 0시부터"), q)
+        for q in ("어제까지 로그", "어제부터 이틀 동안 로그", "어제부터 하루 동안 로그", "어제부터 내일까지 로그", "어제부터 오늘 새벽까지 로그"):
+            self.assertEqual(timewin.parse_window(q, now), (yesterday, today, "어제 하루"), q)
+        self.assertEqual(timewin.parse_window("어제부터 3시간 동안 로그", now)[2], "지난 3시간")
+        self.assertEqual(timewin.parse_window("어제 18시부터 로그", now), (yesterday + 18 * 3600 * 1000, now, "그 시각부터 지금까지"))
+        for q, n in (("지난 이틀 동안 로그", 2), ("최근 이틀 에러 로그", 2), ("사흘 동안 로그", 3), ("나흘간 로그", 4), ("지난 열흘 동안 로그", 10), ("최근 이틀에 5번 난 에러 로그", 2)):
+            self.assertEqual(timewin.parse_window(q, now), (now - n * day, now, f"지난 {n}일"), q)
+        for q in ("이틀에 한 번 나는 에러 로그", "이틀마다 나는 에러 로그", "이틀 간격으로 로그", "이틀 전 로그", "하루이틀 동안 로그"):
+            self.assertTrue(timewin.parse_window(q, now)[2].startswith("기본 24시간"), q)
+        for q, how in (("지난주 이틀 동안 로그", "지난주(월~일)"), ("오늘까지 이틀 동안 로그", "오늘 0시부터"), ("최근 이틀마다 나는 에러 로그", "지난 1시간")):
+            self.assertEqual(timewin.parse_window(q, now)[2], how, q)
+
+    def test_the_day_before_yesterday_and_two_days(self):
+        # "그제" was not read (the default 24 hours), and "어제와 오늘" ended last midnight.
+        from logs_mcp.timewin import KST
+
+        def at(text):
+            return int(dt.datetime.fromisoformat(text).replace(tzinfo=KST).timestamp() * 1000)
+        now, today, yesterday, before, day = at("2026-12-22T14:00"), at("2026-12-22"), at("2026-12-21"), at("2026-12-20"), 86_400_000
+        for q in ("어제와 오늘 로그", "어제 오늘 에러 로그", "어제~오늘 로그", "어제랑 오늘 esx08 로그", "어제, 오늘 로그", "logs since yesterday", "errors since yesterday until now",
+                  "오늘과 어제 로그", "오늘 어제 로그", "errors from yesterday until now", "errors from yesterday to today"):
+            self.assertEqual(timewin.parse_window(q, now), (yesterday, now, "어제 0시부터"), q)
+        for q in ("그제 로그", "그저께 에러 로그", "어제 말고 그제 로그", "어제가 아니라 그저께 로그"):
+            self.assertEqual(timewin.parse_window(q, now), (before, yesterday, "그저께 하루"), q)
+        for q in ("그제부터 로그", "그저께부터 지금까지 로그", "그제부터 오늘까지 로그", "그제와 오늘 로그"):
+            self.assertEqual(timewin.parse_window(q, now), (before, now, "그저께 0시부터"), q)
+        for q in ("그제와 어제 로그", "그제~어제 로그", "그제부터 어제까지 로그", "그제 아니면 어제 로그", "어제와 그제 로그", "어제 그제 로그"):
+            self.assertEqual(timewin.parse_window(q, now), (before, today, "그저께~어제"), q)
+        for q, n in (("이틀 전부터 에러 로그", 2), ("사흘 전부터 로그", 3), ("3일 전부터 로그", 3)):
+            self.assertEqual(timewin.parse_window(q, now), (now - n * day, now, f"지난 {n}일"), q)
+        # Compared, a clock, a third day, another order: as it was.
+        for q in ("어제와 오늘 비교 로그", "어제와 오늘 로그 차이", "어제와 오늘 새벽 로그", "그제 대비 어제 로그", "그제, 어제, 오늘 로그", "어제 로그와 오늘 알림",
+                  "yesterday logs", "logs from yesterday", "logs from yesterday to noon", "logs since yesterday morning", "logs since yesterday 3pm", "logs since yesterday until noon"):
+            self.assertEqual(timewin.parse_window(q, now), (yesterday, today, "어제 하루"), q)
+        for q in ("엊그제 로그", "엊그제부터 로그"):
+            self.assertTrue(timewin.parse_window(q, now)[2].startswith("기본 24시간"), q)
+        for q in ("그제 패치 후부터 로그", "그제 점검 이후 esx08 로그", "그제 esx08 재부팅 후 에러 로그", "그제 패치한 뒤로 나는 에러 로그"):
+            self.assertEqual(timewin.parse_window(q, now), (before, now, "그저께 0시부터"), q)
+        for q in ("그제 업그레이드한 esx08 로그", "그저께 교체된 호스트 로그"):                          # what was worked on, not when the lines are from
+            self.assertTrue(timewin.parse_window(q, now)[2].startswith("기본 24시간"), q)
+        for q in ("그제 발생한 에러 로그", "그제 난 에러 로그"):
+            self.assertEqual(timewin.parse_window(q, now)[2], "그저께 하루", q)
+        self.assertEqual(timewin.parse_window("지난주 그제 로그", now)[2], "지난주(월~일)")
+        self.assertEqual(timewin.parse_window("어제와 오늘 최근 3시간 로그", now)[2], "지난 3시간")
+
+    def test_a_time_of_the_day_before_yesterday(self):
+        # The rule yesterday has; "그제 15시" was the last 24 hours, which do not hold it. A half day is that half.
+        from logs_mcp.timewin import KST
+
+        def at(text):
+            return int(dt.datetime.fromisoformat(text).replace(tzinfo=KST).timestamp() * 1000)
+        now = at("2026-12-22T14:00")
+        for q, a, b, how in (("그제 15시 로그", "2026-12-20T14:00", "2026-12-20T16:00", "그 시각 앞뒤 1시간"),
+                             ("그저께 14:30 로그", "2026-12-20T13:30", "2026-12-20T15:30", "그 시각 앞뒤 1시간"),
+                             ("그제 오후 3시부터 로그", "2026-12-20T15:00", "2026-12-22T14:00", "그 시각부터 지금까지"),
+                             ("그제 9시까지 로그", "2026-12-20", "2026-12-20T09:00", "그 날 0시부터 그 시각까지"),
+                             ("그제 14시~16시 로그", "2026-12-20T14:00", "2026-12-20T16:00", "그 시간대"),
+                             ("그제 22시부터 어제 2시까지 로그", "2026-12-20T22:00", "2026-12-21T02:00", "그 시간대"),
+                             ("그제 9시부터 어제 18시까지 로그", "2026-12-20T09:00", "2026-12-21T18:00", "그 시간대"),
+                             ("어제 18시부터 오늘 8시까지 로그", "2026-12-21T18:00", "2026-12-22T08:00", "그 시간대"),
+                             ("어제 14시부터 16시까지 로그", "2026-12-21T14:00", "2026-12-21T16:00", "그 시간대"),
+                             ("그제 15시 말고 어제 15시 로그", "2026-12-21T14:00", "2026-12-21T16:00", "그 시각 앞뒤 1시간"),
+                             ("그제 오후 로그", "2026-12-20T12:00", "2026-12-21", "그제 오후"), ("어제 오전 로그", "2026-12-21", "2026-12-21T12:00", "어제 오전"),
+                             ("오늘 오후 로그", "2026-12-22T12:00", "2026-12-22T14:00", "오늘 오후"),
+                             # Not cut to a half: an open end, two halves, a comparison, another part of the day.
+                             ("어제 오후부터 로그", "2026-12-21", "2026-12-22", "어제 하루"), ("어제 오전 오후 로그", "2026-12-21", "2026-12-22", "어제 하루"),
+                             ("어제 오후 로그 비교", "2026-12-21", "2026-12-22", "어제 하루"), ("그제 새벽 로그", "2026-12-20T00:00", "2026-12-20T06:00", "그저께 새벽(0~6시)")):
+            self.assertEqual(timewin.parse_window(q, now), (at(a), at(b), how), q)
+        morning = at("2026-12-22T09:00")                                    # this afternoon has not come: today as before
+        self.assertEqual(timewin.parse_window("오늘 오후 로그", morning), (at("2026-12-22"), morning, "오늘 0시부터"))
+
+    def test_days_ago_until_a_day(self):
+        from logs_mcp.timewin import KST
+
+        def at(text):
+            return int(dt.datetime.fromisoformat(text).replace(tzinfo=KST).timestamp() * 1000)
+        now = at("2026-12-22T14:00")
+        for q, a, b in (("3일 전부터 어제까지 로그", "2026-12-19", "2026-12-22"), ("사흘 전부터 어제까지 로그", "2026-12-19", "2026-12-22"),
+                        ("5일 전부터 그제까지 로그", "2026-12-17", "2026-12-21")):
+            self.assertEqual(timewin.parse_window(q, now)[:2], (at(a), at(b)), q)
+        for q in ("3일 전부터 로그", "3일 전부터 오늘까지 로그"):
+            self.assertEqual(timewin.parse_window(q, now)[:2], (now - 3 * 86_400_000, now), q)
+        self.assertEqual(timewin.parse_window("1일 전부터 그제까지 로그", now)[2], "지난 1일")          # no such stretch: as it was
+
+    def test_a_week_with_its_end_said(self):
+        # "지난주부터 어제까지" was yesterday and "지난주 월요일부터 금요일까지" the last seven days (weekuntil.py, as Operations reads them).
+        from logs_mcp.timewin import KST
+
+        def at(text):
+            return int(dt.datetime.fromisoformat(text).replace(tzinfo=KST).timestamp() * 1000)
+        now = at("2026-12-22T14:00")
+        for said, a, b in (("지난주부터 어제까지", "2026-12-14", "2026-12-22"), ("지난주 월요일부터 금요일까지", "2026-12-14", "2026-12-19"),
+                           ("이번 주 월요일까지", "2026-12-21", "2026-12-22"), ("지난주 월요일부터", "2026-12-14", "2026-12-22T14:00"),
+                           ("금요일부터 월요일까지", "2026-12-18", "2026-12-22")):
+            self.assertEqual(timewin.parse_window(f"{said} esx08 로그", now), (at(a), at(b), said), said)
+        self.assertEqual(timewin.parse_window("지난주부터 수요일까지 로그", now), (now - 7 * 86_400_000, now, "지난 7일; '지난주부터 수요일까지' 의 끝은 읽지 못함"))
+        self.assertEqual(timewin.parse_window("지난주 수요일 로그", now), (at("2026-12-16"), at("2026-12-17"), "그날 하루"))        # the last seven days until 12-25 (#1195)
+        self.assertEqual(timewin.parse_window("월요일부터 목요일 18시까지 에러 로그", now)[2], "기본 24시간(default); '월요일부터 목요일 18시까지' 의 끝은 읽지 못함")
+        # A due date is not the period (QA on 3d01ce1): the other period said is.
+        for q, how in (("3일 전 9시 30분부터 어제 저녁까지 에러 로그", "3일 전 9시 30분부터 어제까지; '저녁' 은(는) 몇 시인지 읽지 못함"), ("3일 전부터 어제 18시까지 에러 로그", "3일 전 0시부터 어제 18시까지"),
+                       ("3일 전부터 어제까지 밤 11시 에러", "3일 전 0시부터 어제까지; '밤' 은(는) 몇 시인지 읽지 못함"), ("닷새 전부터 에러 로그", "지난 5일"), ("2주 전부터 에러 로그", "지난 2주"),
+                       ("이틀 전부터 오늘 아침까지 에러 로그", "지난 2일; '아침' 은(는) 몇 시인지 읽지 못함"), ("3일 전 9시부터 에러 로그", "3일 전 9시부터 지금까지"),
+                       ("12월 20일부터 25일까지 에러 로그", "그 기간"), ("월요일부터 에러 로그", "월요일부터"), ("월요일 저녁부터 어제까지 에러 로그", "월요일 저녁부터 어제까지; '저녁' 은(는) 몇 시인지 읽지 못함"),
+                       ("이번 주 금요일까지 보고할 최근 에러 로그", "지난 1시간"), ("오늘 18시까지 보고할 어제 에러 로그", "어제 하루"),
+                       ("3일 전 자정부터 에러 로그", "3일 전 0시부터 지금까지"), ("3일 전 자정부터 어제 자정까지 에러 로그", "3일 전 0시부터 어제까지"),
+                       ("닷새 전부터 그저께까지 에러 로그", "5일 전 0시부터 그저께까지"), ("일주일 전부터 그저께까지 에러 로그", "7일 전 0시부터 그저께까지"),
+                       ("그저께부터 금일까지 에러 로그", "그저께 0시부터"), ("사흘 전부터 오늘까지 에러 로그", "지난 3일"), ("이번 주 어제까지 말고 오늘 에러 로그", "오늘 0시부터"),
+                       ("이번 주 금요일까지 보고할 오늘 에러 로그", "오늘 0시부터"), ("이번 주 금요일까지 보고할 지난 24시간 esx08 에러 로그", "지난 24시간"),
+                       ("이번 주 금요일까지 조치할 어제 에러 로그", "어제 하루"), ("이번 주 금요일까지 보고할 최근 1시간 로그", "지난 1시간"),
+                       ("월요일부터 금요일까지 보고할 오늘 에러 로그", "오늘 0시부터"),
+                       ("이번 주 금요일까지 보고할 지난주 에러 로그", "지난주(월~일)"), ("이번 주 금요일까지 보고할 그제 에러 로그", "그저께 하루"),
+                       ("지난주 월요일부터 이번 주 월요일까지 에러 로그", "지난주 월요일부터 이번 주 월요일까지"),
+                       ("지난주 수요일까지 에러 로그", "지난주 수요일까지"), ("이번 주 수요일까지 에러 로그", "이번 주 수요일까지"), ("지난주 월요일부터 어제까지 에러 로그", "지난주 월요일부터 어제까지")):
+            self.assertEqual(timewin.parse_window(q, now)[2], how, q)
+
+    def test_a_calendar_week_is_not_called_recent(self):
+        from logs_mcp.service import _RELATIVE_HOW
+        self.assertIsNone(_RELATIVE_HOW.match("지난주(월~일)"))
+        self.assertIsNotNone(_RELATIVE_HOW.match("지난 7일"))
 
     def test_korean_periods(self):
         self.assertEqual(timewin.parse_window("지난 6시간 esx08 로그")[2], "지난 6시간")
@@ -712,6 +902,34 @@ class TestSearchFallback(unittest.TestCase):
         self.assertEqual(out, {"events": {"hits": []}})
         self.assertIn("/api/v2/search", seen)
         self.assertEqual(client._search_path, "/api/v2/search")
+
+
+class TestTheVsphereBooksAreNoLogDocuments(unittest.TestCase):
+    """#1194: how-to pages of the vSphere 9.0 books shared two words with a log line and were offered as its document."""
+
+    LINE = "Failed to allocate memory for the session cache of the virtual machine"
+
+    def _found(self, name):
+        page = b"# Allocate Memory Resources to a Virtual Machine\n\n## Allocate Memory Resources to a Virtual Machine\n\n" \
+               b"You can change the amount of memory allocated to a virtual machine in its settings.\n"
+        with tempfile.TemporaryDirectory() as root:
+            folder, cache = os.path.join(root, "vcenter"), os.path.join(root, "cache")
+            os.makedirs(folder)
+            with tarfile.open(os.path.join(folder, name), "w:gz") as bundle:
+                member = tarfile.TarInfo("vsphere90vm-allocate-memory-resources-to-a-virtual-machine.md")
+                member.size = len(page)
+                bundle.addfile(member, io.BytesIO(page))
+            return DocSearch([folder], cache, min_score=0.01).find(self.LINE)
+
+    def test_their_bundle_is_left_out(self):
+        self.assertTrue(self._found("addon-other-20261224.tar.gz"))          # the page would be found: the name decides
+        self.assertEqual(self._found("addon-vsphere90-manuals-20261224.tar.gz"), [])
+
+    def test_the_repository_bundle_has_that_name(self):
+        folder = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "kb", "vcenter")
+        if not os.path.isdir(folder):
+            self.skipTest("kb/vcenter not in this checkout")
+        self.assertTrue([n for n in os.listdir(folder) if n.startswith("addon-vsphere90-manuals-")])
 
 
 class TestDocLabel(unittest.TestCase):
@@ -2092,7 +2310,7 @@ class TestTopicsAndCollection(unittest.TestCase):
         import datetime as dt
         from logs_mcp.timewin import KST, kst, parse_window
         now = int(dt.datetime(2026, 10, 17, 2, 49, tzinfo=KST).timestamp() * 1000)
-        cases = {"어젯밤 2시~3시 esx08 로그": "10-17 02:00 ~ 10-17 03:00",
+        cases = {"어젯밤 2시~3시 esx08 로그": "10-17 02:00 ~ 10-17 02:49",            # the end has not come: up to now, and said so
                  "어제 밤 11시부터 1시까지": "10-16 23:00 ~ 10-17 01:00",
                  "어젯밤 11시부터 새벽 2시까지": "10-16 23:00 ~ 10-17 02:00",
                  "오후 2시부터 4시 esx08": "10-16 14:00 ~ 10-16 16:00",
@@ -3467,11 +3685,14 @@ class TestRehearsalQaLogs(unittest.TestCase):
         self.assertEqual(idx.classify(TestShowcaseF3SsoLogin.FAIL).id, "vc.sso_login_failed")
         self.assertEqual(idx.classify("vcenter-server: Failed login for sc-demo in SSO").id, "vc.sso_login_failed")
 
+    @mock.patch(f"{__name__}.NOW", FIXED_NOW)
     def test_lines_without_user_or_source_are_counted_under_the_breakdown(self):
         # M1: the breakdown summed to less than the count and said nothing about the rest.
+        # The clock is set to the daytime: just after midnight "지난 10분" is written with both days ("12-27 23:54 ~
+        # 12-28 00:04"), and under the cap of 1,000 the words looked for here gave way to it (CI, 12-28 00:04).
         fail = TestShowcaseF3SsoLogin.FAIL
-        lines = [line(self.H, fail, 5 - i * 0.5) for i in range(3)]
-        lines += [line(self.H, "vcenter-server: Failed login for sc-demo in SSO", 1 + i * 0.1) for i in range(2)]
+        lines = [line(self.H, fail, 5 - i * 0.5, FIXED_NOW) for i in range(3)]
+        lines += [line(self.H, "vcenter-server: Failed login for sc-demo in SSO", 1 + i * 0.1, FIXED_NOW) for i in range(2)]
         for cap in (2800, 1000):
             with self.subTest(cap=cap):
                 out = run(service(FakeClient(lines=lines), cap=cap).query(TestShowcaseF3SsoLogin.Q))

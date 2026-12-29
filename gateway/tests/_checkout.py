@@ -10,7 +10,11 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 PATHS = [os.path.join(ROOT, "gateway", "src")] + [os.path.join(ROOT, "servers", s, "src") for s in
-                                                  ("vcenter-mcp", "nsx-mcp", "vcf-ops-mcp", "vcf-logs-mcp")]
+                                                  ("vcenter-mcp", "nsx-mcp", "vcf-ops-mcp", "vcf-logs-mcp", "avi-mcp", "ni-mcp",
+                                                   # vdefend was left to the editable install, which on the admin's box
+                                                   # pointed at a removed worktree: test_tool_contract failed 4 on main
+                                                   # there while CI was green (#923 review P3-3).
+                                                   "vdefend-mcp")]
 
 
 def use_this_checkout() -> None:

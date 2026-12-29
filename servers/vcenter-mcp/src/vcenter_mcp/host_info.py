@@ -19,6 +19,8 @@ from __future__ import annotations
 import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from . import host_connection
+
 Row = Dict[str, Any]
 
 HOST_PROPS = ["name", "parent", "vm", "runtime.connectionState", "runtime.powerState",
@@ -105,6 +107,8 @@ def asks_host_info(request: str, named: str = "") -> bool:
     text = request or ""
     if not _INFO.search(text) or _NARROWER.search(text):
         return False
+    if host_connection.asked(text) in host_connection.SAID:
+        return False                     # "연결되지 않은 호스트 목록": the REST list, with its filter, as "연결 끊긴 …" already was
     if named:
         return _host_like(named) or ("." in named and bool(_SUBJECT.search(text))
                                      and not re.match(r"[a-z]+-", named.lower()))
@@ -172,6 +176,7 @@ def collect_blocking(si, vim) -> Dict[str, Any]:
                 moid = obj.obj._moId
                 if isinstance(obj.obj, vim.HostSystem):
                     props["_moid"] = moid
+                    props["_unread"] = [str(getattr(m, "path", "")) for m in getattr(obj, "missingSet", None) or []]
                     out["hosts"].append(props)
                 elif isinstance(obj.obj, vim.VirtualMachine):
                     out["vm_power"][moid] = str(props.get("runtime.powerState") or "")
@@ -268,6 +273,7 @@ def shape(raw: Dict[str, Any]) -> List[Row]:
         templates = set(raw.get("vm_template") or [])
         vm_refs = [ref for ref in (h.get("vm") or []) if getattr(ref, "_moId", None) not in templates]
         states = [power.get(getattr(ref, "_moId", None) or "", "") for ref in vm_refs]
+        listed = "vm" not in (h.get("_unread") or ())
         parent = h.get("parent")
         product = h.get("summary.config.product")
         version, build = str(_get(product, "version") or ""), str(_get(product, "build") or "")
@@ -280,8 +286,9 @@ def shape(raw: Dict[str, Any]) -> List[Row]:
             "cpu_total_ghz": (mhz * cores) / 1000 if (mhz and cores) else None,
             "mem_used_gib": mem_used / 1024 if mem_pct is not None else None,
             "mem_gib": mem_bytes / 1024 ** 3 if mem_bytes else None,
-            "vms": len(vm_refs),
-            "vms_on": sum(1 for s in states if s.lower() == "poweredon"),
+            # A list the collector says it could not read is not an empty one (one it only leaves out is: a host with no VM may come so), and a VM whose power was not read is not one that is off.
+            "vms": len(vm_refs) if listed else None,
+            "vms_on": sum(1 for s in states if s.lower() == "poweredon") if listed and all(states) else None,
             "vendor": str(_get(hw, "vendor") or "").strip(),
             "model": str(_get(hw, "model") or "").strip(),
             "cpu_model": re.sub(r"\s+", " ", str(_get(hw, "cpuModel") or "")).strip(),
@@ -317,6 +324,12 @@ def _topology(r: Row) -> str:
         p not in (None, "") for p in parts) else "—"
 
 
+def _vms_said(r: Row, gap: str = "") -> str:
+    if r["vms"] is None:
+        return "읽지 못함" if gap else "수는 읽지 못함"
+    return f"{r['vms']}대{gap}(켜짐 {'읽지 못함' if r['vms_on'] is None else r['vms_on']})"
+
+
 def _cell(text: Any) -> str:
     return str(text).replace("|", "/").replace("\n", " ")
 
@@ -324,7 +337,7 @@ def _cell(text: Any) -> str:
 def _cells(r: Row) -> Dict[str, str]:
     return {"호스트": r["host"], "클러스터": r["cluster"] or "(단독)", "상태": r["state"],
             "CPU%": _pct(r["cpu_pct"]), "메모리%": _pct(r["mem_pct"]),
-            "VM(켜짐/전체)": f"{r['vms_on']}/{r['vms']}", "모델": _model(r),
+            "VM(켜짐/전체)": "/".join("—" if n is None else str(n) for n in (r["vms_on"], r["vms"])), "모델": _model(r),
             "소켓·코어·스레드": _topology(r), "HT": r["ht"], "ESXi": r["esxi"] or "—"}
 
 
@@ -340,18 +353,19 @@ def headline(rows: Sequence[Row], named: bool = False) -> str:
     if named and len(rows) == 1:
         r = rows[0]
         line = (f"{r['host']}: {_model(r)} — CPU {_pct(r['cpu_pct'])}, 메모리 {_pct(r['mem_pct'])}, "
-                f"VM {r['vms']}대(켜짐 {r['vms_on']})")
+                f"VM {_vms_said(r)}")
         if r["cpu_pct"] is None or r["mem_pct"] is None:
             line += f" · 사용률은 호스트가 보고하지 않았습니다({r['state']})"
         return line + "."
     with_stats = [r for r in rows if r["cpu_pct"] is not None and r["mem_pct"] is not None]
-    vms = sum(r["vms"] for r in rows)
-    on = sum(r["vms_on"] for r in rows)
+    read = [r for r in rows if r["vms"] is not None]
+    total = {"vms": sum(r["vms"] for r in read) if read or not rows else None, "vms_on": sum(r["vms_on"] or 0 for r in read) if all(r["vms_on"] is not None for r in read) else None}
+    vms = _vms_said(total) + (f", VM 목록을 읽지 못한 호스트 {len(rows) - len(read)}대는 뺌" if read and len(read) < len(rows) else "")
     line = f"호스트 {len(rows)}대"
     if with_stats:
         cpu = sum(r["cpu_pct"] for r in with_stats) / len(with_stats)
         mem = sum(r["mem_pct"] for r in with_stats) / len(with_stats)
-        line += f" — CPU 평균 {_pct(cpu)}, 메모리 평균 {_pct(mem)}, VM {vms}대(켜짐 {on})."
+        line += f" — CPU 평균 {_pct(cpu)}, 메모리 평균 {_pct(mem)}, VM {vms}."
         top_cpu = max(with_stats, key=lambda r: r["cpu_pct"])
         top_mem = max(with_stats, key=lambda r: r["mem_pct"])
         if len(with_stats) > 1:
@@ -361,7 +375,7 @@ def headline(rows: Sequence[Row], named: bool = False) -> str:
         if missing:
             line += f" 사용률을 보고하지 않은 호스트 {missing}대는 평균에서 뺐습니다."
     else:
-        line += f" — VM {vms}대(켜짐 {on}). 사용률을 보고한 호스트가 없습니다."
+        line += f" — VM {vms}. 사용률을 보고한 호스트가 없습니다."
     return line
 
 
@@ -374,7 +388,7 @@ def single_table(r: Row) -> str:
         mem += f" ({r['mem_used_gib']:.0f} / {r['mem_gib']:.0f} GiB)"
     items = [("클러스터", r["cluster"] or "(단독)"), ("상태", r["state"]),
              ("CPU 사용률", cpu), ("메모리 사용률", mem),
-             ("VM", f"{r['vms']}대 (켜짐 {r['vms_on']})"), ("모델", _model(r)),
+             ("VM", _vms_said(r, " ")), ("모델", _model(r)),
              ("CPU", r["cpu_model"] or "—"),
              ("소켓·코어·스레드", _topology(r)), ("하이퍼스레딩", r["ht"]),
              ("메모리", f"{r['mem_gib']:.0f} GiB" if r["mem_gib"] else "—"),
@@ -404,7 +418,7 @@ def _list_variants(rows: Sequence[Row]):
 
 
 def answer(rows: List[Row], name: str, envelope: Row,
-           fits: Callable[[Row], bool]) -> Row:
+           fits: Callable[[Row], bool], cluster: str = "") -> Row:
     """The reply: headline + table, folded until it fits.
 
     Folding keeps every host as long as possible: constant columns are
@@ -413,7 +427,7 @@ def answer(rows: List[Row], name: str, envelope: Row,
     """
     out = dict(envelope)
     named = bool(name)
-    line = headline(rows, named)
+    line = f"{cluster} 클러스터의 " * bool(cluster) + headline(rows, named)
     out["headline"] = line
     out["data"] = []
     note = ("Output `reply` exactly as given -- the first line, the table and every line under it. "

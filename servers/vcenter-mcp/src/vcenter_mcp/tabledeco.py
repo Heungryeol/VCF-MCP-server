@@ -67,6 +67,10 @@ LABELS: Dict[str, Tuple[str, str]] = {
     "rx_errors": ("수신 오류", ""), "tx_errors": ("송신 오류", ""), "rx_drops": ("수신 드롭", ""), "tx_drops": ("송신 드롭", ""),
     # vSAN CMMDS roles (2026-11-19): own column names, so no other table's "role"/"health" changes.
     "cmmds_role": ("CMMDS 역할", ""), "members_seen": ("마스터가 보는 멤버", ""), "vsan_health": ("vSAN 상태", ""),
+    # The snapshot table and the VM creation table (B, Open WebUI 12-24): "3일이 지난 스냅샷이 있는 vm" read
+    # `VM | snapshot | created | age_days | 전원` -- three English headers between two Korean ones.
+    "snapshot": ("스냅샷", ""), "created": ("생성일", ""), "age_days": ("경과", "일"),
+    "oldest_snapshot_days": ("가장 오래된 스냅샷", "일"), "consolidation_needed": ("디스크 통합 필요", ""),
 }
 
 # A usage percentage: high is bad. A free percentage: low is bad.
@@ -97,6 +101,17 @@ def label_of(column: str, labels: bool) -> str:
         return column
     text, unit = found
     return f"{text}({unit})" if unit else text
+
+
+_COLUMN_OF: Dict[str, str] = {}
+for _column in LABELS:
+    _COLUMN_OF.setdefault(label_of(_column, True), _column)            # two columns of one label: the first, as "데이터스토어" is of one
+
+
+def column_of(head: str) -> str:
+    """The column under a header cell, its Korean label or its own name. A finished table is read by its columns again -- for what "그 호스트" means, for
+    the host in the first line -- and with VC_TABLE_LABELS=ko, which 159 runs with, those readers found no `name` in it."""
+    return _COLUMN_OF.get(head, head)
 
 
 def mark_for(column: str, value: str) -> str:

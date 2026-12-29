@@ -22,6 +22,7 @@ import io
 import json
 import logging
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -54,6 +55,8 @@ SECRETS = {
     "NSX_PW": "Nsx-only-secret-9",
     "OLD_PW": "Old-primary-pw-7",
     "URL_PW": "Hidden!Url#Pw",
+    "AVI_PW": "Avi'pw $HOME #1",
+    "NI_PW": "Ni \"pw\" `x` 2",
 }
 MGMT = {"sddc-a.lab": "vc-m01.lab", "sddc-b.lab": "vc-b01.lab"}
 
@@ -1584,6 +1587,163 @@ class TestFileAndSecrets(Base):
         for kind in wiz.KINDS:
             if kind.vcf:
                 self.assertEqual(VCF_GENERATION[kind.vcenter_major], kind.sddc_major)
+
+
+class AppLab:
+    """An Avi Controller and an Operations for Networks platform: sign-ins only (the wizard calls nothing else)."""
+
+    def __init__(self, status=200):
+        self.status, self.calls = status, []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content or b"{}") if request.content else {}
+        self.calls.append((request.method, request.url.host, request.url.path, body))
+        if self.status != 200:
+            return httpx.Response(self.status, json={"error": "no"})
+        if request.url.path == "/login":
+            return httpx.Response(200, json={"version": {"Version": "32.1.3"}})
+        if request.url.path == "/api/ni/auth/token":
+            return httpx.Response(200, json={"token": "tok", "expiry": 1})
+        if request.url.path == "/api/virtualservice":
+            if request.headers.get("X-Avi-Tenant") == "nope":
+                return httpx.Response(403, json={"error": "no tenant"})
+            return httpx.Response(200, json={"count": 0, "results": []})
+        return httpx.Response(404)
+
+
+# The public release ships no Operations for Networks server (#916): its NI cases cannot pass there.
+_NI_HERE = os.path.isdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "servers", "ni-mcp"))
+_needs_ni = unittest.skipUnless(_NI_HERE, "servers/ni-mcp is not in this tree")
+
+
+class TestAviAndNi(Base):
+    """brcm-setup infra add --type 5|6 (admin 12-01): Avi and Operations for Networks registered like a VCF --
+    answers asked, password hidden, the sign-in tried before anything is written."""
+
+    def test_avi_interactive_signs_in_first_and_writes_a_password_the_gateway_reads_back(self):
+        lab = AppLab()
+        script = Script(texts=["5", "ks-avi.lab", "ro-user", "", "false", "y", "n"], passwords=[SECRETS["AVI_PW"]])
+        rc, out, _ = self.run_wiz("add", lab=lab, script=script, interactive=True)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("확인: Avi 32.1.3", out)
+        self.assertIn("avi_query", out)
+        self.assertEqual([c[:3] for c in lab.calls], [("POST", "ks-avi.lab", "/login"), ("GET", "ks-avi.lab", "/api/virtualservice")])
+        v = self.values()
+        self.assertEqual((v["AVI_HOST"], v["AVI_USER"], v["AVI_TENANT"], v["AVI_VERIFY_SSL"]),
+                         ("ks-avi.lab", "ro-user", "admin", "false"))
+        with self.gateway_env():
+            self.assertEqual(os.environ["AVI_PASSWORD"], SECRETS["AVI_PW"])      # quoted so systemd reads it verbatim
+
+    def test_a_product_the_tree_lacks_is_not_offered_and_not_registered(self):
+        # #916 review P2-1: the public release ships no Operations for Networks server; registering it failed later.
+        from unittest import mock
+        before = self.raw()
+        with mock.patch.object(wiz, "installed", lambda p: p.key != "ni"):
+            rc, _, err = self.run_wiz("add", "--type", "6", "--ni-host", "ks-ni.lab", "--ni-user", "auditor",
+                                      "--ni-password-env", "NI_PW", "--yes", "--no-restart", lab=AppLab())
+            self.assertEqual(rc, 1)
+            self.assertIn("서버가 이 배포에 들어 있지 않습니다", err)
+            self.assertEqual(self.raw(), before)
+            script = Script(texts=["5", "ks-avi.lab", "ro-user", "", "false", "y", "n"], passwords=[SECRETS["AVI_PW"]])
+            rc, out, _ = self.run_wiz("add", lab=AppLab(), script=script, interactive=True)
+            self.assertNotIn("6. VCF Operations for Networks", out)
+            self.assertIn("5. Avi Load Balancer", out)
+
+    def test_a_refused_sign_in_writes_nothing(self):
+        before = self.raw()
+        rc, _, err = self.run_wiz("add", "--type", "avi", "--avi-host", "ks-avi.lab", "--avi-user", "ro",
+                                  "--avi-password-env", "AVI_PW", "--avi-verify-ssl", "false", "--yes", "--no-restart",
+                                  lab=AppLab(status=401))
+        self.assertEqual(rc, 1)
+        self.assertIn("HTTP 401", err)
+        self.assertIn("아무것도 바꾸지 않았습니다", err)
+        self.assertEqual(self.raw(), before)
+
+    @_needs_ni
+    def test_ni_ldap_non_interactive_sends_the_domain_and_saves(self):
+        lab = AppLab()
+        rc, out, _ = self.run_wiz("add", "--type", "6", "--ni-host", "ks-ni.lab", "--ni-user", "auditor",
+                                  "--ni-password-env", "NI_PW", "--ni-domain-type", "ldap", "--ni-domain-value", "corp.local",
+                                  "--ni-verify-ssl", "false", "--yes", "--no-restart", lab=lab)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(lab.calls[0][2], "/api/ni/auth/token")
+        self.assertEqual(lab.calls[0][3]["domain"], {"domain_type": "LDAP", "value": "corp.local"})
+        v = self.values()
+        self.assertEqual((v["NI_HOST"], v["NI_DOMAIN_TYPE"], v["NI_DOMAIN_VALUE"]), ("ks-ni.lab", "LDAP", "corp.local"))
+        with self.gateway_env():
+            self.assertEqual(os.environ["NI_PASSWORD"], SECRETS["NI_PW"])
+
+    @_needs_ni
+    def test_the_instructions_file_it_names_is_the_one_for_what_is_registered_and_is_there(self):
+        # It named docs/AGENT-INSTRUCTIONS.md and release/public/..., neither of them in the public release (QA of #1264).
+        root = os.path.join(os.path.dirname(os.path.abspath(wiz.__file__)), "..", "..")
+        avi = ("--type", "5", "--avi-host", "ks-avi.lab", "--avi-user", "ro", "--avi-password-env", "AVI_PW")
+        ni = ("--type", "6", "--ni-host", "ks-ni.lab", "--ni-user", "auditor", "--ni-password-env", "NI_PW")
+        before = self.raw()
+        for steps, want in (((avi,), "avi"), ((ni,), "ni"), ((avi, ni), "avi-ni"), ((ni, avi), "avi-ni")):
+            with self.subTest(want=want, first=steps[0][1]):
+                with open(self.env, "wb") as fh:
+                    fh.write(before)
+                for step in steps:
+                    rc, out, err = self.run_wiz("add", *step, "--yes", "--no-restart", lab=AppLab())
+                    self.assertEqual(rc, 0, out + err)
+                named = re.search(r"(\S*pais/agent-instructions\S*\.txt)", out).group(1)
+                self.assertTrue(named.endswith(f"pais/agent-instructions-{want}.txt"), named)
+                self.assertTrue(os.path.isfile(os.path.join(root, named)), named)
+
+    @_needs_ni
+    def test_dry_run_calls_nothing_and_list_and_remove(self):
+        lab = AppLab()
+        rc, out, _ = self.run_wiz("add", "--type", "ni", "--ni-host", "ks-ni.lab", "--ni-user", "a", "--ni-password-env",
+                                  "NI_PW", "--dry-run", lab=lab)
+        self.assertEqual((rc, lab.calls), (0, []))
+        self.assertIn("NI_HOST", out)
+        self.run_wiz("add", "--type", "avi", "--avi-host", "ks-avi.lab", "--avi-user", "ro", "--avi-password-env", "AVI_PW",
+                     "--yes", "--no-restart", lab=AppLab())
+        _, out, _ = self.run_wiz("list")
+        self.assertIn("Avi Load Balancer: ks-avi.lab", out)
+        rc, out, _ = self.run_wiz("remove", "avi", "--yes", "--no-restart")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.values().get("AVI_HOST", ""), "")
+        self.assertEqual(self.values().get("AVI_PASSWORD", ""), "")
+
+    def test_a_tenant_the_account_cannot_read_is_said_and_nothing_written(self):
+        # #890 review P3-1: /login ignores the tenant, so one read under X-Avi-Tenant checks it.
+        before = self.raw()
+        rc, _, err = self.run_wiz("add", "--type", "5", "--avi-host", "ks-avi.lab", "--avi-user", "ro", "--avi-password-env",
+                                  "AVI_PW", "--avi-tenant", "nope", "--yes", "--no-restart", lab=AppLab())
+        self.assertEqual(rc, 1)
+        self.assertIn("테넌트 'nope'", err)
+        self.assertEqual(self.raw(), before)
+
+    @_needs_ni
+    def test_old_venv_without_the_product_and_a_self_signed_certificate_are_said(self):
+        # #890 review P3-3 / P3-4: an ImportError aborts with the update hint; a certificate failure says what to set.
+        with mock.patch.object(wiz, "_sign_in", return_value=("", "avi_mcp 가 설치되어 있지 않음(brcm-setup update 로 최신 코드를 받으세요)")):
+            rc, _, err = self.run_wiz("add", "--type", "5", "--avi-host", "a.lab", "--avi-user", "ro", "--avi-password-env",
+                                      "AVI_PW", "--yes", "--no-restart", lab=AppLab())
+        self.assertEqual(rc, 1)
+        self.assertIn("brcm-setup update", err)
+
+        def bad_cert(request):
+            raise httpx.ConnectError("[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: self-signed certificate")
+        rc, _, err = self.run_wiz("add", "--type", "6", "--ni-host", "n.lab", "--ni-user", "a", "--ni-password-env", "NI_PW",
+                                  "--yes", "--no-restart", lab=bad_cert)
+        self.assertEqual(rc, 1)
+        self.assertIn("--ni-verify-ssl false", err)
+
+    def test_ldap_then_local_drops_the_domain_and_remove_of_nothing_aborts(self):
+        args = ("--ni-host", "ks-ni.lab", "--ni-user", "a", "--ni-password-env", "NI_PW", "--yes", "--no-restart")
+        self.run_wiz("add", "--type", "6", *args, "--ni-domain-type", "LDAP", "--ni-domain-value", "corp.local", lab=AppLab())
+        self.run_wiz("add", "--type", "6", *args, "--ni-domain-type", "LOCAL", lab=AppLab())
+        self.assertNotIn("NI_DOMAIN_VALUE", self.values())
+        rc, _, err = self.run_wiz("remove", "avi", "--yes", "--no-restart")
+        self.assertEqual(rc, 1)
+        self.assertIn("등록되어 있지 않습니다", err)
+
+    def test_a_password_on_the_command_line_is_refused(self):
+        with self.assertRaises(SystemExit):
+            wiz.main(["--env", self.env, "add", "--type", "avi", "--avi-password", "x"], io=wiz.IO())
 
 
 class TestBrcmSetup(unittest.TestCase):

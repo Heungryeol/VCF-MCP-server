@@ -24,8 +24,9 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
-from . import pnic_health
+from . import asked_plainly, pnic_health, snapshot_ask, uplinks, vm_age, vm_conditions, vm_counts, vm_dropped, vm_scope
 from .vc_client import scrub_text
+from .objname import first_label
 
 log = logging.getLogger("vcenter_mcp.vim")
 
@@ -262,13 +263,16 @@ class VimClient:
                 except Exception:               # noqa: BLE001
                     pnics = []
                 hints: Dict[str, Any] = {}
+                unread = False
                 try:
                     for hint in host.configManager.networkSystem.QueryNetworkHint() or []:
                         hints[getattr(hint, "device", "")] = hint
                 except Exception as exc:        # noqa: BLE001
+                    unread = True
                     log.info("network hints unavailable on %s: %s", host.name, exc)
                 for pnic in pnics:
-                    rows.append({"host": host.name, "pnic": pnic,
+                    # Not read is not "no neighbour": the table says which (uplinks.said).
+                    rows.append({"host": host.name, "pnic": pnic, "unread": unread,
                                  "hint": hints.get(getattr(pnic, "device", ""))})
         finally:
             try:
@@ -642,8 +646,42 @@ class VimClient:
         si = await self._service_instance()
         return await asyncio.to_thread(self._host_builds_blocking, si)
 
-    def _login_events_blocking(self, si, hours: int) -> List[Dict[str, Any]]:
-        """Login, login-failure and account-lockout events of the last `hours`
+    @staticmethod
+    def _read_login_events(si, ids, begin: datetime, end: datetime) -> Tuple[List[Any], str, str]:
+        """(events, which end the cap cut -- "" none, "oldest", "unknown" --, error) of one read of the event store."""
+        content = si.RetrieveContent()
+        spec = vim.event.EventFilterSpec()
+        spec.time = vim.event.EventFilterSpec.ByTime(beginTime=begin.astimezone(timezone.utc), endTime=end.astimezone(timezone.utc))
+        spec.eventTypeId = list(ids)
+        events: List[Any] = []
+        try:
+            collector = content.eventManager.CreateCollectorForEvents(spec)
+            try:
+                collector.SetCollectorPageSize(min(LOGIN_EVENT_CAP, 1000))
+                page = list(getattr(collector, "latestPage", None) or [])
+                events.extend(page)
+                # Older pages until the cap; the collector reads from the newest end.
+                while page and len(events) < LOGIN_EVENT_CAP:
+                    page = list(collector.ReadPreviousEvents(LOGIN_EVENT_CAP - len(events)) or [])
+                    events.extend(page)
+                return events, "oldest" if len(events) >= LOGIN_EVENT_CAP else "", ""
+            finally:
+                try:
+                    collector.DestroyCollector()
+                except Exception:               # noqa: BLE001
+                    pass
+        except Exception as exc:                # noqa: BLE001
+            log.info("event collector unavailable (%s); falling back to QueryEvents", exc)
+            spec.maxCount = LOGIN_EVENT_CAP
+            try:
+                events = list(content.eventManager.QueryEvents(spec) or [])
+            except Exception as exc2:           # noqa: BLE001
+                return [], "", f"{type(exc2).__name__}: {exc2}"
+            return events, "unknown" if len(events) >= LOGIN_EVENT_CAP else "", ""
+
+    def _login_events_blocking(self, si, hours: int, span: Optional[Tuple[datetime, datetime]] = None,
+                               failures: bool = False) -> List[Dict[str, Any]]:
+        """Login, login-failure and account-lockout events of the last `hours`, or of `span`
         (sweep F, 2026-11-02): "bxadm@… 인증 실패·잠김" is answered from vCenter's
         own event store, which the REST API does not expose.
 
@@ -658,45 +696,26 @@ class VimClient:
         fallback -- its cut side is not documented (QA F9), and the row flag
         says so (`_capped` = "oldest" or "unknown").
 
+        `failures`: the sentence asks for failures and lockouts only. A login a minute is 10,080 in a week, and the cap
+        left the last sixteen hours of it: a failure before them was read as none. So when the cap cut the read, it is
+        made once more without the successful logins -- at most one collector more, whatever the window.
+
         Returns:
             Plain rows, newest first: time (user's zone), user, ip, host (the
             ESXi host the event names, "" for vCenter's own), kind
             (실패/잠김/로그인), message (80 chars), event_type (the type id);
             [{"_error": ...}] when the event manager refused the query.
         """
-        content = si.RetrieveContent()
         now = datetime.now(timezone.utc)
-        spec = vim.event.EventFilterSpec()
-        spec.time = vim.event.EventFilterSpec.ByTime(beginTime=now - timedelta(hours=hours), endTime=now)
-        spec.eventTypeId = list(LOGIN_EVENT_IDS)
-        events: List[Any] = []
-        capped = ""
-        try:
-            collector = content.eventManager.CreateCollectorForEvents(spec)
-            try:
-                collector.SetCollectorPageSize(min(LOGIN_EVENT_CAP, 1000))
-                page = list(getattr(collector, "latestPage", None) or [])
-                events.extend(page)
-                # Older pages until the cap; the collector reads from the newest end.
-                while page and len(events) < LOGIN_EVENT_CAP:
-                    page = list(collector.ReadPreviousEvents(LOGIN_EVENT_CAP - len(events)) or [])
-                    events.extend(page)
-                if len(events) >= LOGIN_EVENT_CAP:
-                    capped = "oldest"
-            finally:
-                try:
-                    collector.DestroyCollector()
-                except Exception:               # noqa: BLE001
-                    pass
-        except Exception as exc:                # noqa: BLE001
-            log.info("event collector unavailable (%s); falling back to QueryEvents", exc)
-            spec.maxCount = LOGIN_EVENT_CAP
-            try:
-                events = list(content.eventManager.QueryEvents(spec) or [])
-            except Exception as exc2:           # noqa: BLE001
-                return [{"_error": f"{type(exc2).__name__}: {exc2}"}]
-            if len(events) >= LOGIN_EVENT_CAP:
-                capped = "unknown"
+        begin, end = span or (now - timedelta(hours=hours), now)
+        events, capped, error = self._read_login_events(si, LOGIN_EVENT_IDS, begin, end)
+        if error:
+            return [{"_error": error}]
+        if capped and failures:
+            only, cut, error = self._read_login_events(
+                si, [i for i in LOGIN_EVENT_IDS if login_event_kind(i) != "로그인"], begin, end)
+            if not error:
+                events, capped = only, cut
         rows: List[Dict[str, Any]] = []
         for ev in events:
             type_id = str(getattr(ev, "eventTypeId", "") or "") or type(ev).__name__.split(".")[-1]
@@ -728,18 +747,25 @@ class VimClient:
     async def collect_login_events(self, request: str = "") -> List[Dict[str, Any]]:
         """Run the login-event read in a worker thread, over the window the sentence names."""
         si = await self._service_instance()
-        return await asyncio.to_thread(self._login_events_blocking, si, event_window_hours(request))
+        hours, span, _said = login_window(request)
+        return await asyncio.to_thread(self._login_events_blocking, si, hours, span, asks_login_failures(request))
 
-    async def collect_failed_tasks(self, hours: int) -> List[Dict[str, Any]]:
-        """The tasks that ended in error in the last `hours` (vmotion_tasks.py), read in a worker thread."""
+    async def collect_failed_tasks(self, hours: int, span: Optional[Tuple[datetime, datetime]] = None) -> List[Dict[str, Any]]:
+        """The tasks that ended in error in the last `hours`, or in `span` (vmotion_tasks.py), read in a worker thread."""
         from .vmotion_tasks import collect_blocking
         si = await self._service_instance()
-        return await asyncio.to_thread(collect_blocking, si, vim, hours, _local_stamp)
+        return await asyncio.to_thread(collect_blocking, si, vim, hours, _local_stamp, None, span)
 
     async def collect_host_info(self) -> Dict[str, Any]:
         """Hosts, VM power states and cluster names in one collector call
         (host_info.py; imported here so that module stays testable alone)."""
         from .host_info import collect_blocking
+        si = await self._service_instance()
+        return await asyncio.to_thread(collect_blocking, si, vim)
+
+    async def collect_ip_owners(self) -> Dict[str, List[Dict[str, Any]]]:
+        """Every host's vmks and every VM's guest addresses, with their uptime and usage, in one collector call (ip_owner.py)."""
+        from .ip_owner import collect_blocking
         si = await self._service_instance()
         return await asyncio.to_thread(collect_blocking, si, vim)
 
@@ -1186,7 +1212,7 @@ def _flatten_snapshots(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         age_days and description (cut to 80 characters).
     """
     out: List[Dict[str, Any]] = []
-    now = datetime.now(timezone.utc)
+    now = _local_now()
     for r in rows:
         info = r.get("snapshot")
         if info is None:
@@ -1204,7 +1230,10 @@ def _flatten_snapshots(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 out.append({
                     "vm": r.get("name"),
                     "snapshot": getattr(node, "name", ""),
-                    "created": created.isoformat() if isinstance(created, datetime) else "",
+                    # The minute in the user's calendar, as the alarm times are (_local_stamp). The raw ISO UTC value
+                    # ("2026-09-22T02:27:28.647225+00:00") was shown beside a snapshot named "VM Snapshot 9/22/2026,
+                    # 11:27:23 AM" and read as a different time (B, Open WebUI 12-24).
+                    "created": snapshot_ask.Stamp.of(_local_stamp(created), created) if isinstance(created, datetime) else "",
                     "age_days": age,
                     "description": (getattr(node, "description", "") or "")[:80],
                     "power_state": str(r.get("runtime.powerState") or ""),
@@ -1329,28 +1358,132 @@ def _host_state_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         "name": r.get("name"),
         "power_state": str(r.get("runtime.powerState") or ""),
         "connection_state": str(r.get("runtime.connectionState") or ""),
-        "maintenance_mode": bool(r.get("runtime.inMaintenanceMode")),
+        # None where vCenter gave no value: as False it was counted among the hosts that are not in the mode.
+        "maintenance_mode": None if r.get("runtime.inMaintenanceMode") is None else bool(r["runtime.inMaintenanceMode"]),
     } for r in rows]
 
 
+# The two states a sentence can pick hosts by, each with the forms that leave it out or ask for it to be kept in.
+# Left out: "유지보수 모드 아닌 호스트", "유지보수 모드인 호스트 빼고", "hosts not in maintenance mode". The state word alone was the
+# filter, so these listed exactly the hosts they leave out -- "전체 4대 중 0대가 해당합니다" where no host is in maintenance. The two next
+# to each other only, and only the finished forms, as for a VM's power (QA of #1172): "유지보수 모드 호스트 빼도 돼?" asks about the ones
+# in it. "말고도" adds. A negation in none of these forms leaves the state the filter: "유지보수 모드 해제 안 된 호스트", "유지보수 모드에서
+# 안 나온 호스트" are the ones still in it, and every host in answer to them read as four left in maintenance (QA of #1174, H2). Kept in: "유지보수 모드 호스트도 빼지 말고 보여줘" -- the state picks no host.
+_HOST_STATE_WORDS = {"maintenance": r"(?:유지\s*보수|유지\s*관리|점검|maintenance)", "standby": r"(?:대기|standby)"}
+_TAKEN_OUT = (r"빼(?:고|\s*줘요?|\s*주세요)(?![가-힣])|뺀(?![가-힣])|말고(?!\s*도)|제외(?:시키)?(?:하)?고(?![가-힣])"
+              r"|제외\s*해\s*(?:줘요?|주세요)|제외\s*[.!~]*\s*$")
+
+
+def _host_state_forms(word: str) -> Tuple["re.Pattern[str]", "re.Pattern[str]"]:
+    """(left out, kept in) for one state's word."""
+    named = (word + r"\s*(?:모드|상태|중)?\s*(?:에서|에|로|가|이|인)?\s*"
+             r"(?:(?:호스트|(?<![a-z])hosts?|서버|것|거|애)\s*(?:들)?)?\s*(?:만|은|는|을|를|건|걸|도)?\s*")
+    in_english = r"\s+(?:for\s+)?(?:those\s+|hosts?\s+)?(?:in\s+|on\s+)?" + word
+    # "유지보수 모드 아닌 호스트 말고", "해제된 호스트 빼고": what is left out is left out again, and the state is the filter after all.
+    not_again = (r"(?!\s*적)(?!\s*(?:호스트|서버|것|거|애)\s*(?:들)?\s*(?:만|은|는|을|를)?\s*(?:빼|말고|제외))")
+    return (re.compile(
+        named + r"(?:(?:아닌(?![지가])|제외한(?![가-힣])|안\s*(?:들어간|걸린|된)|(?:있|들어가(?:\s*있)?|걸리)지\s*않은|해제(?:된|한))" + not_again +
+        r"|아니(?:고|면서|며)|" + _TAKEN_OUT + ")"
+        r"|" + word + r"\s*(?:모드|상태|중)?\s*에서\s*(?:빠져\s*)?나온" + not_again +
+        r"|(?<![a-z])(?<!not )(?<!n't )(?<!without )(?:not|except|excluding|without)" + in_english, re.I),
+        re.compile(
+        named + r"(?:(?:빼(?:먹|놓)?|빠뜨리|제외(?:하|시키)|누락(?:하|시키))\s*지\s*(?:는|도)?\s*(?:말|마|않)|(?:제외|예외|누락)\s*없이)"
+        r"|(?:(?<![a-z])(?:not|never|without)|n['’]?t)\s+exclud(?:e|ing)" + in_english, re.I))
+
+
+_HOST_STATE_FORMS = {state: _host_state_forms(word) for state, word in _HOST_STATE_WORDS.items()}
+# The two states named side by side (QA of #1174, P3), where one word speaks for both: "유지보수 모드와 대기 모드 호스트 빼고", "유지보수
+# 모드도 대기 모드도 아닌", "not in maintenance or standby" leave both out, and "유지보수 모드이면서 대기 모드인" asks for the hosts in both.
+# The word has to stand right behind the pair: "유지보수 모드와 대기 모드 호스트 보여줘, 유지보수 모드 제외하고" leaves one out (#1178 Codex P2).
+# "유지보수 모드이거나 대기 모드인" is either, as it was; a comma and "모드이나" (but) join nothing ("유지보수 모드, 대기 모드 아닌 호스트").
+_A_HOST_STATE = "(?:" + "|".join(_HOST_STATE_WORDS.values()) + r")\s*(?:모드|상태|중)?\s*"
+_OF_HOSTS = r"(?:인\s*)?(?:(?:호스트|서버|것|거)\s*(?:들)?)?\s*"
+_STATES_TOGETHER = re.compile(_A_HOST_STATE + _OF_HOSTS + r"(?:와|과|나|이랑|랑|하고|도|및|/|그리고)\s*(?P<second>" + _A_HOST_STATE + ")", re.I)
+_NEITHER_IN_ENGLISH = re.compile(r"(?<![a-z])(?<!not )(?<!n't )(?<!without )(?:not|except|excluding|without)\s+(?:for\s+)?(?:those\s+|hosts?\s+)?(?:in\s+|on\s+)?"
+                                 r"(?:either\s+)?(?:maintenance|standby)(?:\s+mode)?(?:\s+hosts?)?\s+(?:or|and|nor)\s+(?:maintenance|standby)(?![a-z])", re.I)
+_BOTH_STATES = re.compile(_A_HOST_STATE + r"(?:이?면서|이?며|이자|이고|인\s*동시에)\s*(?:동시에\s*)?(?P<second>" + _A_HOST_STATE + ")"
+                          r"|(?<![a-z])in\s+(?:both\s+)?(?:maintenance|standby)(?:\s+mode)?\s+and\s+(?:also\s+)?(?:in\s+)?(?:maintenance|standby)(?![a-z])", re.I)
+# "유지보수 모드이면서 대기 모드인 호스트 빼고": the hosts in both are left out. Without "인" ("유지보수 모드이고 대기 모드 호스트 빼고") only the second is.
+_BOTH_LEFT_OUT = re.compile(_A_HOST_STATE + r"인\s*(?:(?:호스트|서버|것|거|애)\s*(?:들)?)?\s*(?:만|은|는|을|를|건|걸|도)?\s*(?:" + _TAKEN_OUT + ")", re.I)
+
+
 def _host_state_refine(rows: List[Dict[str, Any]], request: str) -> List[Dict[str, Any]]:
+    """The hosts _hosts_in_state picks. One whose mode or power state was not read is kept only where it fits either way (host_state_unread
+    says how many are not)."""
+    unsure = _host_state_unsure(rows, request)
+    return [r for r in _hosts_in_state(rows, request) if id(r) not in unsure]
+
+
+def _power_unread(row: Dict[str, Any]) -> bool:
+    """vCenter gave no power state, or its own word for one it does not know (a host it lost)."""
+    return str(row.get("power_state") or "").lower() in ("", "unknown")
+
+
+def _host_state_unsure(rows: List[Dict[str, Any]], request: str) -> Dict[int, str]:
+    """{id(row): which state was not read} for the rows whose missing state would decide whether they are what is asked for."""
+    decided: Dict[Tuple[str, Optional[bool]], str] = {}
+    out: Dict[int, str] = {}
+    for r in rows:
+        no_mode, no_power = r.get("maintenance_mode") is None, _power_unread(r)
+        if not (no_mode or no_power):
+            continue
+        # By what was read, the one other thing the sentence can pick by: the forms are read once for each, not for every host.
+        key = ("" if no_power else r["power_state"], r.get("maintenance_mode"))
+        if key not in decided:
+            picked = {(power, mode): bool(_hosts_in_state([{"power_state": power, "maintenance_mode": mode}], request))
+                      for power in (("standBy", "poweredOn") if no_power else (key[0],)) for mode in ((True, False) if no_mode else (key[1],))}
+            decided[key] = "·".join(said for said, at, unread in (("유지보수", 1, no_mode), ("대기", 0, no_power)) if unread and any(
+                kept != picked[other] for one, kept in picked.items() for other in picked if one[1 - at] == other[1 - at]))
+        if decided[key]:
+            out[id(r)] = decided[key]
+    return out
+
+
+def host_state_unread(rows: List[Dict[str, Any]], request: str) -> str:
+    """The line on those hosts for the answer's first line, "" when every state that matters was read."""
+    unsure = list(_host_state_unsure(rows, request).values())
+    return " ".join(f"{said} 모드인지 확인하지 못한 {unsure.count(said)}대는 넣지 않았습니다(값을 읽지 못함)." for said in dict.fromkeys(unsure))
+
+
+def _hosts_in_state(rows: List[Dict[str, Any]], request: str) -> List[Dict[str, Any]]:
     """Narrow host state rows to the subset the request asks about.
 
     Args:
         rows: Rows from `_host_state_rows`.
-        request: The user's sentence, matched with whitespace and
-            punctuation removed; a standby word keeps standby hosts, a
-            maintenance word keeps hosts in maintenance mode.
+        request: The user's sentence. A standby or maintenance word keeps the hosts in that state; one the sentence leaves
+            out ("유지보수 모드가 아닌") drops them. Each state is read by itself: "유지보수 모드가 아닌 대기 모드 호스트" is the
+            standby hosts that are not in maintenance (#1174 Codex P2) -- but for the two side by side under one word
+            (_STATES_TOGETHER, _BOTH_STATES).
 
     Returns:
-        The matching subset, or all rows when neither word appears.
+        The matching subset, or all rows when no state picks any.
     """
-    text = re.sub(r"[^a-z0-9가-힣]+", "", request.lower())
-    if any(w in text for w in ("대기", "standby")):
-        return [r for r in rows if "standby" in r["power_state"].lower()]
-    if any(w in text for w in ("유지보수", "점검", "maintenance")):
-        return [r for r in rows if r["maintenance_mode"]]
-    return rows
+    wanted, left_out = [], []
+    for state, (aside, kept_in) in _HOST_STATE_FORMS.items():
+        if kept_in.search(request):
+            continue
+        if aside.search(request):
+            left_out.append(state)
+        elif re.search(_HOST_STATE_WORDS[state], request, re.I):
+            wanted.append(state)
+
+    def is_in(row: Dict[str, Any], state: str) -> bool:
+        return row["maintenance_mode"] if state == "maintenance" else "standby" in row["power_state"].lower()
+
+    both, together = _BOTH_STATES.search(request), _STATES_TOGETHER.search(request)
+    if both and both.group("second"):
+        if any(kept_in.match(request, both.start("second")) for _aside, kept_in in _HOST_STATE_FORMS.values()):
+            return rows
+        if _BOTH_LEFT_OUT.match(request, both.start("second")):
+            return [r for r in rows if not all(is_in(r, state) for state in _HOST_STATE_FORMS)]
+    if together and any(kept_in.match(request, together.start("second")) for _aside, kept_in in _HOST_STATE_FORMS.values()):
+        return rows
+    if _NEITHER_IN_ENGLISH.search(request) or (
+            together and any(aside.match(request, together.start("second")) for aside, _kept_in in _HOST_STATE_FORMS.values())):
+        wanted, left_out = [], list(_HOST_STATE_FORMS)
+    among = all if len(wanted) > 1 and both else any
+    return [r for r in rows if (not wanted or among(is_in(r, state) for state in wanted))
+            and not any(is_in(r, state) for state in left_out)]
 
 
 def _host_state_summary(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -1361,13 +1494,15 @@ def _host_state_summary(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
 
     Returns:
         {"hosts": ..., "by_power_state": {state: count},
-        "in_maintenance": ...}.
+        "in_maintenance": ...}, and "maintenance_unread" when a mode was not read.
     """
     counts: Dict[str, int] = {}
     for r in rows:
         counts[r["power_state"]] = counts.get(r["power_state"], 0) + 1
+    unread = sum(1 for r in rows if r.get("maintenance_mode") is None)
     return {"hosts": len(rows), "by_power_state": counts,
-            "in_maintenance": sum(1 for r in rows if r["maintenance_mode"])}
+            "in_maintenance": sum(1 for r in rows if r["maintenance_mode"]),
+            **({"maintenance_unread": unread} if unread else {})}
 
 
 def _guest_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1387,6 +1522,172 @@ def _guest_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         "ip": r.get("guest.ipAddress") or "",
         "power_state": str(r.get("runtime.powerState") or ""),
     } for r in rows]
+
+
+# An address, a block or a range in the sentence ("10.0.0.5", "10.0.0.0/24", "10.0.0.5~10.0.0.9", "10.0.0.5-9"). Not
+# part of a longer dotted number (a version, a fifth octet), each octet at most three digits.
+_OCTETS = r"(?:\d{1,3}\.){3}\d{1,3}"
+GUEST_IP_ASKED = re.compile(rf"(?<![\d.])({_OCTETS})(?:/(\d{{1,2}})|\s*[~-]\s*({_OCTETS}|\d{{1,3}})(?![\d.]))?(?![\d.]|\.\d)")
+# **Which addresses count is an allow-list** (#1076 review P2): the address must be said as a VM's own. An address
+# anywhere in a guest sentence filtered ten sentences that name another machine's address -- "vCenter 10.0.0.10 의 VM IP
+# 목록", "192.168.110.18 호스트에 있는 VM 아이피", "DNS 8.8.8.8 설정된 VM 게스트", "서브넷 마스크 255.255.255.0 인 VM" --
+# and they lost their list. It counts when (a) the address word comes right before it ("IP 가 10.9.9.9", "아이피
+# 10.9.9.9", "ip: 10.9.9.9", "주소 10.9.9.9") or it follows a counted address by a joining word ("10.9.9.9 랑 10.9.8.7"),
+# or (b) right after it comes a using word ("10.9.9.9 쓰는 VM", "10.9.9.9 인 VM", "10.9.0.0/16 대역 IP", "10.9.9.9 을 가진").
+_IP_WORD_BEFORE = re.compile(r"(?:(?:(?<![a-z])ip|아이피)(?:\s*(?:주소|address|addr))?|주소)\s*(?:가|이|는|은|로|:|=|is|of)?\s*(?:대역\s*)?$", re.I)
+_JOINED_BEFORE = re.compile(r"^\s*(?:이?랑|와|과|하고|및|또는|이나|or|and|,|·)\s*$", re.I)
+# (c) the address word right after it ("10.9.9.9 아이피 VM 이름", "10.0.0.5 IP 가진 VM"); (d) a block the VMs are in
+# ("192.168.50.0/24 에 있는 VM" -- a block only: "10.0.0.10 에 있는 VM" is a host's or a vCenter's address).
+_IP_WORD_AFTER = re.compile(r"\s*(?:(?<![a-z])ip(?![a-z])|아이피|주소)", re.I)
+_IN_THE_BLOCK = re.compile(r"\s*(?:대역)?\s*(?:에|안에|내에)\s*(?:있는|속한|포함된)\s*(?:vm|가상|게스트)", re.I)
+_USED_AFTER = re.compile(r"\s*(?:(?:을|를)\s*)?(?:쓰는|사용\s*(?:하는|중인)|가진|갖고|인\s*(?:vm|가상|게스트|것|거|서버)|대역)", re.I)
+# ...but not when the word before it says whose address it is instead (case (b) only: "마스크 255.255.255.0 인 VM").
+# A version is a dotted number of four too ("버전 8.0.3.0 인 VM IP 목록" said no VM has the address 8.0.3.0 -- A's review
+# of #1076, P3-2).
+_OTHER_ROLE_BEFORE = re.compile(r"(?:마스크|mask|게이트웨이|gateway|dns|ntp|서버|server|vcenter|esxi?|호스트|host|프록시|proxy|"
+                                r"(?:버전|version|빌드|build)\s*(?:은|는|이|가|:|=)?|https?://|[(\[])\s*$", re.I)
+# Right after the address: it is the one NOT wanted. Those sentences keep the whole list (what main answered) --
+# reading which side a negation falls on is not tried here.
+_GUEST_IP_NOT = re.compile(r"\s*(?:은|는|이|가|을|를|대역)?\s*(?:아니|아닌|말고|빼고|제외|이외|외(?![부가-힣]))")
+
+
+# Whose address it is, said before the address word ("vCenter IP 10.0.0.10", "게이트웨이 주소 10.0.0.1", "관리 IP",
+# "vmk IP") or after it ("10.0.0.10 IP 의 vCenter"): another machine's, not a VM's (#1076 review r2-2).
+_ROLE = (r"(?:v\s*center|vcsa|esxi?\w*|호스트|host|게이트웨이|gateway|dns|ntp|서버|server|프록시|proxy|관리|mgmt|management|"
+         r"vmk\d*|vmkernel|마스크|mask|nsx|avi|컨트롤러|controller|스위치|switch|라우터|router|매니저|manager|엣지|edge|"
+         r"어플라이언스|appliance|노드|node)")
+_ROLE_BEFORE_WORD = re.compile(_ROLE + r"\s*(?:의|용|쪽)?\s*$", re.I)
+_ROLE_AFTER_WORD = re.compile(r"\s*(?:의|인|가|는)?\s*" + _ROLE, re.I)
+
+
+def _guest_ip_matches(request: str, valid_only: bool = True) -> List[Any]:
+    """The regex matches of the addresses a VM-address sentence asks for, or [] when the sentence is not one.
+
+    **All or nothing** (#1076 review r2-1): every address in the sentence must count as a VM's own (the allow-list
+    above), or nothing is filtered and the whole list is the answer, as main gave it. Counting some and dropping the
+    rest answered half the question in silence ("10.9.9.9 랑 10.9.8.7 IP 인 VM" -> the second VM only)."""
+    request = request or ""
+    found = list(GUEST_IP_ASKED.finditer(request))
+    if not found:
+        return []
+    counted, owned_ones = [], []
+    for m in found:
+        before, after = request[:m.start()], request[m.end():]
+        word = _IP_WORD_BEFORE.search(before[-24:])
+        ok = owned = False
+        if word:
+            # (a) the address word right before it -- unless the word before THAT says whose ("vCenter IP 10.0.0.10"):
+            # then it is that machine's address whatever follows ("호스트 IP 가 … 인 서버의 VM").
+            owned = bool(_ROLE_BEFORE_WORD.search(before[-24:][:word.start()]))
+            ok = not owned
+        if not ok and not owned and not _OTHER_ROLE_BEFORE.search(before[-12:]):
+            word_after = _IP_WORD_AFTER.match(after[:8])
+            ok = bool(_USED_AFTER.match(after[:14])
+                      or (word_after and not _ROLE_AFTER_WORD.match(after[word_after.end():word_after.end() + 14]))
+                      or (m.group(2) and _IN_THE_BLOCK.match(after[:20])))
+        counted.append(ok)
+        owned_ones.append(owned or bool(_OTHER_ROLE_BEFORE.search(before[-12:])))
+    # Joined addresses count together, in either direction: "IP 10.9.9.9 랑 10.9.8.7", "10.9.9.9 랑 10.9.8.7 IP 인 VM".
+    # Never one that is said to be another machine's ("vCenter IP 10.0.0.10 와 10.9.9.9 IP 인 VM", "DNS 10.0.0.1 랑
+    # 10.9.9.9") -- the join made it a VM's and the sentence was filtered by both (#1076 review r3-1).
+    changed = True
+    while changed:
+        changed = False
+        for i in range(len(found) - 1):
+            if owned_ones[i] or owned_ones[i + 1]:
+                continue
+            if counted[i] != counted[i + 1] and _JOINED_BEFORE.match(request[found[i].end():found[i + 1].start()]):
+                counted[i] = counted[i + 1] = True
+                changed = True
+    if not all(counted):
+        return []
+    if any(_GUEST_IP_NOT.match(request[m.end():m.end() + 12]) for m in found):
+        return []
+    # One that is no address ("999.1.1.1", "/33", a range written backwards) is part of all-or-nothing too: the list
+    # was filtered by the others while the first line named it as looked for (A's review of #1076, P3-1).
+    if not valid_only:
+        return found
+    if any(_guest_networks(m) is None for m in found):
+        return []
+    return found
+
+
+def guest_ips_invalid(request: str) -> List[str]:
+    """What a VM-address sentence wrote as an address that is none ("10.1.1.256", "/33", a range backwards), as
+    written. The list is not filtered by the others (all-or-nothing) -- and unfiltered it was not main's whole list
+    either: the digits were read as a row count ("IP 10.1.1.1 이나 10.1.1.256 VM" -> "VM 54대를 표시합니다", #1076 QA
+    r7 P2). The caller says which one is no address instead."""
+    request = request or ""
+    found = _guest_ip_matches(request, valid_only=False)
+    bad = [m for m in found if _guest_networks(m) is None]
+    # Only where an address word stands beside it: "커널 5.15.0.300 인 VM 게스트 정보" counted by its "인 VM" alone and was
+    # told its kernel version is no address (A's review of #1076 at 804205c). Without the word nothing is said and
+    # nothing filtered, as before.
+    # The word may stand beside any of the addresses said together ("IP 10.1.1.1 이나 10.1.1.256").
+    if not any(_IP_WORD_BEFORE.search(request[:m.start()][-24:]) or _IP_WORD_AFTER.match(request[m.end():m.end() + 8])
+               or re.match(r"\s*대역", request[m.end():m.end() + 6]) for m in found):
+        return []
+    return [re.sub(r"\s+", "", m.group(0)) for m in bad]
+
+
+def _guest_networks(m: Any) -> Optional[List[Any]]:
+    """One match as ipaddress objects (a range as its networks), or None when it is not an address."""
+    import ipaddress
+
+    def plain(text: str) -> str:
+        # "10.9.8.07" is 10.9.8.7 to the person who wrote it; ipaddress refuses a leading zero and the answer called
+        # it no address (#1076 QA r8 P3-3).
+        return re.sub(r"(?<![\d])0+(?=\d)", "", text)
+    try:
+        first = ipaddress.ip_address(plain(m.group(1)))
+        if m.group(2):
+            return [ipaddress.ip_network(f"{plain(m.group(1))}/{m.group(2)}", strict=False)]
+        if m.group(3):
+            # "10.0.0.5~10.0.0.9" and the short "10.0.0.5-9": every address between, not the two ends (review P3).
+            end = plain(m.group(3)) if "." in m.group(3) else plain(m.group(1)).rsplit(".", 1)[0] + "." + plain(m.group(3))
+            last = ipaddress.ip_address(end)
+            return None if last < first else list(ipaddress.summarize_address_range(first, last))
+        return [first]
+    except ValueError:
+        return None                                    # 999.1.1.1: not an address
+
+
+def guest_ips_said(request: str) -> str:
+    """The counted addresses as the sentence wrote them plus the particle, for the answer's first line: "10.9.9.9 인",
+    and "10.9.0.0/24 안에 있는" for a block or a range (an address is not "a block")."""
+    found = _guest_ip_matches(request)
+    said = ", ".join(re.sub(r"\s+", "", m.group(0)) for m in found)
+    return f"{said} {'안에 있는' if any(m.group(2) or m.group(3) for m in found) else '인'}"
+
+
+def guest_ips_asked(request: str) -> List[Any]:
+    """The addresses, blocks and ranges a VM-address sentence asks for, as ipaddress objects (a range as its
+    networks); [] when it names none that counts, or when one is followed by a word that turns it down."""
+    out: List[Any] = []
+    for m in _guest_ip_matches(request):
+        out.extend(_guest_networks(m) or [])
+    return out
+
+
+def _guest_refine(rows: List[Dict[str, Any]], request: str) -> List[Dict[str, Any]]:
+    """"IP 가 10.9.9.9 인 VM 찾아줘" came back as every VM's row -- 188 of them, none with that address, and nothing
+    said so (2026-12-15). With an address or a block in the sentence only the VMs whose guest address is it (or in it)
+    stay. `ip` is the one primary address VMware Tools reports; the caller says so when nothing matches."""
+    import ipaddress
+    if vm_dropped.no_address(request):
+        return vm_dropped.without_address(rows)
+    asked = guest_ips_asked(request)
+    if not asked:
+        return rows
+    kept = []
+    for r in rows:
+        try:
+            ip = ipaddress.ip_address(str(r.get("ip") or "").strip())
+        except ValueError:
+            continue                                   # no Tools, or no address yet
+        if any(ip == a if not hasattr(a, "network_address") else (ip.version == a.version and ip in a) for a in asked):
+            kept.append(r)
+    return kept
 
 
 def _vm_name_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -1464,6 +1765,11 @@ def _storage_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             row["not_yet_used_GB"] = round(spare / _GB, 1)
         out.append(row)
     return out
+
+
+def _local_now() -> datetime:
+    """Now on the user's calendar (_local_tz): one place, so a test can stand on a chosen day."""
+    return datetime.now(_local_tz())
 
 
 def _local_tz():
@@ -1665,6 +1971,12 @@ def _created_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
+def _template_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The templates of a sweep of the VMs, by name."""
+    return sorted(({"name": r.get("name"), "guest_OS": r.get("config.guestFullName") or "", "created": _created_rows([r])[0]["created"]}
+                   for r in rows if r.get("config.template") is True), key=lambda r: str(r["name"] or "").lower())
+
+
 def _hwversion_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Shape raw VM rows into virtual hardware version rows.
 
@@ -1748,6 +2060,55 @@ def _cleanup_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
+# A power state named only to be left out: "전원 꺼진 VM 빼고", "켜져 있는 것 말고", "VMs except powered off ones". The state words
+# alone are the filter ("꺼진 VM"), so such a sentence listed exactly the VMs it asked to leave out. The two have to be next
+# to each other: "vCLS 빼고 켜진 VM", "켜진 VM 중 템플릿 제외" leave out something else and stay the filter.
+# **Only the finished forms count** (QA of #1172): "빼고", "빼 줘", "말고", "제외하고", "필요 없고", "아닌 것", "제외" at the end. The bare
+# stem read "꺼진 VM 빼도 돼?", "꺼진 VM 필요 없는 거 찾아줘", "꺼진 VM 제외됐어?" as "leave the off ones out" and answered a question
+# about what may be deleted with the VMs that are running. "말고도" and "외에 … 도" add.
+_POWER_STATE_KO = (r"(?P<ko>꺼진|꺼져\s*있는|켜진|켜져\s*있는|실행\s*중인)\s*(?:(?<![a-z])(?:vm|host)s?(?![a-z])|가상\s*머신|호스트|서버|것|거|애)?"
+                   r"\s*(?:들)?\s*(?:만|은|는|을|를|이|건|걸|도)?\s*")
+_POWER_STATE_EN = r"\s+(?:for\s+)?(?:the\s+|any\s+|those\s+)?powered[\s-]*(?P<en>on|off)(?![a-z])"
+_POWER_SET_ASIDE = re.compile(
+    _POWER_STATE_KO + r"(?:빼(?:고|\s*줘요?|\s*주세요)(?![가-힣])|뺀(?![가-힣])|말고(?!\s*도)|제외(?:시키)?(?:하)?고(?![가-힣])|제외한(?![가-힣])"
+    r"|제외\s*해\s*(?:줘요?|주세요)|제외\s*[.!~]*\s*$|필요\s*없고|아닌\s*(?:것|거|(?<![a-z])(?:vm|host)s?(?![a-z])|가상\s*머신|호스트|서버|애)(?!\s*(?:맞|아니))"
+    r"|(?:이외|외)(?:에는|에|의)?(?![가-힣])(?!.*도(?![가-힣])))"
+    r"|(?<![a-z])(?:except|exclud(?:e|es|ing)|without|not|other\s+than)" + _POWER_STATE_EN, re.I)
+# ... and one it asks NOT to leave out: "꺼진 VM 빼지 말고 보여줘", "제외 없이", "do not exclude powered off VMs". Every VM is the
+# answer: neither the state nor its opposite is a filter.
+_POWER_KEPT_IN = re.compile(
+    _POWER_STATE_KO + r"(?:까지\s*)?(?:(?:빼(?:먹|놓|버리)?|빠뜨리|빠트리|제외(?:하|시키)|누락(?:하|시키))\s*지\s*(?:는|도)?\s*(?:말|마|않)"
+    r"|(?:제외|예외|누락|빠짐|빼는\s*(?:것|거))\s*없이|(?:빼|제외하)고\s*싶지)"
+    r"|(?:(?<![a-z])(?:not|never|without)|n['’]?t)\s+(?:to\s+)?(?:exclud(?:e|ing)|leav(?:e|ing)\s+out|omit(?:ting)?|skip(?:ping)?|hid(?:e|ing)"
+    r"|filter(?:ing)?\s+out)" + _POWER_STATE_EN, re.I)
+
+
+_POWER_NAMED = {"poweredoff": re.compile(r"꺼진|꺼져\s*있는|powered[\s-]*off", re.I),
+                "poweredon": re.compile(r"켜진|켜져\s*있는|실행\s*중인|powered[\s-]*on", re.I)}
+
+
+def power_left_out(request: str) -> Optional[frozenset]:
+    """The power states the sentence leaves out, as vSphere names them, lowered; None when it says nothing of the kind.
+
+    Args:
+        request: The user's sentence.
+
+    Returns:
+        {"poweredoff"} for "꺼진 VM 빼고" (a suspended VM is not off, and stays), {"poweredoff", "suspended"} for "꺼진 VM 말고 켜진
+        VM", which names the state it wants, and nothing at all for "꺼진 VM 빼지 말고": every VM is the answer.
+    """
+    text = request or ""
+    if _POWER_KEPT_IN.search(text):
+        return frozenset()
+    found = _POWER_SET_ASIDE.search(text)
+    if not found:
+        return None
+    off = found.group("en").lower() == "off" if found.group("en") else found.group("ko").startswith("꺼")
+    aside, other = ("poweredoff", "poweredon") if off else ("poweredon", "poweredoff")
+    rest = f"{text[:found.start()]} {text[found.end():]}"
+    return frozenset({aside, "suspended"} if _POWER_NAMED[other].search(rest) else {aside})
+
+
 def _cleanup_refine(rows: List[Dict[str, Any]], request: str) -> List[Dict[str, Any]]:
     """Keep only powered-off VMs when the request asks for them.
 
@@ -1759,6 +2120,9 @@ def _cleanup_refine(rows: List[Dict[str, Any]], request: str) -> List[Dict[str, 
     Returns:
         The powered-off subset, or all rows when no such word appears.
     """
+    left_out = power_left_out(request)
+    if left_out is not None:
+        return [r for r in rows if r["power_state"].lower() not in left_out]
     text = re.sub(r"[^a-z0-9가-힣]+", "", request.lower())
     if any(w in text for w in ("꺼진", "꺼져", "poweredoff", "poweroff", "중지")):
         return [r for r in rows if r["power_state"].lower() == "poweredoff"]
@@ -1841,9 +2205,7 @@ def _vm_datastore_refine(rows: List[Dict[str, Any]],
     Returns:
         Rows using a named datastore, or all rows when none was named.
     """
-    known = {name for row in rows for name in row["datastores"]}
-    lowered = (request or "").lower()
-    wanted = [n for n in known if n and n.lower() in lowered]
+    wanted = vm_conditions.said_names((name for row in rows for name in row["datastores"]), request)
     if not wanted:
         return rows
     return [r for r in rows if any(n in wanted for n in r["datastores"])]
@@ -1926,8 +2288,12 @@ def _resource_pool_refine(rows, request: str):
         Rows in a named pool, or all rows when no pool was named.
     """
     known = {r["resource_pool"] for r in rows if r["resource_pool"]}
-    lowered = (request or "").lower()
-    wanted = [n for n in known if n and n.lower() in lowered]
+    aside, said = vm_conditions.pools_aside(known, request)
+    # Whole: "prod2 리소스 풀의 VM" was the VMs of prod.
+    wanted = [n for n in vm_conditions.said_names(known, re.sub(r"(?<=[A-Za-z0-9])[-_](?=(?:리소스\s*)?풀)", " ", said if aside else request or "")) if n not in aside]
+    if aside and not wanted:
+        # One whose pool was not read may be in the one left out: neither side has it, and the first line says so.
+        return [r for r in rows if r["resource_pool"] and r["resource_pool"] not in aside]
     return [r for r in rows if r["resource_pool"] in wanted] if wanted else rows
 
 
@@ -1985,9 +2351,7 @@ def _vm_network_refine(rows, request: str):
     Returns:
         Rows on a named port group, or all rows when none was named.
     """
-    known = {n for r in rows for n in r["networks"]}
-    lowered = (request or "").lower()
-    wanted = [n for n in known if n and n.lower() in lowered]
+    wanted = vm_conditions.said_names((n for r in rows for n in r["networks"]), request)
     if not wanted:
         return rows
     return [r for r in rows if any(n in wanted for n in r["networks"])]
@@ -2102,7 +2466,7 @@ def _dvpg_refine(rows: List[Dict[str, Any]], request: str) -> List[Dict[str, Any
     text = (request or "").lower()
     if "업링크" in text or "uplink" in text:
         return rows
-    return [r for r in rows if not r.get("uplink")]
+    return asked_plainly.with_vlan([r for r in rows if not r.get("uplink")], request)
 
 
 # A sweep that reads its own sentences (FleetQuery.owns_sentence) is asked in more ways than the documents'
@@ -2392,6 +2756,12 @@ def low_tools_sentence(request: str) -> bool:
     return bool(_LOW_TOOLS.fullmatch((request or "").strip()))
 
 
+# "VMware Tools 안 깔린 VM 중 전원 켜진 것만" was every VM that is on. Not where those are left out ("안 깔린 VM 빼고"): that sentence is read as before.
+_NOT_PUT_ON = re.compile(r"(?:안깔(?:린|려있는)|깔리지않은|깔려있지않은)(?!(?:vm|가상머신|것|거|게|애)*(?:들)*(?:은|는|을|를|이|가)?(?:빼|말고|제외|아닌|아니))")
+# "버전 오래되거나 안 깔린 VM", "안 깔린 VM 이랑 꺼진 VM": one of two, and the list of those alone would leave the other out.
+_BESIDE_ANOTHER = re.compile(r"거나|또는|혹은|아니면|그리고|및|(?<![a-z])or(?![a-z])|(?:깔린|않은|있는)\s*(?:(?:vm|가상\s*머신|것|거)\s*(?:들)?)\s*(?:이랑|랑|과|와|하고)(?![가-힣])", re.I)
+
+
 def _tools_refine(rows: List[Dict[str, Any]], request: str) -> List[Dict[str, Any]]:
     """Narrow VMware Tools rows to the subset the request asks about.
 
@@ -2412,13 +2782,16 @@ def _tools_refine(rows: List[Dict[str, Any]], request: str) -> List[Dict[str, An
     # A power-state clause narrows first: "켜져 있는데 Tools 가 안 도는" is
     # asking about running VMs only, and a powered-off VM's Tools are not
     # running by definition -- listing those would drown the real answer.
-    if has("켜져", "켜진", "켜있", "poweredon", "runningvm", "실행중인"):
+    left_out = power_left_out(request)
+    if left_out is not None:
+        rows = [r for r in rows if str(r.get("power_state") or "").lower() not in left_out]
+    elif has("켜져", "켜진", "켜있", "poweredon", "runningvm", "실행중인"):
         rows = [r for r in rows if r.get("power_state") == "poweredOn"]
     elif has("꺼져", "꺼진", "poweredoff"):
         rows = [r for r in rows if r.get("power_state") == "poweredOff"]
     # "Tools 가 없는 VM", "Tools 없이" -- not installed, said plainly.
     if has("미설치", "notinstalled", "설치안", "tools없", "toolsx없", "없는vm",
-           "없이", "설치되지", "설치되어있지"):
+           "없이", "설치되지", "설치되어있지") or _NOT_PUT_ON.search(text) and not _BESIDE_ANOTHER.search(request):
         return [r for r in rows if r["tools_status"] in
                 ("toolsNotInstalled", "unknown")]
     # Rows shaped here carry the Korean word; rows built elsewhere (the profile
@@ -2487,6 +2860,12 @@ def tools_version_counts(rows: List[Dict[str, Any]]) -> Dict[str, int]:
             "unmanaged": sum(1 for r in rows if r.get("version_status") == "게스트 관리")}
 
 
+def tools_unread(rows: List[Dict[str, Any]]) -> int:
+    """How many VMs vCenter gave no Tools verdict of: in none of tools_version_counts, so "0" of the others is not all of them."""
+    return sum(1 for r in rows if r.get("version_status") in (None, "", "알 수 없음")
+               and r.get("tools_status") not in ("toolsOld", "toolsNotInstalled"))
+
+
 def _same_host(actual: str, wanted: str) -> bool:
     """"esx09" names esx09.rainbow.lab; a full name must match whole (tools.same_object_name's rule)."""
     a, w = actual.strip().lower(), wanted.strip().lower()
@@ -2496,21 +2875,16 @@ def _same_host(actual: str, wanted: str) -> bool:
 
 
 def _snapshot_refine(rows: List[Dict[str, Any]], request: str) -> List[Dict[str, Any]]:
-    """Keep only snapshots at least as old as a day count in the request.
+    """Keep the snapshots of the period or the age the sentence says (snapshot_ask).
 
     Args:
         rows: Rows from `_flatten_snapshots`.
-        request: The user's sentence; the first "<n> days" found sets
-            the minimum age.
+        request: The user's sentence.
 
     Returns:
-        Snapshots that old or older, or all rows when no count appears.
+        Those snapshots, or all rows when the sentence picks none by time.
     """
-    m = re.search(r"(\d+)\s*(일|day)", request.lower())
-    if m:
-        days = int(m.group(1))
-        return [r for r in rows if (r.get("age_days") or 0) >= days]
-    return rows
+    return snapshot_ask.pick(rows, snapshot_ask.asked(request, _local_now()))
 
 
 def _snapshot_summary(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -2577,85 +2951,25 @@ def _created_refine(rows: List[Dict[str, Any]], request: str) -> List[Dict[str, 
 
     Args:
         rows: Rows from `_created_rows`.
-        request: The user's sentence; "<n> days", "last week" (7) and
-            "this month" (30) each set a window.
+        request: The user's sentence, its period read by vm_age.
 
     Returns:
-        Rows created within the window, or all rows when none is given.
+        Rows of the period, or `rows` itself when none is read.
     """
-    text = request.lower()
-    glued = re.sub(r"\s+", "", text)
-    tz = _local_tz()
-    now = datetime.now(tz)
     hours = [r.pop("_age_hours", None) for r in rows]      # hour precision, table-free
+    # One reader (vm_age): the ones that stood here read what it did not know as something else, a length always as "at most" (#1195).
+    return vm_age.pick(rows, hours, request, datetime.now(_local_tz()))
 
-    def made_at(h):
-        """The local creation time behind an age in hours, or None."""
-        # The age is elapsed hours, so it is taken off the instant (UTC) and only then read on the local calendar:
-        # `now - timedelta` on a zone-aware time is wall-clock arithmetic, and across a daylight-saving change
-        # (VC_TZ=America/New_York, Europe/Berlin) it put a VM made within an hour of Monday 00:00 in the other week
-        # (#655 K-32). Asia/Seoul has no such change and is unaffected.
-        return None if h is None else (now.astimezone(timezone.utc) - timedelta(hours=h)).astimezone(tz)
 
-    # "지난주": last calendar week, Monday to Sunday, on the user's calendar
-    # -- not the last seven days (2026-10-13: "지난주 생성된 VM" listed VMs
-    # made yesterday). "이번주": this Monday 00:00 up to now.
-    if "지난주" in glued or "lastweek" in glued or "이번주" in glued or "thisweek" in glued:
-        this_monday = (now - timedelta(days=now.weekday())).replace(
-            hour=0, minute=0, second=0, microsecond=0)
-        # Compared as instants: an aware datetime + timedelta keeps the wall clock and drops `fold`, so in the hour
-        # a daylight-saving change repeats "now + 1s" fell an hour early and a VM made minutes ago left this week
-        # (review R720-3). This week has no end bound at all: an age is never negative.
-        start = (this_monday - timedelta(days=7)) if ("지난주" in glued or "lastweek" in glued) else this_monday
-        end = this_monday.timestamp() if ("지난주" in glued or "lastweek" in glued) else float("inf")
-        return [r for r, h in zip(rows, hours)
-                if made_at(h) is not None and start.timestamp() <= made_at(h).timestamp() < end]
+_OF_THE_LOWEST = ("오래", "낮은", "구버전", "old", "outdated")
 
-    # "최근 24시간", "지난 1시간": an hour window, judged on the clock, not
-    # on the calendar day (2026-10-13: these windows belong to vCenter,
-    # not to a trend product -- creation time is a fact of the object).
-    m = re.search(r"(\d+)\s*(시간|hour)", text)
-    if m and not re.search(r"\d+\s*(일|day|개월|month)", text):
-        limit = float(m.group(1))
-        return [r for r, h in zip(rows, hours) if h is not None and h <= limit]
 
-    def in_month(year: int, month: int) -> List[Dict[str, Any]]:
-        stamp = f"{year:04d}-{month:02d}"
-        return [r for r in rows if str(r.get("created") or "").startswith(stamp)]
-
-    # "9월에 만들어진": a calendar month -- this year's, or last year's when
-    # the month has not come yet. "지난달", "올해" likewise.
-    m = re.search(r"(?:(\d{4})년)?\s*(\d{1,2})월", text)
-    if m and not re.search(r"\d+\s*개월", text):
-        month = int(m.group(2))
-        if 1 <= month <= 12:
-            year = int(m.group(1)) if m.group(1) else (
-                now.year if month <= now.month else now.year - 1)
-            return in_month(year, month)
-    if "지난달" in glued or "lastmonth" in glued:
-        year, month = (now.year, now.month - 1) if now.month > 1 else (now.year - 1, 12)
-        return in_month(year, month)
-    if "이번달" in glued or "thismonth" in glued:
-        return in_month(now.year, now.month)
-    if "올해" in glued or "thisyear" in glued:
-        return [r for r in rows if str(r.get("created") or "").startswith(f"{now.year:04d}-")]
-
-    days = None
-    m = re.search(r"(\d+)\s*개월", text)
-    if m:
-        days = int(m.group(1)) * 30
-    m = re.search(r"(\d+)\s*(일|day)", text)
-    if m:
-        days = int(m.group(1))
-    elif days is None and ("일주일" in glued or "한주" in glued or "7days" in glued
-                           or "pastweek" in glued):
-        days = 7
-    elif days is None and re.search(r"최근|recent|새로", text):
-        days = 30
-    if days is None:
-        return rows
-    return [r for r in rows if r.get("age_days") is not None
-            and r["age_days"] <= days]
+def says_which(key: str, rows: List[Dict[str, Any]], request: str) -> bool:
+    """Whether the sentence says which version or which pool of the table `key`, as its refine reads it. Not by how many rows that leaves: all of them may be of it."""
+    text = (request or "").lower()
+    if key == "vm_hardware_version":
+        return vm_conditions.hardware_version_asked(request) is not None or any(w in text for w in _OF_THE_LOWEST)
+    return any(n and n.lower() in text for n in {str(r.get("resource_pool") or "") for r in rows})
 
 
 def _hwversion_refine(rows: List[Dict[str, Any]], request: str) -> List[Dict[str, Any]]:
@@ -2670,8 +2984,11 @@ def _hwversion_refine(rows: List[Dict[str, Any]], request: str) -> List[Dict[str
         Only the rows on the lowest hardware version present in this
         environment, or all rows when the request did not ask.
     """
+    picked = vm_conditions.by_hardware_version(rows, request)
+    if picked is not None:
+        return picked
     text = request.lower()
-    if not any(w in text for w in ("오래", "낮은", "구버전", "old", "outdated")):
+    if not any(w in text for w in _OF_THE_LOWEST):
         return rows
 
     def number(row):
@@ -2746,6 +3063,20 @@ def _vgpu_profile(device: Any) -> str:
             getattr(device, "_wsdlName", "")).lower():
         return "DirectPath I/O"
     return ""
+
+
+def _without_gpu_rows(rows: List[Dict[str, Any]], hosts: Dict[str, Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], int]:
+    """(the VMs with no vGPU and no passthrough GPU, how many did not give their devices): the other side of _vgpu_rows."""
+    out, unread = [], 0
+    for r in rows:
+        devices = r.get("config.hardware.device")
+        if devices is None:
+            unread += 1
+        elif not any(_vgpu_profile(d) for d in devices):
+            memory = r.get("config.hardware.memoryMB")
+            out.append({"name": r.get("name"), "host": (hosts.get(getattr(r.get("runtime.host"), "_moId", None) or "") or {}).get("name") or "", "power_state": str(r.get("runtime.powerState") or ""),
+                        "cpu_count": r.get("config.hardware.numCPU"), "memory_GiB": round(memory / 1024, 1) if memory else None})
+    return out, unread
 
 
 def _vgpu_rows(rows: List[Dict[str, Any]],
@@ -3003,6 +3334,8 @@ def _uplink_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "switch_model": str(getattr(cdp, "hardwarePlatform", "") or ""),
                 "switch_os": str(getattr(cdp, "softwareVersion", "") or "")[:60],
             })
+        elif r.get("unread"):
+            row["protocol"] = uplinks.NOT_READ
         out.append(row)
     out.sort(key=lambda r: (r["host"], r["vmnic"]))
     return out
@@ -3144,7 +3477,9 @@ def _host_cert_summary(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     issuers = sorted({r["issuer"] for r in rows if r.get("issuer")})
     soonest = next((r for r in rows if r.get("days_left") != ""), None)
     return {"hosts": len(rows), "flagged": flagged, "issuers": issuers,
-            "soonest": f"{soonest['host']} {soonest['expires']} ({soonest['days_left']}일)" if soonest else ""}
+            # "1일 미만" for 0, as the headline says it: the two disagreed in one answer (#1075 review P3-1).
+            "soonest": (f"{soonest['host']} {soonest['expires']} "
+                        f"({'1일 미만' if soonest['days_left'] == 0 else str(soonest['days_left']) + '일'})") if soonest else ""}
 
 
 # ------------------------------------------------------- storage paths (2026-11-21)
@@ -3296,8 +3631,10 @@ PATH_NO_NIC_NOTE = ' 같은 문장의 vmnic(물리 NIC) 상태는 이 답에 없
 
 
 # "vmnic 제외하고 스토리지 경로 상태": the NIC is left out on purpose, and a line saying it is not here would only repeat the ask
-# (#816 QA Q816-4).
-_NIC_LEFT_OUT = re.compile(r"(?:vmnic|물리\s*nic|nic)\s*(?:상태|정보|목록|현황)?\s*(?:은|는|을|를|도)?\s*(?:제외|빼고|말고|없이)"
+# (#816 QA Q816-4). "말고도" adds ("vmnic 상태 말고도 스토리지 경로도 같이") and "필요 없고"·"안 봐도 돼" leave out, said in other
+# words (#848 K-76, R816c-1·2) -- but not asked ("NIC 안 봐도 돼?", "안 봐도 되는지", R921-4).
+_NIC_LEFT_OUT = re.compile(r"(?:vmnic|물리\s*nic|nic)\s*(?:상태|정보|목록|현황)?\s*(?:은|는|을|를|도)?\s*"
+                           r"(?:제외|빼고|말고(?!\s*도)|없이|필요\s*없(?![^,.]*[?？])|안\s*(?:봐|보여\s*줘)도(?![^,.]*[?？])(?!\s*되는지)|궁금하지\s*않|관심\s*없)"
                            r"|(?:without|except|excluding)\s+(?:the\s+)?(?:vmnics?|nics?)(?![a-z])", re.I)
 
 
@@ -3473,7 +3810,7 @@ def storage_path_refine(rows: List[Dict[str, Any]], request: str) -> List[Dict[s
     lowered = (request or "").lower()
     on_host = [r for r in rows if any(
         re.search(rf"(?<![a-z0-9._-]){re.escape(n)}(?![a-z0-9_-])", lowered)
-        for n in {str(r.get("host") or "").lower(), str(r.get("host") or "").lower().split(".")[0]} if n)]
+        for n in {str(r.get("host") or "").lower(), first_label(r.get("host"))} if n)]
     return on_host or rows
 
 
@@ -3650,7 +3987,7 @@ def storage_path_names_in(request: str, names: List[str]) -> List[str]:
         # "esx11.corp.lab" is not this vCenter's esx11.rainbow.lab: a name ends where no more name follows, a dot
         # with more name after it included (Q774r4-4 -- it was taken and then answered "이름을 확인해 주세요").
         if full and any(re.search(rf"(?<![a-z0-9._-]){re.escape(n)}(?![a-z0-9_-]|\.[a-z0-9])", lowered)
-                        for n in {full, full.split(".")[0]} if n):
+                        for n in {full, first_label(full)} if n):
             found.append(str(name))
     return found
 
@@ -4058,6 +4395,22 @@ def event_window_hours(request: str) -> int:
     return event_window(request)[0]
 
 
+def login_window(request: str) -> Tuple[int, Optional[Tuple[datetime, datetime]], str]:
+    """(hours, (start, end) or None, the words of the first line) of the login-event read: the failed tasks' reading of the
+    same words (vmotion_tasks.said_span, window_for). "지난주", "금주", "이틀" and "지난 30분" were read as 24 hours, and the line
+    did not say that something else had been asked."""
+    from .vmotion_tasks import _HOW_OFTEN, _PERIOD_MINUTES, said_span, window_for
+    from .weekuntil import without_deadline
+    request = without_deadline(request, _local_now())
+    hours, _asked, note = event_window(request)
+    span = said_span(request, hours, note, _local_now())
+    if span:
+        return hours, (span.start, span.end), span.said
+    # Minutes said_span did not take, and "이틀에 한 번", are no period: "요청 10분 → 읽지 못함" would call them one.
+    hours, note = window_for(_HOW_OFTEN.sub(" ", _PERIOD_MINUTES.sub(" ", request or "")), hours, note)
+    return hours, None, f"지난 {_hours_label(hours)}" + (f"({note})" if note else "")
+
+
 def _hours_label(hours: int) -> str:
     return f"{hours // 24}일" if hours % 24 == 0 and hours > 24 else f"{hours}시간"
 
@@ -4066,7 +4419,9 @@ _ACCOUNT_IN_REQUEST = re.compile(
     r"([\w.-]+@[\w.-]+)|계정\s*([A-Za-z][\w.@\\-]*)"
     r"|(?<![\w@.-])([A-Za-z][\w.-]*)\s*(?:계정|의|이|가|은|는)?\s*(?:로그인|login|logon|계정)", re.I)
 _NOT_AN_ACCOUNT = {"vcenter", "vsphere", "esxi", "esx", "sso", "nsx", "vcf", "ops", "ssh", "vami", "api",
-                   "user", "users", "account", "web", "client", "ui", "host", "vm", "vapi", "ad", "ldap"}
+                   "user", "users", "account", "web", "client", "ui", "host", "vm", "vapi", "ad", "ldap",
+                   # The period before the word: "last week 로그인 실패" was narrowed to an account named "week".
+                   "today", "yesterday", "hour", "hours", "day", "days", "week", "weeks", "month", "minutes", "last", "past", "recent"}
 # "esx09 로그인 실패" names a host, not an account (QA F8).
 _HOST_SHAPED = re.compile(r"^(?:esxi?\d+[a-z0-9]*(?:\.[a-z0-9-]+)*|[a-z0-9-]+\.[a-z0-9-]+\.[a-z]{2,})$", re.I)
 
@@ -4114,6 +4469,12 @@ def _login_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             for r in rows if not r.get("_error")]
 
 
+def asks_login_failures(request: str) -> bool:
+    """A failure or lockout word and none for the successful logins."""
+    text = re.sub(r"\s+", "", (request or "").lower())
+    return bool(re.search(r"실패|fail|잠김|잠금|잠겼|lock|인증오류|인증에러", text) and not re.search(r"성공|success|전체|모든|all", text))
+
+
 def _login_refine(rows: List[Dict[str, Any]], request: str) -> List[Dict[str, Any]]:
     """The account named keeps its rows only; a host named keeps the events of
     that host; a failure/lockout word drops the successful logins (they are
@@ -4124,8 +4485,7 @@ def _login_refine(rows: List[Dict[str, Any]], request: str) -> List[Dict[str, An
     host = host_in_request(request)
     if host:
         rows = [r for r in rows if _same_host(str(r.get("host") or ""), host)]
-    text = re.sub(r"\s+", "", (request or "").lower())
-    if re.search(r"실패|fail|잠김|잠금|잠겼|lock|인증오류|인증에러", text) and not re.search(r"성공|success|전체|모든|all", text):
+    if asks_login_failures(request):
         rows = [r for r in rows if r.get("kind") in ("실패", "잠김")]
     return rows
 
@@ -4137,8 +4497,7 @@ def login_headline(raw: Any, all_rows: List[Dict[str, Any]], rows: List[Dict[str
     the window", never as "no such account"; a refused query says so; what the
     event store cannot show (SSO/AD lockouts, vAPI session settings) is said
     when the sentence asks for it."""
-    hours, _asked, window_note = event_window(request)
-    window = f"지난 {_hours_label(hours)}" + (f"({window_note})" if window_note else "")
+    _hours, _span, window = login_window(request)
     error = next((r.get("_error") for r in (raw or []) if isinstance(r, dict) and r.get("_error")), "")
     if error:
         return f"{window} 로그인 이벤트를 읽지 못함: {str(error)[:80]}."
@@ -4154,6 +4513,15 @@ def login_headline(raw: Any, all_rows: List[Dict[str, Any]], rows: List[Dict[str
     if re.search(r"타임아웃|timeout|세션|session|vapi", text):
         extras.append("vAPI 세션 타임아웃 설정값은 API 로 못 읽음(KB)")
     tail = (" " + " · ".join(extras) + ".") if extras else ""
+    capped = next((r.get("_capped") for r in (raw or []) if isinstance(r, dict) and r.get("_capped")), "")
+    if capped == "oldest":
+        # The window asked is not the window read then: say from when.
+        first = str((raw or [{}])[-1].get("time") or "")
+        tail = (f" ❗ {LOGIN_EVENT_CAP}건 상한: 최신 {LOGIN_EVENT_CAP}건만, 더 오래된 이벤트는 빠졌습니다"
+                + (f"(읽은 것은 {first} 부터)." if first else ".") + tail)
+    elif capped:
+        tail = (f" ❗ {LOGIN_EVENT_CAP}건 상한에 걸려 일부가 빠졌고, 어느 쪽이 빠졌는지는 알 수 없습니다"
+                "(기간을 좁혀 다시 물어 주세요).") + tail
     if not rows:
         if (account or host) and all_rows:
             others = len({str(r.get('user') or '').lower() for r in all_rows if r.get('user')})
@@ -4167,12 +4535,6 @@ def login_headline(raw: Any, all_rows: List[Dict[str, Any]], rows: List[Dict[str
              f"잠김 이벤트 {s['locked']}건"]
     if s["logins"]:
         parts.append(f"로그인 {s['logins']}건")
-    capped = next((r.get("_capped") for r in (raw or []) if isinstance(r, dict) and r.get("_capped")), "")
-    if capped == "oldest":
-        tail = f" ❗ {LOGIN_EVENT_CAP}건 상한: 최신 {LOGIN_EVENT_CAP}건만, 더 오래된 이벤트는 빠졌습니다." + tail
-    elif capped:
-        tail = (f" ❗ {LOGIN_EVENT_CAP}건 상한에 걸려 일부가 빠졌고, 어느 쪽이 빠졌는지는 알 수 없습니다"
-                "(기간을 좁혀 다시 물어 주세요).") + tail
     return f"{who}{window} " + ", ".join(parts) + "." + tail
 
 
@@ -4874,9 +5236,12 @@ FLEET_QUERIES: List[FleetQuery] = [
         required=[["업링크", "uplink", "~vmnic", "물리nic", "물리닉", "~pnic",
                    "스위치포트", "lldp", "cdp", "상단스위치", "top-of-rack", "~tor",
                    "어느스위치", "스위치에", "스위치와", "스위치모델", "~eos"]],
+        refine=uplinks.in_order,
         summary=_uplink_summary,
         method="collect_network_hints",
         by_name=True,
+        # With `name` a host ("T0 업링크 상태" asked of esx10), the host's own uplinks are the answer (#1170).
+        covers_topics=("nsx_uplinks",),
         note=("Each host's physical NICs with the upstream switch they are "
               "cabled to, as the switch announces it over LLDP (or CDP): switch "
               "name, port, platform model and OS version. Empty switch columns "
@@ -4965,7 +5330,8 @@ FLEET_QUERIES: List[FleetQuery] = [
     FleetQuery(
         key="vm_snapshots",
         kind_name="VirtualMachine",
-        properties=["name", "snapshot", "runtime.powerState", "runtime.consolidationNeeded"],
+        properties=["name", "snapshot", "runtime.powerState", "runtime.consolidationNeeded",
+                    "config.version", "config.template"],      # for the VMs without one: read at all, and no template
         shape=_flatten_snapshots,
         required=[["snapshot", "스냅샷", "스냅샵", "스냅"]],
         refine=_snapshot_refine,
@@ -5081,7 +5447,7 @@ FLEET_QUERIES: List[FleetQuery] = [
         # sentence the events answer and the first line says the rest is the KB's (QA F7).
         covers_topics=("events", "trend", "credentials", "performance"),
         note=("vCenter's own events for sessions and lockouts over the asked window (24 hours unless the "
-              "sentence says otherwise, at most 7 days), read with EventManager.QueryEvents filtered to "
+              "sentence says otherwise, at most 7 days or the calendar week it names), read with EventManager.QueryEvents filtered to "
               + ", ".join(LOGIN_EVENT_IDS)
               + ". Time is the user's zone; `ip` is the client address the event carries. "
               "An event kind this vCenter writes under another id is not in the table. Nothing in the "
@@ -5094,8 +5460,31 @@ FLEET_QUERIES: List[FleetQuery] = [
         properties=["name", "guest.guestFullName", "guest.hostName",
                     "guest.ipAddress", "runtime.powerState"],
         shape=_guest_rows,
+        refine=_guest_refine,
         required=[["게스트", "guest", "ip", "아이피", "호스트네임", "hostname"]],
         note="Guest OS, hostname and IP for every VM.",
+    ),
+    FleetQuery(
+        key="vm_guest_os",
+        kind_name="VirtualMachine",
+        properties=["name", "guest.guestFullName", "config.guestFullName", "runtime.powerState", "config.template",
+                    "config.hardware.numCPU", "config.hardware.memoryMB", "summary.storage.committed"],
+        shape=vm_counts.shape,
+        refine=vm_counts.refine,
+        # Never by its words: ToolService._counted_or_confirmed reads the sentence (vm_counts.asked) and runs it.
+        required=[["게스트", "guest"]],
+        accept=lambda request: False,
+        note="guest_os: what VMware Tools reports, else the VM's own setting (설정값).",
+    ),
+    FleetQuery(
+        key="vm_in_place",
+        kind_name="VirtualMachine",
+        properties=list(vm_scope.PROPERTIES),
+        shape=vm_counts.shape,
+        # Never by its words: ToolService._vms_in_place reads the sentence (vm_scope.asked) and runs it.
+        required=[["vm"]],
+        accept=lambda request: False,
+        note="The VMs of one cluster, host, datastore, resource pool, folder or datacenter.",
     ),
     FleetQuery(
         key="vm_cleanup_review",
@@ -5253,6 +5642,16 @@ FLEET_QUERIES: List[FleetQuery] = [
               "it is judged only while Tools runs. Only the most recent power-on is known here: earlier "
               "power-ons and HA restarts are in vCenter's events, which this answer does not read. A powered-on "
               "VM whose time was not read says 읽지 못함 -- not a time."),
+    ),
+    FleetQuery(
+        key="vm_templates",
+        kind_name="VirtualMachine",
+        properties=["name", "config.template", "config.guestFullName", "config.createDate"],
+        shape=_template_rows,
+        required=[["템플릿", "template"]],
+        # The whole sentence: a template of a content library, an alert or a pod is another thing.
+        accept=vm_conditions.asks_for_templates,
+        note="The VM templates of this vCenter: a sweep of the VMs has them, and the REST list of VMs leaves them out.",
     ),
     FleetQuery(
         key="vm_created",

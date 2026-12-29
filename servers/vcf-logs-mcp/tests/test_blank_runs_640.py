@@ -27,10 +27,11 @@ from test_logs import FakeClient, run, service             # noqa: E402
 LIMIT = 1.0   # seconds; main takes about 12 s on the _BROWSE_NEXT sentence below and minutes on 20,000 blanks
 
 
+# This process's own time: on a busy machine the clock on the wall ran past the second while the search itself took a tenth of one.
 def timed(fn, *args):
-    start = time.perf_counter()
+    start = time.process_time()
     fn(*args)
-    return time.perf_counter() - start
+    return time.process_time() - start
 
 
 class TestFold(unittest.TestCase):
@@ -71,28 +72,28 @@ class TestTheDoors(unittest.TestCase):
     def test_query(self):
         seen = []
         with mock.patch.object(S, "asks_next_page", side_effect=lambda r: seen.append(r) or False):
-            start = time.perf_counter()
+            start = time.process_time()
             run(service(FakeClient()).query(self.LONG, name="esx08" + " " * 100))
         self.assertEqual(seen[0], self.CUT)
-        self.assertLess(time.perf_counter() - start, LIMIT)
+        self.assertLess(time.process_time() - start, LIMIT)
 
     def test_incident(self):
         seen = []
         real = S.asks_security_certification
         with mock.patch.object(S, "asks_security_certification", side_effect=lambda r: seen.append(r) or real(r)):
-            start = time.perf_counter()
+            start = time.process_time()
             run(service(FakeClient()).incident(self.LONG, alert="x" + " " * 100 + "y"))
         self.assertEqual(seen[0], self.CUT)
-        self.assertLess(time.perf_counter() - start, LIMIT)
+        self.assertLess(time.process_time() - start, LIMIT)
 
     def test_correlate(self):
         seen = []
         real = S.asks_security_certification
         with mock.patch.object(S, "asks_security_certification", side_effect=lambda r: seen.append(r) or real(r)):
-            start = time.perf_counter()
+            start = time.process_time()
             run(service(FakeClient()).correlate(self.LONG, name="esx08"))
         self.assertEqual(seen[0], self.CUT)
-        self.assertLess(time.perf_counter() - start, LIMIT)
+        self.assertLess(time.process_time() - start, LIMIT)
 
 
 if __name__ == "__main__":

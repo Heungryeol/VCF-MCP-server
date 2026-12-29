@@ -23,9 +23,10 @@ from .followup import asks_for_solution, solution_query, note_short_top
 from .query import NsxQuery
 from .routes import not_pinned
 from .handoff import Handoff
-from . import suggest
+from . import asked_short, suggest, turn_context
 from .shape import asks_for_rest, is_kind_not_name
 from .kb import name_is_the_sentence
+from .kb import DOC_NEXT_TURN_ROOM
 
 LAST_QUESTION_TTL = 1800.0  # seconds a follow-up may refer back
 _NOTE_DOC_CONTINUES = (" Document continues: the \"나머지 보여줘\" in `next` is the only "
@@ -101,12 +102,50 @@ def fold_related(result, request: str, cap: int) -> None:
         result["next"] = offers
 
 
-def note_doc_continues(result, cap: int) -> None:
+def doc_cap(config, result) -> int:
+    """The cap the lines added after a fit are measured by -- the follow-ups, the note's lines -- as in the vCenter server
+    (vcenter_mcp.tools.doc_cap; #1060 QA P3-2).
+
+    A document answer is fitted to its cap less DOC_NEXT_TURN_ROOM (NsxQuery._kb_budget), so the gateway's next-turn
+    sentence has room. With NSX_KB_RESPONSE_CHARS unset these lines, measured by the answer cap, would take that room
+    back: there they are measured by the cap less the room. Where the document cap is set apart, by the larger of the two
+    -- the answer cap, or the document's less the room: measured by the answer cap alone (2,000 under a document cap of
+    2,400 since #1038), a page past 2,000 characters lost every follow-up, "나머지 보여줘" first."""
+    cap = int(getattr(config, "max_response_chars", 0) or 0)
+    if isinstance(result, dict) and result.get("source") == "kb" and cap:
+        doc = int(getattr(config, "kb_response_chars", 0) or 0)
+        cap = max(cap, doc - DOC_NEXT_TURN_ROOM) if doc else max(1, cap - DOC_NEXT_TURN_ROOM)
+    return cap
+
+
+def offer_the_rest_again(result, request: str, cap: int, gate: int = 0) -> None:
+    """"나머지 보여줘" back on a document page that goes on, where the finished answer has room for it after all -- as in
+    the vCenter server (ToolService._offer_the_rest_again, #1055).
+
+    _at_least_two measures the offers before the source link is folded into the headline. A page that had filled its
+    budget lost every offer there, the continuation first, and then went out shorter with the room to spare. Only the
+    continuation, only where `more` says the document goes on and nothing is offered, and only inside `cap`; `more` goes
+    with it (one tail), and the note's sentence about the offer follows where it fits."""
+    if (not cap or not isinstance(result, dict) or result.get("source") != "kb" or result.get("more") != "yes"
+            or result.get("next")):
+        return
+    offer = "나머지 보여줘" if suggest.wants_korean(request or "") else "show the rest"
+    trial = {key: value for key, value in result.items() if key != "more"}
+    trial["next"] = [offer]
+    if wire_len(slim_result(copy.deepcopy(trial))) > cap:
+        return
+    result.clear()
+    result.update(trial)
+    note_doc_continues(result, cap, gate=gate)
+
+
+def note_doc_continues(result, cap: int, gate: int = 0) -> None:
     """Without `more` the model fell back to the live-answer rule and
     printed "나머지 0개는 '나머지 보여줘' 로" under a document (2026-10-16).
     Say in the note what the offer in `next` means -- only with room for
     it (a 1,000-char cap would lose `next` itself)."""
-    if cap < 2000 or not isinstance(result, dict) or result.get("source") != "kb":
+    # `gate`: the cap before the next-turn room came off -- the 2,000 line is the profile's, not the fit's.
+    if (gate or cap) < 2000 or not isinstance(result, dict) or result.get("source") != "kb":
         return
     nxt = result.get("next") or []
     note = result.get("note")
@@ -1491,7 +1530,40 @@ class ToolService:
         top: int = 0,
         budget: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """The read entry point, with the cross-server hand-off around it.
+        """The read entry point. One call of it is one "call" to the conversation ledger (W-779, turn_context): what
+        the call itself wrote of the continuation memory is what it hands to the gateway's context box, when there is
+        one -- over what the ledger says the user last saw, not over the process's memory. Keeping only the answer that
+        reached the user is the gateway's part (handover.follow_commit). Without a box (a server on its own) nothing
+        happens. And it is one call to the shadow: the first read of the continuation memory inside it is compared with
+        what the ledger holds. The answer is _query_in_call's, untouched.
+
+        대화 원장(W-779): 이 호출이 이어보기 기억에 쓴 값만 게이트웨이의 맥락 상자에 내놓는다. 프로세스 전체의 쓰기 횟수로
+        가리지 않고(같은 때 도는 다른 호출의 쓰기가 들어갔다, #1080 QA P2-1), 쓰지 않은 필드는 프로세스의 기억이 아니라
+        원장의 값이다(버려진 답이 연 문서가 다음 답의 줄에 실렸다, #1082 QA P2-1)."""
+        # 읽기(3단계): 상자가 원장에서 읽으라고 한 묶음은 호출이 시작하기 전에 원장의 값으로 놓는다.
+        # Read (step 3): the groups the box says to read are set from the ledger before the call begins.
+        self.nsx.follow_read()
+        call = turn_context.begin()
+        try:
+            result = await self._query_in_call(request, name=name, query=query, select=select, limit=limit, sort=sort,
+                                               top=top, budget=budget)
+            turn_context.hand_over()
+            return result
+        finally:
+            turn_context.end(call)
+
+    async def _query_in_call(
+        self,
+        request: str,
+        name: str = "",
+        query: Any = None,
+        select: str = "",
+        limit: int = 20,
+        sort: str = "",
+        top: int = 0,
+        budget: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """The read, with the cross-server hand-off around it.
 
         "나머지 보여줘" belongs to whichever server answered last. When the
         other server did (MCP_HANDOFF_DIR says so), hand the sentence over
@@ -1509,6 +1581,25 @@ class ToolService:
             # looked up as a transport node ("그 이름의 노드는 없습니다").
             log.info("name %r is the whole sentence; dropped", name)
             name = ""
+        if not query and isinstance(request, str):
+            if re.fullmatch(r"\s*\d{1,2}\s*번(?:\s*째)?\s*", name or "") and asked_short.nth_alarm(request if name.strip() in request else f"{name} {request}"):
+                request, name = (request if name.strip() in request else f"{name} {request}"), ""
+            alarms, self.nsx.alarms_shown = self.nsx.alarms_shown, ([], 0.0)
+            nth = asked_short.nth_alarm(request) if not name and time.time() - alarms[1] <= LAST_QUESTION_TTL and not self.handoff.other_answered_later() else 0
+            of_it = asked_short.alarm_question(alarms[0], nth) if nth else ""
+            if of_it:
+                # The documents were searched for "NSX 알람 있어?", the question before it, and gave the page of another alarm (158, 12-29).
+                carded = await self._query_in_call(of_it, select=select, limit=limit, budget=budget)
+                self.nsx.alarms_shown = alarms                  # "2번 원인" next is of the same table
+                if isinstance(carded, dict) and carded.get("ok") and carded.get("headline"):
+                    carded["headline"] = f"앞 표의 {nth}번 알람입니다. {carded['headline']}"
+                return carded
+            known = asked_short.known_as(request) if not name else None
+            if known is not None:
+                answered = await self._query_in_call(known.request, select=select, limit=limit, sort=sort, top=top, budget=budget)
+                if known.lead and isinstance(answered, dict) and answered.get("ok") and answered.get("headline"):
+                    answered["headline"] = known.lead + answered["headline"]
+                return answered
         if not name and not query and asks_for_rest(request or ""):
             other = self.handoff.other_answered_later()
             if other:
@@ -1525,7 +1616,8 @@ class ToolService:
                              "from that result. Do not reply before you have it."),
                     "used": {"source": "paging"},
                 }
-        followup = bool(not name and not query and asks_for_solution(request or ""))
+        held = self.kb.available() and asked_short.counts_documents(request or "")
+        followup = bool(not name and not query and asks_for_solution(request or "") and not held)
         if followup:
             other = self.handoff.other_answered_later()
             if other:
@@ -1547,7 +1639,7 @@ class ToolService:
         if isinstance(result, dict) and result.get("ok") and not result.get("redirect") \
                 and not result.get("error"):
             self.handoff.note_answer()
-            if not followup and not asks_for_rest(request or ""):
+            if not followup and not held and not asks_for_rest(request or ""):
                 self._last_question = (request or "", time.time())
         elif isinstance(result, dict) and result.get("error") and not followup:
             # A failed answer is the last one: "해결 방법" after "esx99 상태
@@ -1558,10 +1650,13 @@ class ToolService:
             data = result.get("data")
             listed = isinstance(data, list) or (isinstance(data, dict) and ("rows" in data or "table" in data))
             note_short_top(result, request or "", suggest.row_count_of(data) if listed else 0)
-            note_doc_continues(result, int(getattr(self.config, "max_response_chars", 0) or 0))
+            # A document answer's late lines keep the next-turn room free, as its body does (#1060 QA P3-2).
+            fitted = doc_cap(self.config, result)
+            note_doc_continues(result, fitted, gate=int(getattr(self.config, "max_response_chars", 0) or 0))
             self._at_least_two(result, request or "")
-            fold_related(result, request or "", int(getattr(self.config, "max_response_chars", 0) or 0))
+            fold_related(result, request or "", fitted)
             fold_source_url(result)
+            offer_the_rest_again(result, request or "", fitted, gate=int(getattr(self.config, "max_response_chars", 0) or 0))
         return result
 
     def _solution_for_last(self, request: str) -> Dict[str, Any]:
@@ -1735,7 +1830,7 @@ class ToolService:
                         picked.append(line)
             else:
                 picked = suggest.fill_to_two(picked, korean=korean, request=request)
-        cap = int(getattr(self.config, "max_response_chars", 0) or 0)
+        cap = doc_cap(self.config, result)
         without = slim_result(copy.deepcopy({k: v for k, v in result.items() if k != "next"}))
         while picked and cap and wire_len(without) + wire_len({"next": picked}) > cap:
             picked = picked[:-1]

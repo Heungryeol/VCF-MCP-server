@@ -11,6 +11,7 @@ import math
 import os
 import sys
 import re
+import time
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -192,8 +193,9 @@ class TestTwoPeriods(unittest.TestCase):
     """6번: "지난주 대비 이번 주 메모리 사용률 변화" 가 지난주 평균 한 줄이었다."""
 
     def test_each_period_is_a_row_and_the_change_is_the_third(self):
+        smoke.pin_clock_kst(self, weekday=2)            # this week has data from its first hour on; a Monday 00:10 has none
         pts = smoke._hourly(10, lambda d: 60.0 if d.weekday() == 0 and d.date() == datetime.date.today() else 50.0)
-        shift = NOW - pts[-1][0]
+        shift = int(time.time() * 1000) - pts[-1][0]
         pts = [(t + shift, x) for t, x in pts]
         svc = smoke.TestTimeOfDayFilterOnOneObject()._svc(pts)
         out = asyncio.run(svc._metric_query("esx08 지난주 대비 이번 주 CPU 사용률 변화는?", "esx08",
@@ -852,3 +854,460 @@ class TestTheChartTextSizes(unittest.TestCase):
         self.assertNotIn("|", text)
         self.assertNotIn("\u200b", text)
         self.assertNotIn("\u2003", text)
+
+
+class TestFutureHorizonRunway905(unittest.TestCase):
+    """#905: "다음 달 용량 예측" 은 no_match, "다음 분기까지 얼마나 버틸 수 있어?" 는 "'분기' 부분을 … 바꿔" 거절이었다.
+    #905: the forecast sentences were no_match / refused as an unread period; they get the runway with the horizon compared."""
+
+    def ask(self, q):
+        return asyncio.run(lab_service().query(q))
+
+    def test_the_two_reported_sentences_get_the_runway_and_the_horizon_verdict(self):
+        for q, word in (("다음 달 용량 예측", "'다음 달'"), ("다음 분기까지 얼마나 버틸 수 있어?", "'다음 분기'")):
+            out = self.ask(q)
+            first = out["reply"].splitlines()[0]
+            self.assertIn("13일 후", first, q)
+            self.assertIn(f"물은 {word}", first, q)
+            self.assertIn("그 전에 부족", first, q)
+
+    def test_neighbour_forms_take_the_same_route(self):
+        for q in ("용량 예측", "3개월 뒤 용량 예측", "앞으로 60일 안에 메모리 모자라?", "내년에 메모리 모자라?",
+                  "next quarter capacity forecast", "다음주에 꽉 차?"):
+            self.assertIn("13일 후", self.ask(q).get("reply", ""), q)
+
+    def test_a_horizon_longer_than_nothing_but_shorter_than_the_runway_says_it_holds(self):
+        out = self.ask("앞으로 3일 안에 용량 예측")
+        self.assertIn("그때까지 버팀", out["reply"].splitlines()[0])
+
+    def test_no_resource_asked_judges_the_shortest_resource(self):
+        # B's P2 on #926 (158 + fixture): CPU 3 days, memory 30 -- "다음 주까지 버틸 수 있어?" said "메모리 그때까지 버팀".
+        # B 의 #926 P2: 자원을 말하지 않으면 가장 짧은 자원으로 판정한다.
+        keep = dict(LabClient.LATEST["OnlineCapacityAnalytics|cpu|demand|timeRemaining"]), \
+            dict(LabClient.LATEST["OnlineCapacityAnalytics|mem|demand|timeRemaining"])
+        LabClient.LATEST["OnlineCapacityAnalytics|cpu|demand|timeRemaining"]["c1"] = 3.0
+        LabClient.LATEST["OnlineCapacityAnalytics|mem|demand|timeRemaining"]["c1"] = 30.0
+        try:
+            for q in ("다음 주까지 버틸 수 있어?", "다음주에 꽉 차?"):
+                first = self.ask(q)["reply"].splitlines()[0]
+                self.assertIn("가장 짧은 자원 그 전에 부족", first, q)
+            first = self.ask("다음 주까지 메모리 버틸 수 있어?")["reply"].splitlines()[0]
+            self.assertIn("그때까지 버팀", first)                     # the resource asked is the one judged
+        finally:
+            LabClient.LATEST["OnlineCapacityAnalytics|cpu|demand|timeRemaining"] = keep[0]
+            LabClient.LATEST["OnlineCapacityAnalytics|mem|demand|timeRemaining"] = keep[1]
+
+    def with_days(self, **days):
+        """c1's remaining days per resource for one test; None removes the value."""
+        keys = {"cpu": "OnlineCapacityAnalytics|cpu|demand|timeRemaining", "mem": "OnlineCapacityAnalytics|mem|demand|timeRemaining",
+                "disk": "OnlineCapacityAnalytics|diskspace|demand|timeRemaining"}
+        keep = {k: dict(LabClient.LATEST.get(k, {})) for k in keys.values()}
+        for name, d in days.items():
+            LabClient.LATEST.setdefault(keys[name], {})
+            if d is None:
+                LabClient.LATEST[keys[name]].pop("c1", None)
+            else:
+                LabClient.LATEST[keys[name]]["c1"] = d
+
+        def restore():
+            for k, v in keep.items():
+                LabClient.LATEST[k] = v
+        self.addCleanup(restore)
+
+    def first(self, q):
+        return self.ask(q)["reply"].splitlines()[0]
+
+    def test_the_first_sentence_names_the_shortest_resource_and_its_days(self):
+        # R926r6 P2-1: "메모리 30일 후 부족 … 가장 짧은 자원 그 전에 부족" had neither CPU nor 3 days on the line.
+        self.with_days(cpu=3.0, mem=30.0)
+        first = self.first("다음 주까지 버틸 수 있어?")
+        self.assertIn("ks-mgmt-cl01 CPU는 3일 후", first)
+        self.assertNotIn("메모리", first.split("기준(Basis)")[0])
+        self.assertIn("가장 짧은 자원 그 전에 부족 ks-mgmt-cl01", first)
+        # No time asked: the first sentence is main's.
+        self.assertIn("메모리(Memory)는 30일 후", self.first("클러스터 언제 꽉 차?"))
+
+    def test_two_resources_named_are_judged_by_the_shorter(self):
+        # R926r6 P2-2: "CPU랑 메모리" judged memory only, whichever came first in the sentence.
+        self.with_days(cpu=3.0, mem=30.0)
+        for q in ("다음 주까지 CPU랑 메모리 버틸 수 있어?", "다음 주까지 메모리랑 CPU 버틸 수 있어?"):
+            first = self.first(q)
+            self.assertIn("CPU는 3일 후", first, q)
+            self.assertIn("메모리·CPU 중 가장 짧은 자원 그 전에 부족", first, q)
+        # One resource named: that one, by its own name (mutant M8).
+        self.assertIn("메모리(Memory) 그때까지 버팀", self.first("다음 주까지 메모리 버틸 수 있어?"))
+        self.assertIn("CPU 그 전에 부족", self.first("다음 주까지 CPU 버틸 수 있어?"))
+
+    def test_the_disk_and_an_unread_first_resource_count(self):
+        # Mutant M6: the disk is one of the resources; R926r6 P3-1: no memory value left the verdict out.
+        self.with_days(cpu=95.0, mem=30.0, disk=2.0)
+        self.assertIn("디스크(Disk)는 2일 후", self.first("다음 주까지 버틸 수 있어?"))
+        self.with_days(cpu=3.0, mem=None, disk=None)
+        first = self.first("다음 주까지 버틸 수 있어?")
+        self.assertIn("CPU는 3일 후", first)
+        self.assertIn("그 전에 부족 ks-mgmt-cl01", first)
+        self.with_days(cpu=None, mem=None, disk=None)
+        self.assertIn("용량 예측값 0개", self.first("다음 주까지 버틸 수 있어?"))     # nothing read: never "버팀" (M7)
+
+    def clusters(self, **days_by_name):
+        """Clusters named so with (mem, cpu, disk) days for one test (None = no value); restores the fixture."""
+        keys = ("OnlineCapacityAnalytics|mem|demand|timeRemaining", "OnlineCapacityAnalytics|cpu|demand|timeRemaining",
+                "OnlineCapacityAnalytics|diskspace|demand|timeRemaining")
+        keep_kinds = LabClient.KINDS["ClusterComputeResource"]
+        keep = {k: dict(LabClient.LATEST.get(k, {})) for k in keys}
+        LabClient.KINDS["ClusterComputeResource"] = [res(f"x{i}", n.replace("_", "-"), "ClusterComputeResource")
+                                                     for i, n in enumerate(days_by_name)]
+        for i, days in enumerate(days_by_name.values()):
+            for k, d in zip(keys, days):
+                LabClient.LATEST.setdefault(k, {})
+                if d is not None:
+                    LabClient.LATEST[k][f"x{i}"] = d
+
+        def restore():
+            LabClient.KINDS["ClusterComputeResource"] = keep_kinds
+            for k, v in keep.items():
+                LabClient.LATEST[k] = v
+        self.addCleanup(restore)
+
+    def test_a_word_in_the_clusters_name_is_no_resource_asked(self):
+        # #940 r1 P2-1: "storage" in the name asked of the disk too -- 2 days of disk answered a CPU question "부족".
+        self.clusters(ks_storage_cl01=(30.0, 30.0, 2.0))
+        first = self.first("ks-storage-cl01 다음 주까지 CPU 버틸 수 있어?")
+        self.assertIn("ks-storage-cl01 CPU는 30일 후", first)
+        self.assertIn("CPU 그때까지 버팀", first)
+        self.assertNotIn("디스크", first.split("기준(Basis)")[0])
+        # No resource asked: the shortest still is the disk.
+        self.assertIn("디스크(Disk)는 2일 후", self.first("ks-storage-cl01 다음 주까지 버틸 수 있어?"))
+
+    def test_a_part_of_the_name_said_is_no_resource_either(self):
+        # #940 r2 P2-1: "storage 클러스터", "ks-storage" pick the cluster by a part of its name; the part stayed in the sentence.
+        self.clusters(ks_storage_cl01=(30.0, 30.0, 2.0))
+        for q in ("storage 클러스터 다음 주까지 CPU 버틸 수 있어?", "storage-cl01 다음 주까지 CPU 버틸 수 있어?",
+                  "ks-storage 다음 주까지 CPU 버틸 수 있어?", "KS-STORAGE-CL01 클러스터 다음 주까지 CPU 버틸 수 있어?"):
+            first = self.first(q)
+            self.assertIn("CPU 그때까지 버팀", first, q)
+        # The resource word itself, beside the name, still is asked.
+        self.assertIn("디스크(Disk)는 2일 후", self.first("ks-storage-cl01 storage 다음 주까지 버틸 수 있어?"))
+
+    def test_a_full_stop_after_the_name_ends_it(self):
+        # #940 r3 P2-1.
+        self.clusters(ks_storage_cl01=(30.0, 30.0, 2.0))
+        for q in ("CPU 다음 주까지 버틸 수 있는지 알려줘 ks-storage-cl01.", "다음 주까지 CPU 버틸 수 있어? 대상은 ks-storage-cl01.",
+                  "ks-storage-cl01. 다음 주까지 CPU 버틸 수 있어?"):
+            self.assertIn("CPU 그때까지 버팀", self.first(q), q)
+
+    def test_a_part_of_the_name_with_a_full_stop_or_an_fqdn_cluster_is_no_resource(self):
+        # #956 O-57 (#945 리뷰): 줄인 이름 바로 뒤 마침표("ks-storage.")와 FQDN 꼴 클러스터 이름에서는 pick_clusters 의 asked 가
+        # 비어 이름 토막("storage")이 남아 디스크까지 물은 것으로 읽혔다. / A shortened name with a full stop, and a cluster
+        # named like an FQDN, left `asked` empty and the name's "storage" asked of the disk.
+        self.clusters(ks_storage_cl01=(30.0, 30.0, 2.0))
+        for q in ("ks-storage. 다음 주까지 CPU 버틸 수 있어?", "다음 주까지 CPU 버틸 수 있어? ks-storage.",
+                  "ks-storage, 다음 주까지 CPU 버틸 수 있어?", "ks-storage- 다음 주까지 CPU 버틸 수 있어?"):
+            self.assertIn("CPU 그때까지 버팀", self.first(q), q)
+        self.clusters(**{"ks-storage-cl01.corp.local": (30.0, 30.0, 2.0)})
+        for q in ("ks-storage-cl01.corp.local 다음 주까지 CPU 버틸 수 있어?", "ks-storage-cl01 다음 주까지 CPU 버틸 수 있어?",
+                  "ks-storage 다음 주까지 CPU 버틸 수 있어?"):
+            self.assertIn("CPU 그때까지 버팀", self.first(q), q)
+        # The resource word said apart from the name still is asked.
+        self.assertIn("디스크(Disk)는 2일 후", self.first("ks-storage-cl01 storage 다음 주까지 버틸 수 있어?"))
+
+    def test_a_bare_resource_word_is_kept_even_when_a_cluster_name_starts_with_it(self):
+        # R994 P1: a cluster named with a resource word at its head erased that word from every sentence -- named, beside
+        # the name, or no name at all (picked is every cluster then). (mem, cpu, disk) days: 40, 30, 2.
+        self.clusters(cpu_pool_01=(40.0, 30.0, 2.0))
+        self.assertIn("CPU 그때까지 버팀", self.first("다음 주까지 CPU 버틸 수 있어?"))
+        self.assertIn("CPU 그때까지 버팀", self.first("cpu-pool-01 cpu 다음 주까지 버틸 수 있어?"))
+        self.clusters(ram_cl01=(40.0, 30.0, 2.0))
+        self.assertIn("메모리(Memory) 그때까지 버팀", self.first("ram-cl01 ram 다음 주까지 버틸 수 있어?"))
+        self.clusters(storage_cl01=(40.0, 2.0, 30.0))
+        self.assertIn("디스크(Disk) 그때까지 버팀", self.first("storage-cl01 storage 다음 주까지 버틸 수 있어?"))
+
+    def test_the_resource_word_beside_the_name_is_asked(self):
+        # #940 r3 P3-d: memory is the shortest here, so only a disk that was asked can lead the line.
+        self.clusters(ks_storage_cl01=(3.0, 30.0, 40.0))
+        first = self.first("ks-storage-cl01 storage 다음 주까지 버틸 수 있어?")
+        self.assertIn("디스크(Disk)는 40일 후", first)
+        self.assertIn("디스크(Disk) 그때까지 버팀", first)
+
+    def test_a_short_name_does_not_eat_a_resource_word(self):
+        # #940 r2 P3-1: names are taken out at word boundaries -- "c" broke "cpu", "ORA" broke "storage".
+        self.clusters(c=(100.0, 100.0, None), ORA=(100.0, 100.0, None), ks_mgmt_cl01=(3.0, 30.0, 2.0))
+        first = self.first("ks-mgmt-cl01 CPU 다음 주까지 버틸 수 있어?")
+        self.assertIn("ks-mgmt-cl01 CPU는 30일 후", first)
+        self.assertIn("디스크(Disk)는 2일 후", self.first("ks-mgmt-cl01 storage 다음 주까지 버틸 수 있어?"))
+
+    def test_ram_in_a_name_is_not_the_memory(self):
+        self.clusters(ks_program_cl01=(30.0, 3.0, None))
+        first = self.first("ks-program-cl01 다음 주까지 CPU 버틸 수 있어?")
+        self.assertIn("CPU는 3일 후", first)
+        self.assertIn("CPU 그 전에 부족 ks-program-cl01", first)
+
+    def test_a_cluster_with_no_value_among_others_is_not_judged(self):
+        # Mutant M7 (#940 r1 P3-1): a cluster with no value read as 0 days was "이미 부족".
+        self.clusters(ks_a_cl01=(30.0, 3.0, None), ks_b_cl02=(None, None, None), ks_c_cl03=(200.0, 100.0, None))
+        first = self.first("다음 주까지 버틸 수 있어?")
+        self.assertIn("그 전에 부족 ks-a-cl01", first)
+        self.assertIn("(값 없는 클러스터 1개는 판정 안 함)", first)
+        self.assertNotIn("이미 부족", first)
+
+    def test_a_tie_names_the_first_resource_in_the_tables_order(self):
+        # #940 r1 P3-2: the same day for two resources -- the table's first (memory), as on main.
+        self.clusters(ks_a_cl01=(3.0, 3.0, None))
+        self.assertIn("ks-a-cl01 메모리(Memory)는 3일 후", self.first("다음 주까지 버틸 수 있어?"))
+
+    def test_a_future_period_outside_a_forecast_is_still_refused(self):
+        # 기록·지표 문장의 아직 오지 않은 때는 그대로 거절(기본 기간으로 바꾸지 않음, 규칙 1).
+        # A future period in a record or metric sentence is still refused, not swapped for a default window (rule 1).
+        for q in ("다음 분기 알림 보여줘", "다음 분기 CPU 사용률"):
+            self.assertEqual(self.ask(q).get("error"), "no_match", q)
+
+    def test_glued_words_and_past_lengths_are_not_horizons(self):
+        import datetime as dt
+        from product_mcp import capacity
+        today = dt.date(2026, 12, 5)
+        for q in ("다음 주요 클러스터 언제 꽉 차?", "다음 해결 방법", "지난 30일 이내 부족", "최근 7일 안에 소진",
+                  "2일 전부터 부족해", "다음 달력"):
+            self.assertIsNone(capacity.horizon(q, today), q)
+        self.assertEqual(capacity.horizon("다음 분기까지", today)[1], dt.date(2027, 3, 31))
+        self.assertEqual(capacity.horizon("다음 주에", today)[1], dt.date(2026, 12, 13))
+        self.assertEqual(capacity.horizon("다음 달", dt.date(2026, 1, 31))[1], dt.date(2026, 2, 28))
+
+    def test_bare_forecast_words_outside_capacity_stay_where_they_were(self):
+        svc = lab_service()
+        for q in ("장애 예측", "GPU 가용 용량 예측해줘", "데이터스토어 용량 예측", "vSAN 용량 예측"):
+            self.assertFalse(svc._asks_for_runway(q), q)
+
+
+class TestReview926Round1(unittest.TestCase):
+    """R926 round 1: a date is no length, the verdict is one short clause, the forecast words stay out of the gateway's
+    list and away from other subjects, the part of a period is read, refusals stay main's."""
+
+    def ask(self, q, svc=None):
+        return asyncio.run((svc or lab_service()).query(q))
+
+    def test_a_date_is_the_end_not_a_length(self):
+        import datetime as dt
+        from product_mcp import capacity
+        today = dt.date(2026, 12, 5)
+        self.assertEqual(capacity.horizon("3월 31일 안에 CPU 부족해?", today)[1], dt.date(2027, 3, 31))
+        self.assertEqual(capacity.horizon("12월 31일 이내 버틸 수 있어?", today)[1], dt.date(2026, 12, 31))
+        self.assertEqual(capacity.horizon("12월 말까지", today)[1], dt.date(2026, 12, 31))
+        self.assertIsNone(capacity.horizon("12월 1일까지", today))
+        # CPU 95 days: March 31 is past it, so short before then (main said nothing; round 1 said "버팀").
+        # On the real clock this turned false on 2026-12-27, when March 31 came within the 95 days.
+        smoke.set_clock_kst(self, "2026-12-05T14:00")
+        first = self.ask("3월 31일 안에 CPU 버틸 수 있어?")["reply"].splitlines()[0]
+        self.assertIn("그 전에 부족", first)
+
+    def test_the_part_of_a_period_is_read(self):
+        import datetime as dt
+        from product_mcp import capacity
+        today = dt.date(2026, 12, 5)
+        for q, end in (("내년 상반기까지", dt.date(2027, 6, 30)), ("다음 달 초", dt.date(2027, 1, 10)),
+                       ("다음 달 말까지", dt.date(2027, 1, 31)), ("다음 분기 중반", dt.date(2027, 2, 28)),
+                       ("다음 주말", dt.date(2026, 12, 13))):
+            self.assertEqual(capacity.horizon(q, today)[1], end, q)
+
+    def test_past_a_year_only_holding_is_not_judged(self):
+        # A shortage before a far time is still sure (R926r2 P2-a); only "holds" against a value of a year or more is not.
+        first = self.ask("2년 뒤에도 메모리 버틸 수 있어?")["reply"].splitlines()[0]
+        self.assertIn("그 전에 부족", first)
+        first = self.ask("내년까지 메모리 버틸 수 있어?")["reply"].splitlines()[0]
+        self.assertIn("그 전에 부족", first)
+        import datetime as dt
+        from product_mcp import capacity
+        today = dt.date(2026, 12, 5)
+        far = ("내년", dt.date(2027, 12, 31))
+        line = capacity.horizon_verdict(far, today, [("a", 400), ("b", 30), ("c", 500)], "CPU")
+        self.assertIn("그 전에 부족 b", line)
+        self.assertIn("1년 이상 남아 판정 안 함 2개", line)
+        self.assertNotIn("버팀", line)
+        # Exactly a year: a value of 400 days does hold.
+        line = capacity.horizon_verdict(("1년 뒤", today + dt.timedelta(days=365)), today, [("a", 400)], "CPU")
+        self.assertIn("1년 이상 남아 판정 안 함", line)
+        line = capacity.horizon_verdict(("다음 분기", dt.date(2027, 3, 31)), today, [("a", 400)], "CPU")
+        self.assertIn("그때까지 버팀", line)
+
+    def test_the_verdict_names_at_most_two_and_counts_the_rest(self):
+        from product_mcp import capacity
+        import datetime as dt
+        today = dt.date(2026, 12, 5)
+        items = [(f"ks-wld-prod-cluster-0{i}", d) for i, d in enumerate((5, 10, 20, 0, 400, None))]
+        line = capacity.horizon_verdict(("다음 분기", dt.date(2027, 3, 31)), today, items, "메모리")
+        self.assertIn("이미 부족 ks-wld-prod-cluster-03", line)
+        self.assertIn("그 전에 부족 ks-wld-prod-cluster-00, ks-wld-prod-cluster-01 외 1개", line)
+        self.assertIn("그때까지 버팀 1개", line)
+        self.assertIn("값 없는 클러스터 1개", line)
+        self.assertLess(len(line), 200)
+
+    def test_forecast_words_are_not_the_gateways_and_not_other_subjects(self):
+        from product_mcp import capacity
+        self.assertNotIn("용량 예측", capacity.RUNWAY_WORDS)
+        svc = lab_service()
+        for q in ("VKS 용량 예측", "Supervisor 용량 예측", "네임스페이스 용량 예측", "vCenter 용량 예측", "NSX 용량 예측",
+                  "용량 예측 알림 보여줘", "용량 예측 정확도 설명해줘", "용량 예측 기능 설정 어떻게 해?", "용량 예측 리포트"):
+            self.assertFalse(svc._asks_for_runway(q), q)
+        for q in ("다음 달 용량 예측", "클러스터 용량 예측", "ks-mgmt-cl01 용량 예측 보여줘", "show capacity forecast"):
+            self.assertTrue(svc._asks_for_runway(q), q)
+
+    def test_a_future_period_outside_a_forecast_keeps_mains_refusal(self):
+        for q in ("다음 분기 알림 보여줘", "다음 분기 CPU 사용률"):
+            out = self.ask(q)
+            self.assertEqual(out.get("error"), "no_match", q)
+            self.assertIn("was not understood", str(out.get("detail")), q)
+            self.assertIn("'분기' 부분을", str(out.get("suggested_reply") or out.get("detail")), q)
+
+
+class TestReview926Round2(unittest.TestCase):
+    """R926 round 2: past words with a bare length, numbered parts of next year, the urgent named first, host wording,
+    the boundary day, a date gone by a few days."""
+
+    def test_a_bare_length_without_a_forward_word_is_no_horizon(self):
+        import datetime as dt
+        from product_mcp import capacity
+        today = dt.date(2026, 12, 5)
+        for q in ("과거30일 이내 부족해?", "저번30일 이내 부족해?", "직전 30일 이내 언제 부족했어?", "요 30일 이내 부족해?",
+                  "30일 이내 부족해?"):
+            self.assertIsNone(capacity.horizon(q, today), q)
+        self.assertEqual(capacity.horizon("앞으로 30일 이내 부족해?", today)[1], dt.date(2027, 1, 4))
+        self.assertEqual(capacity.horizon("3개월 후에 부족해?", today)[1], dt.date(2027, 3, 5))
+
+    def test_numbered_parts_of_next_year(self):
+        import datetime as dt
+        from product_mcp import capacity
+        today = dt.date(2026, 12, 5)
+        self.assertEqual(capacity.horizon("내년 1분기까지 버틸 수 있어?", today)[1], dt.date(2027, 3, 31))
+        self.assertEqual(capacity.horizon("내년 3월까지 메모리 버틸 수 있어?", today)[1], dt.date(2027, 3, 31))
+        self.assertEqual(capacity.horizon("내년 10월까지", today)[1], dt.date(2027, 10, 31))
+        self.assertEqual(capacity.horizon("다음 주 초", today)[1], dt.date(2026, 12, 9))
+        self.assertEqual(capacity.horizon("다음 주 중반", today)[1], dt.date(2026, 12, 10))
+
+    def test_a_date_gone_by_a_few_days_is_not_guessed(self):
+        import datetime as dt
+        from product_mcp import capacity
+        today = dt.date(2026, 12, 5)
+        self.assertIsNone(capacity.horizon("11월 30일까지", today))
+        self.assertIsNone(capacity.horizon("2026년 11월 30일까지", today))
+        self.assertEqual(capacity.horizon("1월 15일까지", today)[1], dt.date(2027, 1, 15))
+
+    def test_the_urgent_are_named_and_many_are_counted(self):
+        import datetime as dt
+        from product_mcp import capacity
+        today = dt.date(2026, 12, 5)
+        hz = ("다음 분기", dt.date(2027, 3, 31))
+        line = capacity.horizon_verdict(hz, today, [("c-01", 90), ("c-02", 40), ("c-11", 10)], "메모리")
+        self.assertIn("그 전에 부족 c-11, c-02 외 1개", line)
+        many = [(f"c-{i:02d}", 10 + i) for i in range(12)]
+        line = capacity.horizon_verdict(hz, today, many, "메모리")
+        self.assertIn("그 전에 부족 12개", line)
+        self.assertNotIn("c-00", line)
+
+    def test_the_boundary_day_is_short_and_hosts_are_called_hosts(self):
+        import datetime as dt
+        from product_mcp import capacity
+        today = dt.date(2026, 12, 5)
+        hz = ("다음 주", dt.date(2026, 12, 13))
+        self.assertIn("그 전에 부족", capacity.horizon_verdict(hz, today, [("a", 8)], "CPU"))
+        self.assertIn("그때까지 버팀", capacity.horizon_verdict(hz, today, [("a", 9)], "CPU"))
+        line = capacity.horizon_verdict(hz, today, [("esx01", 30), ("esx02", 40)], "가장 짧은 자원", noun="호스트")
+        self.assertIn("호스트 2개 모두 그때까지 버팀", line)
+        self.assertNotIn("클러스터", line)
+
+
+class TestReview926Round3(unittest.TestCase):
+    """R926 round 3: Operations' "1년 이상" value (366) is never short; "내년 12월 31일까지" is next year's."""
+
+    def test_a_year_or_more_value_is_never_short(self):
+        import datetime as dt
+        from product_mcp import capacity
+        today = dt.date(2026, 12, 5)
+        far = ("내년", dt.date(2027, 12, 31))
+        line = capacity.horizon_verdict(far, today, [("a", 366), ("b", 380)], "메모리")
+        self.assertNotIn("부족", line)
+        self.assertIn("1년 이상 남아 판정 안 함 2개", line)
+        line = capacity.horizon_verdict(("다음 분기", dt.date(2027, 3, 31)), today, [("a", 366)], "메모리")
+        self.assertIn("그때까지 버팀", line)
+
+    def test_next_years_dates(self):
+        import datetime as dt
+        from product_mcp import capacity
+        today = dt.date(2026, 12, 5)
+        self.assertEqual(capacity.horizon("내년 12월 31일까지 CPU 버틸 수 있어?", today)[1], dt.date(2027, 12, 31))
+        self.assertEqual(capacity.horizon("내년 12월 말까지", today)[1], dt.date(2027, 12, 31))
+        self.assertEqual(capacity.horizon("내년 3월 31일까지", dt.date(2026, 3, 1))[1], dt.date(2027, 3, 31))
+        self.assertIsNone(capacity.horizon("2026년 3월 31일까지", today))
+
+
+class TestReview926Round4(unittest.TestCase):
+    """R926 round 4: "내년도/내년에/2027년도/next year + date", the 365 boundary, every next-year prefix."""
+
+    def test_next_year_said_before_the_date_in_any_shape(self):
+        import datetime as dt
+        from product_mcp import capacity
+        today = dt.date(2026, 12, 5)
+        for q in ("내년도 12월 31일까지 CPU 버틸 수 있어?", "2027년도 12월 말까지", "내년에 12월 말까지", "명년도 12월 31일까지",
+                  "내년 기준 12월 말까지", "next year 12월 31일까지", "명년 12월 31일까지", "다음 해 12월 31일까지",
+                  "오는 해 12월 말까지"):
+            self.assertEqual(capacity.horizon(q, today)[1], dt.date(2027, 12, 31), q)
+        june = dt.date(2026, 6, 15)
+        self.assertEqual(capacity.horizon("내년도 9월 30일까지", june)[1], dt.date(2027, 9, 30))
+        self.assertEqual(capacity.horizon("올해 12월 말까지", today)[1], dt.date(2026, 12, 31))
+
+    def test_the_365_boundary(self):
+        import datetime as dt
+        from product_mcp import capacity
+        today = dt.date(2026, 12, 5)
+        far = ("내년", dt.date(2027, 12, 31))
+        self.assertIn("1년 이상 남아 판정 안 함", capacity.horizon_verdict(far, today, [("a", 365)], "CPU"))
+        self.assertIn("그 전에 부족", capacity.horizon_verdict(far, today, [("a", 364)], "CPU"))
+
+
+class TestReview926Round5(unittest.TestCase):
+    """R926 round 5: a year word must be bound to the date, two-digit years, a leap day, "다음 달 15일", the 1-year line."""
+
+    def test_next_year_counts_only_bound_to_the_date(self):
+        import datetime as dt
+        from product_mcp import capacity
+        today = dt.date(2026, 12, 6)
+        for q in ("내년 증설 예정인데 12월 말까지 CPU 버틸 수 있어?", "내년 말고 올해 12월 31일까지 CPU 버틸 수 있어?",
+                  "다음 해결 방안 나오기 전에 12월 말까지", "다음 해외 이전 전에 12월 말까지", "내년도 예산 반영 전, 12월 31일까지",
+                  "ks-mgmt-cl01 내년 교체 대상인데 12월 31일까지", "12월 31일까지, 내년 증설 전"):
+            self.assertEqual(capacity.horizon(q, today)[1], dt.date(2026, 12, 31), q)
+        self.assertEqual(capacity.horizon("내년 증설 전에 9월 말까지", dt.date(2027, 6, 15))[1], dt.date(2027, 9, 30))
+        self.assertEqual(capacity.horizon("내년 거 12월 말까지", today)[1], dt.date(2027, 12, 31))
+        said, end = capacity.horizon("NEXT YEAR 12월 31일까지", today)
+        self.assertEqual(end, dt.date(2027, 12, 31))
+        self.assertEqual(capacity.horizon("내년 12월 31일까지 버텨?", today)[0], "내년 12월 31일까지")
+
+    def test_two_digit_year_and_a_year_said_are_kept(self):
+        import datetime as dt
+        from product_mcp import capacity
+        today = dt.date(2026, 12, 6)
+        self.assertEqual(capacity.horizon("27년 12월 말까지 CPU 버틸 수 있어?", today)[1], dt.date(2027, 12, 31))
+        self.assertEqual(capacity.horizon("'27년 12월 31일까지", today)[1], dt.date(2027, 12, 31))
+        self.assertIsNone(capacity.horizon("올해 3월 31일까지 CPU 버틸 수 있었어?", today))
+        self.assertIsNone(capacity.horizon("작년 12월 31일까지", today))
+
+    def test_a_leap_day_into_a_common_year_is_none_not_an_error(self):
+        import datetime as dt
+        from product_mcp import capacity
+        self.assertIsNone(capacity.horizon("2월 29일까지 버틸 수 있어?", dt.date(2028, 4, 10)))
+        self.assertEqual(capacity.horizon("2월 29일까지", dt.date(2028, 2, 1))[1], dt.date(2028, 2, 29))
+
+    def test_a_day_of_next_month(self):
+        import datetime as dt
+        from product_mcp import capacity
+        self.assertEqual(capacity.horizon("다음 달 15일까지 버텨?", dt.date(2026, 12, 6)),
+                         ("다음 달 15일", dt.date(2027, 1, 15)))
+
+    def test_the_first_sentence_says_a_year_or_more_for_operations_far_value(self):
+        key = "OnlineCapacityAnalytics|mem|demand|timeRemaining"
+        old = LabClient.LATEST[key]["c1"]
+        LabClient.LATEST[key]["c1"] = 366.0
+        try:
+            first = asyncio.run(lab_service().query("다음 분기까지 메모리 버틸 수 있어?"))["reply"].splitlines()[0]
+        finally:
+            LabClient.LATEST[key]["c1"] = old
+        self.assertIn("1년 이상", first)
+        self.assertNotIn("366일 후", first)
+

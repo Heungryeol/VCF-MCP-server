@@ -20,7 +20,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 import lab_vm_topology as lab                             # noqa: E402
 from vcenter_mcp.tools import slim_result, wire_len       # noqa: E402
 from vcenter_mcp.topology import asks_vsphere_topology    # noqa: E402
-from vcenter_mcp.vmtopology import asks_vm_topology       # noqa: E402
+from vcenter_mcp.vmtopology import DRAW_MARK, PROBE_MARK, asks_vm_topology  # noqa: E402
 
 CHART = re.compile(r"```mermaid\n(?:---\ntitle: .*?\n---\n)?(flowchart LR\n.*?)\n```", re.S)
 
@@ -174,6 +174,48 @@ class TestTheCap(unittest.TestCase):
         self.assertEqual(len([ln for ln in out["reply"].split("\n") if ln.startswith("NIC ")]), 2)
         self.assertIn("그림은 응답 상한을 넘어 줄로만 답합니다", out["reply"])
         self.assertEqual(out["vm_topology"]["chart"], "")
+
+
+class TestThisVmAfterItsPicture(unittest.TestCase):
+    """"이 VM" under one VM's picture is the VM drawn (#953 C-09): it was the VM asked about before it, or a question back."""
+
+    def setUp(self):
+        self.svc = lab.build()
+        self.svc.turns.mode = "global"
+
+    def seen(self):
+        held = self.svc.turns.recall()
+        return held.name if held else ""
+
+    def test_the_picture_moves_the_object_and_nothing_else(self):
+        self.svc.turns.remember("another-vm", "/api/vcenter/vm", "vm-1")
+        page = {"op_id": "get_api_vcenter_vm", "shown": 15}
+        self.svc.turns.remember_rest_page(page)
+        self.assertEqual(ask(self.svc, "ks-translate 토폴로지")["vm_topology"]["vm"], "ks-translate")
+        held = self.svc.turns.recall()
+        self.assertEqual((held.name, held.collection, held.identifier), ("ks-translate", "/api/vcenter/vm", ""))
+        self.assertEqual(self.svc.turns.recall_rest_page(), page)
+
+    def test_the_first_answer_of_a_conversation_and_the_gateways_drawing(self):
+        ask(self.svc, "ks-translate 토폴로지")
+        self.assertEqual(self.seen(), "ks-translate")
+        svc = self.svc = lab.build()
+        svc.turns.mode = "global"
+        ask(svc, "ks-translate 관계 " + PROBE_MARK)                      # a check: nobody saw an answer
+        self.assertEqual(self.seen(), "")
+        self.assertIn("vm_topology", ask(svc, "ks-translate 관계 " + DRAW_MARK))
+        self.assertEqual(self.seen(), "ks-translate")
+
+    def test_no_picture_moves_nothing(self):
+        self.svc.turns.remember("another-vm", "/api/vcenter/vm")
+        self.assertNotIn("vm_topology", ask(self.svc, "no-such-vm01 VM 토폴로지"))
+        self.assertEqual(self.seen(), "another-vm")
+
+    def test_with_the_memory_off_nothing_is_kept(self):
+        self.svc.turns.mode = "off"
+        ask(self.svc, "ks-translate 토폴로지")
+        self.svc.turns.mode = "global"
+        self.assertEqual(self.seen(), "")
 
 
 class TestQaOn43(unittest.TestCase):

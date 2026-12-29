@@ -15,7 +15,8 @@ brcm-setup <command>
 
   status              what runs, which commit, which products, health
   selftest            an MCP session like Private AI Services opens (token, tool list)
-  infra add [--dry-run]   register an infrastructure: 1 VCF 9.x, 2 VCF 5.x, 3 vSphere 8.0, 4 vSphere 7.0
+  infra add [--dry-run]   register an infrastructure: 1 VCF 9.x, 2 VCF 5.x, 3 vSphere 8.0, 4 vSphere 7.0,
+                          5 Avi Load Balancer, 6 VCF Operations for Networks (signs in before writing)
                           (asks; passwords hidden -- see infra_setup.py -h for the non-interactive flags)
                           a VCF newer than the primary VCF takes its place once shown and confirmed
                           (--swap-primary; --ops-host moves Operations too); it never moves a primary vCenter
@@ -27,6 +28,7 @@ brcm-setup <command>
   check               log in to vCenter / NSX / Operations with the configured accounts
   logs-probe [host..] which port/path/header the log service accepts (when check says 403)
   vsan-probe          vSAN API reachability from vCenter, node UUIDs, last pre-check per cluster (read only)
+  vsan-placement [--vm NAME] [--raw]  where a VM's vSAN objects sit (component tree, host, state); no --vm lists the VMs (read only)
   fleet-probe         VCF fleet: each SDDC Manager's domains, vCenter/NSX and accounts found (passwords masked)
   ops-probe           VCF Operations: Kubernetes/VKS kinds, metrics, alerts; NSX node kinds (read only)
   crosscheck          the tools' VKS and Logs numbers against Operations/Logs APIs read directly (PASS/FAIL)
@@ -39,6 +41,8 @@ brcm-setup <command>
   token rotate        new token (update Private AI Services afterwards)
   deploy-key          the GitHub deploy key to register (once per VM)
   update [branch]     fetch from GitHub, test, restart  (= update.sh)
+  update --file F [branch|tag]   update offline from a release update file (brcm-mcp-update-<version>.tar,
+                          checked against F.sha256 when it is next to it) or an air-gap kit
   rollback            back to the previous good deploy
   config              edit the settings file, then restart
   restart | logs      restart the service | follow its log
@@ -53,6 +57,7 @@ case "${1:-help}" in
   check)    "$VENV/bin/python" -W ignore -m brcm_mcp.check --env-file "$ENV_FILE" ;;
   logs-probe) shift; "$VENV/bin/python" -W ignore -m logs_mcp.probe --env-file "$ENV_FILE" "$@" ;;
   vsan-probe) "$VENV/bin/python" -W ignore -m vcenter_mcp.vsan.probe --env-file "$ENV_FILE" ;;
+  vsan-placement) shift; "$VENV/bin/python" -W ignore -m vcenter_mcp.vsan.placement_probe --env-file "$ENV_FILE" "$@" ;;
   fleet-probe) "$VENV/bin/python" -W ignore -m brcm_mcp.fleet --env-file "$ENV_FILE" ;;
   ops-probe) shift; "$VENV/bin/python" -W ignore -m brcm_mcp.opsprobe --env-file "$ENV_FILE" "$@" ;;
   crosscheck) shift; "$VENV/bin/python" -W ignore -m brcm_mcp.crosscheck --env-file "$ENV_FILE" "$@" ;;
@@ -84,10 +89,13 @@ case "${1:-help}" in
       # it does not follow VC/NSX up to 2800. 4k is 1000 like the others
       # (servers/vcf-ops-mcp/docs/LEAN-PATCH-4K.md).
       # TOPOLOGY_CHART: the vSphere / NSX pictures need room (2,000+); off on 4k.
-      16k) vals="MAX_RESPONSE_CHARS=2800 KB_RESPONSE_CHARS=2400 KB_TRANSLATE=all KB_TRANSLATE_CHARS=2000 KB_SHAPE=prose TOPOLOGY_CHART=mermaid"
-           logs_chars=2800 ops_chars=1500 ;;
+      # VC/NSX/Logs 2000 (was 2800): on 159 (12-11) a 2,631-char vCenter answer (wire) came back as no text at all
+      # in agent mode, three times out of three and in a fresh chat, while answers up to ~2,300 passed; the same
+      # question under a 2000 cap answered (run 48760609826). The same wall as the Ops 2,435 record above.
+      16k) vals="MAX_RESPONSE_CHARS=2000 KB_RESPONSE_CHARS=2400 KB_TRANSLATE=all KB_TRANSLATE_CHARS=2000 KB_SHAPE=prose TOPOLOGY_CHART=mermaid"
+           logs_chars=2000 ops_chars=1500 targets_chars=2000 base_len=16384 ;;
       4k)  vals="MAX_RESPONSE_CHARS=1000 KB_RESPONSE_CHARS=800 KB_TRANSLATE=none KB_TRANSLATE_CHARS=500 KB_SHAPE=flat TOPOLOGY_CHART=off"
-           logs_chars=1000 ops_chars=1000 ;;
+           logs_chars=1000 ops_chars=1000 targets_chars=1000 base_len=4096 ;;
       *)   usage; exit 1 ;;
     esac
     for prefix in VC NSX; do
@@ -98,7 +106,12 @@ case "${1:-help}" in
     # Operations too; 4k had left it at 1500. The gateway maps OPS_* onto the
     # product's API_MAX_RESPONSE_CHARS (gateway backends.py env_aliases).
     set_env OPS_MAX_RESPONSE_CHARS "$ops_chars"
-    grep -E '^((VC|NSX)_(MAX_RESPONSE|KB_RESPONSE|KB_TRANSLATE|KB_SHAPE|TOPOLOGY_CHART)|(LOGS|OPS)_MAX_RESPONSE)' "$ENV_FILE"
+    # The every-vCenter answer (targets.cap) reads its own key, default 2800 -- it did not follow VC down to 2000 (#1038 QA P2).
+    set_env BRCM_TARGETS_CHARS "$targets_chars"
+    # The values just written are for this model length: the caps scale by BRCM_MAX_MODEL_LEN / BASE (#990), and a
+    # BASE left from the other profile multiplied the 16k values by 4 (R999b P3-1).
+    set_env BRCM_BASE_MODEL_LEN "$base_len"
+    grep -E '^((VC|NSX)_(MAX_RESPONSE|KB_RESPONSE|KB_TRANSLATE|KB_SHAPE|TOPOLOGY_CHART)|(LOGS|OPS)_MAX_RESPONSE|BRCM_TARGETS_CHARS|BRCM_(BASE|MAX)_MODEL_LEN)' "$ENV_FILE"
     restart_healthy || exit 1 ;;
   kb)
     # Builtin KB mode answers documentation questions from tars on this VM.
@@ -144,7 +157,13 @@ Register the line above once:
 Then test:  ssh -T git@github.com     and deploy: brcm-setup update
 EOF
     ;;
-  update)   shift; "$APP_DIR/deploy/photon/update.sh" "$@" ;;
+  update)
+    shift
+    if [[ ${1:-} == --file ]]; then
+      shift; "$APP_DIR/deploy/airgap/apply-file.sh" "$@"
+    else
+      "$APP_DIR/deploy/photon/update.sh" "$@"
+    fi ;;
   rollback) "$APP_DIR/deploy/photon/update.sh" --rollback ;;
   # status ran right after the restart and said NOT ANSWERING while the
   # products were still indexing (~1 min with the KB bundles, before the

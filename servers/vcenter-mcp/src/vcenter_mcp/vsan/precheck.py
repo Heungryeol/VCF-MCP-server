@@ -196,7 +196,8 @@ class VsanPrecheck:
         return out
 
     # ------------------------------------------------------------ pre-check
-    async def precheck(self, request: str, name: str = "", mode: str = "") -> Dict[str, Any]:
+    async def precheck(self, request: str, name: str = "", mode: str = "", lead: str = "") -> Dict[str, Any]:
+        """`lead`: a line in front of the finished check's first line, measured with it."""
         target = (name or "").strip() or _host_token(request)
         if not target:
             return self._fail("no host named",
@@ -244,7 +245,7 @@ class VsanPrecheck:
                 else "시각을 알 수 없는 저장된 결과(stored result, time unknown)" if age is None
                 else f"{age}분 전 결과(stored result)")
         move = got.get("data_to_move")
-        head = (f"'{host}' 유지보수 모드({label}) vSAN 사전 점검: 옮길 데이터(data to move) {_gb(move)} GB, "
+        head = (f"{lead + ' ' if lead else ''}'{host}' 유지보수 모드({label}) vSAN 사전 점검: 옮길 데이터(data to move) {_gb(move)} GB, "
                 f"재동기화(resync) {_gb(got.get('data_to_resync'))} GB, 상태(status) {got.get('status') or '-'}. "
                 f"{when}.")
         # Duration: vSAN does not give one. Only an admin-set assumed speed

@@ -2100,6 +2100,12 @@ class TestServerSideArithmetic(unittest.TestCase):
         desc = sort_rows(rows, "free_pct desc")
         self.assertEqual(desc[0]["name"], "rainbow-sr04-ds-01")
 
+    def test_a_row_without_the_value_is_last_both_ways(self):
+        from vcenter_mcp.vc_client import sort_rows
+        rows = [{"name": "a", "x": None}, {"name": "b", "x": 1}, {"name": "c"}, {"name": "d", "x": 3}, {"name": "e", "x": 3}]
+        self.assertEqual("".join(r["name"] for r in sort_rows(rows, "x desc")), "debac")
+        self.assertEqual("".join(r["name"] for r in sort_rows(rows, "x asc")), "bdeac")
+
     def test_sort_on_an_unknown_field_leaves_the_order_alone(self):
         from vcenter_mcp.vc_client import sort_rows
         rows = list(self.DATASTORES)

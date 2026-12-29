@@ -35,7 +35,8 @@ import re
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import slowdown
+from . import slowdown, timeofday, weekspan
+from .namepick import eun
 from .timeofday import KST
 
 N_VMOTION = "summary|number_vmotion"
@@ -97,11 +98,16 @@ _TREND = re.compile(r"추이|추세|(?<![\w-])trends?(?![\w-])|일별|날짜별|
 # 때 낱말(오전·밤·새벽…)은 시각이나 날 낱말과 붙었을 때만이다("어제 오후 6시부터", "어제 밤") -- 홀로 쓴 "오전에 vMotion 몇 번" 은 기간 읽기가 읽지
 # 못해 기본 7일이 그 말의 답으로 나갔다(QA 서브에이전트 3회차 6번). "하루에 몇 번" 은 평균 질문, "지난번" 은 때가 아니다.
 # Time-of-day words only next to a clock or a day word: alone, "오전에 vMotion 몇 번" fell to the default 7 days (QA subagent, item 6).
-# (#820 admin QA round 3, Q820c-1) No clock and no night words: the period reader reads "10/26 09:00~18:00" as one hour,
-# "어젯밤 2시~3시" as 18:00~09:00 and "어제 밤 2시~3시" as the afternoon, and the answer called that window "요청한 기간"
-# with a wrong count or "0회(이 기간에 vMotion 없음)". Those sentences are main's again (no_match).
+# 관리자 QA 3회차 Q820c-1 (#829 가 뺐고 GA 뒤 후속으로 되살림): 기간 읽기는 "10/26 09:00~18:00" 을 09:00~10:00 한 시간으로, "어젯밤 2시~3시" 를 18:00~09:00 으로,
+# "어제 밤 2시~3시" 를 14:00~15:00 으로 읽어 그 창이 "요청한 기간" 으로 나갔다. 시각 꼴(HH:MM·N시·자정·정오)은 다시 받되 말한 시각이 읽은 창의 시작·끝에 있는지
+# _clock_mismatch 가 대조한다. 때 낱말(오전·오후·밤·새벽·낮·어젯밤)은 시각 바로 앞일 때만 뗀다(_TIME_OF_DAY, _left_over) -- 홀로 쓴 "어제 오후"·"오늘 오전" 은
+# 기간 읽기가 그 날 전체로 읽으므로 main 그대로.
+# Admin QA round 3, Q820c-1 (#829 dropped these, restored after GA): the reader read "10/26 09:00~18:00" as one hour, "어젯밤 2시~3시" as 18:00~09:00,
+# "어제 밤 2시~3시" as the afternoon, and the answer called that window the requested period. Clock shapes are taken again and _clock_mismatch
+# checks every clock said against the window's start and end. Time-of-day words count only right before a clock -- alone ("어제 오후") the reader
+# takes the whole day, so those stay main's.
 _PERIOD = re.compile(
-    r"\d{4}-\d{1,2}-\d{1,2}|\d{1,2}/\d{1,2}|(?:오늘|어제)\s*하루"
+    r"\d{4}-\d{1,2}-\d{1,2}|\d{1,2}/\d{1,2}|(?:오늘|어제)\s*하루|\d{1,2}:\d{2}|\d{1,2}\s*시(?!간)(?:\s*(?:\d{1,2}\s*분|반))?|자정|정오"
     r"|작년|올해|(?:지난|이번|전)\s*분기|상반기|하반기|반년|(?:두|세|네)\s*(?:달|주|시간)|[월화수목금토일]요일"
     r"|\d+\s*(?:주일|일|시간|분|주|개월|달|년|월)(?:\s*(?:간|동안|이내|치|째))?"
     r"|(?<!지)(?:지난|저번|이번|금)\s*(?:주|달|월(?!요일))|전주|전월|(?<!지)지난주|(?<!지)지난달|이번주|요번주|이번달|금주|금월|그저께|그제|어제|오늘|최근|(?<!지)지난(?!번)"
@@ -112,6 +118,8 @@ _PERIOD = re.compile(
 # 거절한다 -- "ks-mgmt-cl01 vMotion 횟수 20일부터 25일까지" 가 날짜를 버리고 7일 합계로 나갔다(QA 서브에이전트 3회차 6번, 규칙 1).
 # Time words the period reader must read (not the loose 최근·지난·부터·까지): with one present and _parse_time_range reading nothing, the
 # answer refuses instead of the default 7 days -- "… 20일부터 25일까지" dropped the dates and gave a 7-day sum (QA subagent, item 6; rule 1).
+# 시각 바로 앞의 때 낱말만 허용 목록이다("어제 오후 6시", "어젯밤 자정부터"). / Time-of-day words only right before a clock.
+_TIME_OF_DAY = re.compile(r"(?:어젯밤|오전|오후|아침|저녁|밤|새벽|낮)(?=\s*(?:\d{1,2}\s*(?:시(?!간)|:\d{2})|자정|정오))")
 _TIME_SAID = re.compile(
     r"\d{4}-\d{1,2}-\d{1,2}|\d{1,2}/\d{1,2}|\d{1,2}:\d{2}|(?:오늘|어제)\s*하루|\d+\s*(?:주일|일|시간|시|분|주|개월|달|년|월)|(?<!\d)(?:19|20)\d{2}(?!\d)"
     r"|작년|올해|(?:지난|이번|전)\s*분기|상반기|하반기|반년|(?:두|세|네)\s*(?:달|주|시간)|[월화수목금토일]요일"
@@ -194,6 +202,7 @@ def _left_over(text: str, name: str = "") -> str:
     rest = re.sub(r"(?<=[A-Za-z])'s(?![A-Za-z])", " ", rest)      # "What's the vMotion count": the 's is no word / not a word
     rest = _COUNT.sub(" ", rest)            # "vMotion 개수" 는 둘을 한 구절로 뗀다 -- vMotion 낱말을 먼저 떼면 "개수" 만 남는다 / the count phrase first
     rest = _WORD.sub(" ", rest)
+    rest = _TIME_OF_DAY.sub(" ", rest)     # _PERIOD 보다 먼저: 시각이 뒤따르는지 보는 선행 검사라 / before _PERIOD, which would eat the clock it looks ahead to
     rest = _PERIOD.sub(" ", rest)
     rest = _KIND_SCOPE.sub(" ", rest)
     rest = _ASKING_WORDS.sub(" ", rest)
@@ -218,7 +227,9 @@ def refuses(svc, request: str, name: str = "") -> Optional[Dict[str, Any]]:
     text = request or ""
     if not (_WORD.search(text) and _TREND.search(text) and slowdown._object_tokens(text)) or asks(text, name):
         return None
-    if _names_a_metric(svc, text) or _OTHER_ROUTE.search(text):
+    if _names_a_metric(svc, text) or _OTHER_ROUTE.search(text) \
+            or (_another_metrics_key(svc, text) and _AFTER_VMOTION.search(text)
+                and not _SVMOTION.search(text) and not _DRAWN.search(text)):
         # "esx08 지난 24시간 CPU 사용률 추이 vMotion 이후"·"esx08 CPU 추이 vMotion 이후": 다른 지표의 추이에 vMotion 은 짐작이다 -- main 의 그 지표 답이 맞다
         # (test_kind_boundary_638, QA 5차 H-1). 알림·이벤트·관계·로그 낱말은 main 의 자기 경로가 답한다(QA 5차 M-2) -- 그 답은 CPU 표가 아니다.
         # Another metric's trend with vMotion as the hunch: main's answer for that metric is right (QA 5th pass H-1). Alert / event /
@@ -240,6 +251,37 @@ _OTHER_ROUTE = re.compile(r"알림|알람|경보|경고|(?<![a-z])alerts?(?![a-z
 # 지표를 한 낱말로 말한 꼴("CPU 추이", "메모리 추이"): 표의 구절("cpu 사용률")만 보면 놓친다(QA 5차 H-1). / Bare metric words the table's phrases miss.
 _BARE_METRIC = re.compile(r"(?<![a-z])(?:cpu|gpu|mem|memory|ram|disk|iops|latency|ready|swap|net|network|throughput)(?![a-z])"
                           r"|메모리|디스크|네트워크|지연|스왑|대역폭|처리량|트래픽|사용률|사용량", re.I)
+
+
+# 종류 기본값 가운데 CPU: 이름 속 "esx"·"클러스터" 낱말이 부르는 값이고, "vMotion 추이" 가 CPU 표가 된 길이다. / The CPU kind defaults.
+_CPU_DEFAULTS = frozenset(("cpu|capacity_usagepct_average", "cpu|usage_average"))
+# Storage vMotion 은 데이터스토어 간 이동이라 "스토리지" 의 종류 기본값(디스크 사용량)이 그 답이 아니다 -- 전처럼 거절(QA 10차 5번). / Storage vMotion is not disk usage.
+_SVMOTION = re.compile(r"(?:storage|스토리지|데이터\s*스토어|datastore|storage\s+migration)\s*(?:vmotions?|브이모션)"
+                       r"|(?:vmotions?|브이모션)\s*(?:storage|스토리지|데이터\s*스토어|datastore)", re.I)
+# 거절을 푸는 것은 "X vMotion 이후/후/뒤 <지표> 추이" 꼴뿐이다 -- 이음말 없이 지표 낱말만 붙으면("vMotion 스토리지 추이",
+# "vMotion 추이 (스토리지 포함)", "vMotion 횟수와 스토리지 추이") 주제가 vMotion 이라 디스크 표가 답이 아니다(관리자 리뷰 #875 P2-1).
+# 이음말 뒤에는 조사(에·로·의·부터)만 -- "후보"·"후속"·"뒤로"·"다음 주·달·날" 은 이음말이 아니다(2차 리뷰 P3-2).
+# Only "X vMotion after <metric> trend" lifts the refusal: with no "after" the subject is vMotion and a disk table is not the
+# answer (admin review on #875, P2-1).
+_AFTER_VMOTION = re.compile(r"(?:vmotions?|브이모션)\s*(?:이후|후|뒤|다음(?!\s*(?:주|달|날|분기|해|번))|after)(?:에|로|의|부터)?(?![가-힣A-Za-z])", re.I)
+# 그림 낱말이 있으면 main 은 그 지표 표가 아니라 관계도(getRelationship)를 낸다("esx08 vMotion 스토리지 추이 그려줘", QA 11차) -- 거절을 풀지 않는다.
+# With a drawing word main answers the relationship diagram, not that metric (QA 11th pass): the refusal stays.
+_DRAWN = re.compile(r"그려|그림|그래프|차트|다이어그램|구성도|구조도|토폴로지|도식|(?<![a-z])(?:draw|chart|graph|diagram|plot|topology)", re.I)   # main 의 _DIAGRAM_ASK 낱말 포함(QA 12차) / main's diagram words too
+
+
+def _another_metrics_key(svc, text: str) -> bool:
+    """_detect_stat_key 가 CPU 기본값이 아닌 키를 돌려주는가: "esx08 vMotion 이후 스토리지 추이" 의 "스토리지" 는 지표 낱말 표에 없지만 종류 기본값
+    (diskspace|used)이 있어 main 이 그 지표로 답한다 -- 거절은 그 답을 가렸다(관리자 QA 3회차 Q820c-3). CPU 기본값과 None 은 전처럼 거절 쪽이다.
+    Whether _detect_stat_key returns a key other than the CPU default: "스토리지" is not in the metric table but has a kind default, so main
+    answers with that metric and the refusal hid it (admin QA round 3, Q820c-3). The CPU default and None still refuse."""
+    detect = getattr(svc, "_detect_stat_key", None)
+    if not detect:
+        return False
+    try:
+        key = detect(text or "")
+    except Exception:           # 지표 표가 없는 대역 / a stub without the table
+        return False
+    return bool(key) and key not in _CPU_DEFAULTS
 
 
 def _names_a_metric(svc, text: str) -> bool:
@@ -297,6 +339,91 @@ def _two_periods(request: str) -> str:
     return ""
 
 
+_CLOCK = re.compile(r"(어젯밤|오전|오후|아침|저녁|밤|새벽|낮)?\s*(?:(\d{1,2})\s*시(?!간)(?:\s*(?:(\d{1,2})\s*분|(반)))?|(\d{1,2}):(\d{2}))|(자정)|(정오)")
+
+
+def _clock_candidates(m, prev: Optional[int], literal: bool = False) -> set:
+    """말한 시각 하나가 뜻할 수 있는 (시, 분) 들. 오후·저녁·낮 N시는 N+12, 밤·새벽의 1~6시는 그대로(밤 2시 = 02:00 -- 기간 읽기는 14:00 으로 읽었다), 밤 7시 이상은 +12,
+    오전·아침은 그대로, 때 낱말 없는 N시(N<12)는 둘 다 -- 단 앞 시각(prev)이 있으면 그 뒤에 오는 쪽 하나("오후 2시부터 4시까지" 의 4 는 16, "밤 11시~1시" 의 1 은 다음 날 01).
+    The (hour, minute) values one clock may mean: 오후/저녁/낮 add 12, 밤/새벽 1-6 stay (밤 2시 is 02:00 -- the reader read 14:00), 밤 7+ adds 12,
+    오전/아침 stay, a bare N시 under 12 may be either -- unless an earlier clock (prev) picks the one that follows it."""
+    if m.group(7):
+        return {(0, 0)}
+    if m.group(8):
+        return {(12, 0)}
+    word = m.group(1) or ""
+    if m.group(5):
+        h, mi = int(m.group(5)), int(m.group(6))
+        bare = False
+    else:
+        h = int(m.group(2))
+        mi = 30 if m.group(4) else int(m.group(3) or 0)
+        bare = not word
+    if h in (0, 24):
+        h, bare = 0, False                   # 0시·24시는 자정 하나다("0시부터 24시까지") / midnight is one value
+    if h > 23 or mi > 59:
+        return set()
+    if word in ("오후", "저녁", "낮"):
+        return {((h + 12) if h < 12 else h, mi)}
+    if word in ("밤", "어젯밤", "새벽"):
+        if h == 12:
+            return {(0, mi)}                 # "밤 12시" 는 자정이다 -- 기간 읽기는 정오로 읽었다(QA 10차 1번) / "밤 12시" is midnight; the reader read noon
+        if h in (5, 6):
+            return {(h, mi), (h + 12, mi)}   # "밤 6시" 는 저녁 18시일 수 있다(QA 11차) / "밤 6시" may be the evening
+        return {(h, mi)} if h <= 4 or h >= 12 else {(h + 12, mi)}
+    if word in ("오전", "아침"):
+        return {(h if h != 12 else 0, mi)}
+    if bare and h == 12 and prev is not None and prev >= 12:
+        return {(12, mi), (0, mi)}           # "밤 10시부터 12시까지": 뒤의 맨 12시는 자정일 수 있다 / a bare 12 after an evening hour may be midnight
+    if not bare or h >= 12:
+        return {(h, mi)}
+    if prev is None:
+        return {(h, mi), (h + 12, mi)}
+    if literal:
+        return {(h, mi)}                     # 24시 표기로 시작했으면("18시부터 9시까지") 끝도 그대로 읽은 수다 -- 21시가 아니다(QA 10차 4번) / a 24-hour start keeps the end literal
+    if h > prev:
+        return {(h, mi)}
+    if h + 12 > prev:
+        return {(h + 12, mi)}
+    return {(h, mi)}                         # "밤 11시~1시": 다음 날 새벽 / the small hours of the next day
+
+
+def _clock_mismatch(text: str, begin: int, end: int) -> str:
+    """말한 시각이 읽은 창의 시작·끝(정확한 끝)에 없으면 그 시각을 돌려준다(거절 사유). 시각이 둘 이상이면 첫 시각은 시작, 마지막 시각은 끝이어야 한다.
+    기간 읽기는 "9시~18시"·"09:00~18:00" 을 시작 한 시간으로, "어젯밤 2시~3시" 를 18:00~09:00 으로 읽었다(관리자 QA 3회차 Q820c-1).
+    The clock said that is on neither the window's start nor its exact end; with two or more clocks the first must be the start and the
+    last the end. The reader read "9시~18시" as the first hour and "어젯밤 2시~3시" as 18:00~09:00 (admin QA round 3, Q820c-1)."""
+    found = [m for m in _CLOCK.finditer(text or "") if m.group(0).strip()]
+    if not found:
+        return ""
+    b = _dt.datetime.fromtimestamp(begin / 1000.0, KST)
+    e = _dt.datetime.fromtimestamp(end / 1000.0, KST)
+    at_begin, at_end = (b.hour, b.minute), (e.hour, e.minute)
+    if len(found) == 1:
+        cands = _clock_candidates(found[0], None)
+        after = text[found[0].end():found[0].end() + 6]
+        # 끝말(까지·until)이 붙은 시각은 끝, 시작말(부터·이후·since)이 붙은 시각은 시작이어야 한다 -- "오늘 밤 12시까지" 를 기간 읽기가 00:00~12:00 으로 읽어
+        # 자정이 시작에 맞아 지나갔다(QA 10차). / A clock with an end word must be the end, with a start word the start.
+        if re.match(r"\s*(?:까지|(?<![a-z])(?:until|till|to)(?![a-z]))", after, re.I):
+            at = {at_end}
+        elif re.match(r"\s*(?:부터|이후|이래|(?<![a-z])(?:from|since)(?![a-z]))", after, re.I):
+            at = {at_begin}
+        else:
+            at = {at_begin, at_end}
+        return "" if cands & at else found[0].group(0).strip()
+    first, last = found[0], found[-1]
+    # 두 시각 사이에 날 낱말("어제 18시부터 오늘 9시 사이")이 있으면 끝 시각의 날은 말한 것이라 앞 시각에 기대어 고르지 않는다. / A day word between the clocks names the day.
+    day_between = re.search(r"오늘|어제|그제|그저께|내일|익일|다음\s*날|[월화수목금토일]요일|\d{1,2}\s*일(?!\s*(?:간|동안))", text[first.end():last.start()])
+    literal = not first.group(1) and bool(first.group(2)) and int(first.group(2)) >= 13
+    for start in _clock_candidates(first, None):
+        if start != at_begin:
+            continue
+        if at_end in _clock_candidates(last, None if day_between else start[0], literal):
+            return ""
+    firsts = _clock_candidates(first, None)
+    return (last if at_begin in firsts else first).group(0).strip()
+
+
 def _span_mismatch(text: str, span, now_ms: int) -> str:
     """말한 때와 기간 읽기가 읽은 창이 어긋나면 그 말을 돌려준다(거절 사유). 기간 읽기(main)는 요일·날 낱말로 끝나는 범위에서 끝을 버리고, "작년 10월" 을
     올해로, "어제 이후" 를 그 하루로 읽는다 -- 그 창을 "요청한 기간" 이라 적어 내면 조용히 틀린 수다(QA 5~7차). 네 가지 검사: (1) 시작만 말했는데(부터·이래·이후·from,
@@ -307,9 +434,24 @@ def _span_mismatch(text: str, span, now_ms: int) -> str:
     period", that is a quietly wrong count (QA passes 5-7). Four checks: a start alone whose read end is not now; an end word with a
     window of exactly one day; a window shorter than the length said; last year said but this year read."""
     begin, end = span[0], span[1]
+    clock_bad = _clock_mismatch(text, begin, end)
+    if clock_bad:
+        return clock_bad
+    clocks = len([m for m in _CLOCK.finditer(text) if m.group(0).strip()])
+    if end > now_ms + 60000:                  # 여유는 1분: "오늘 14시까지"(지금 13:00)의 한 시간도 아직 오지 않았다(QA 12차) / one minute of slack only
+        # "오늘 24시까지": 기간 읽기가 내일 0시까지의 창을 돌려주는데 그 열한 시간은 아직 오지 않았다 -- 빈 칸을 0 으로 읽게 두지 않는다(QA 11차). / A future end: refused.
+        fut = re.search(r"\S+\s*까지|\S+\s*사이|(?<![a-z])(?:until|till|to)\s+\S+", text, re.I)
+        return fut.group(0).strip() if fut else "아직 오지 않은 끝"
+    # 요일을 둘 말했는데("토요일 0시부터 일요일 24시까지") 읽은 창이 하루("토요일" 만, 기간 읽기는 첫 요일 하루를 읽는다)면 그 창이 아니다(QA 10차 2번).
+    # Two weekdays said but the window read covers one calendar day (the reader takes the first weekday only): refused.
+    weekdays = set(re.findall(r"[월화수목금토일]요일", text))
+    if len(weekdays) >= 2:
+        days_covered = (_day_start(end - 1) - _day_start(begin)) // DAY_MS + 1
+        if days_covered < len(weekdays):
+            return "·".join(sorted(weekdays, key=text.find))
     said_start = re.search(r"([가-힣A-Za-z0-9./:-]+)\s*(?:부터|이래로|이래|이후로|이후)|(?<![a-z])from\s+(\S+)", text, re.I)
     said_end = re.search(r"(\S+)\s*까지|~\s*(\S+)|(?<![a-z])(?:until|till|to)\s+(\S+)|(\S+)\s*사이", text, re.I)
-    said_len = re.search(r"(?:지난|최근|까지|부터)\s*(\d+)\s*(일|주|개월|달|시간)(?!\s*(?:까지|부터|에|의|~|-))|(\d+)\s*(일|주|개월|달|시간)\s*(?:간|동안)", text)
+    said_len = re.search(r"(?:지난|최근|까지|부터|이후로|이후|이래로|이래)\s*(\d+|한)\s*(일|주일|주|개월|달|시간|분)(?!\s*(?:까지|부터|에|의|~|-))|(\d+|한)\s*(일|주일|주|개월|달|시간|분)\s*(?:간|동안)", text)
     clocked = bool(re.search(r"\d{1,2}\s*시(?!간)|자정|정오|\d{1,2}:\d{2}", text))
     # (0) 말한 날짜·달·해가 읽은 창의 경계(시작, 끝 직전)에 없으면 그 창이 아니다: "지난달 20일" 을 9월 전체로, "2025년 10월" 을 올해 10월로, "1월부터 6월까지" 를
     #     1월로, "10월 20일과 21일" 을 20일 하루로 읽었다(QA 8차 B-1~B-5). / Every day, month and year said must sit on a boundary of the window read.
@@ -343,16 +485,16 @@ def _span_mismatch(text: str, span, now_ms: int) -> str:
     # 시각 한 점("어제 오후 6시 vMotion 횟수"): 기간 읽기는 그때부터 지금까지로 읽는다 -- 묻지 않은 창(QA 8차 B-6). / A clock alone reads as "since then": refused.
     if re.search(r"\d{1,2}\s*시(?!간)|자정|정오|\d{1,2}:\d{2}", text) and not re.search(r"부터|이후|이래|까지|사이|~|-|(?<![a-z])(?:from|since|to|until|till|between)(?![a-z])", text, re.I):
         return re.search(r"(?:오전|오후|아침|저녁|밤|새벽)?\s*\d{1,2}\s*시(?!간)|자정|정오|\d{1,2}:\d{2}", text).group(0).strip()
-    if said_start and not said_end and not said_len and end < now_ms - HOUR_MS:
-        return said_start.group(0).strip()
+    if said_start and not said_end and not said_len and clocks < 2 and end < now_ms - HOUR_MS:
+        return said_start.group(0).strip()      # 시각 둘이 대조를 지났으면("어제 14시부터 16시") 끝말이 없어도 그 창이다(QA 11차) / two clocks already matched
     if said_end and end - begin == DAY_MS and begin == _day_start(begin):
         endw = next(g for g in said_end.groups() if g)
         # 끝말이 시각(0시·24시·자정·00:00)이면 자정~자정 하루는 말한 그대로다(QA 8차 A-1). / A clock end word makes the one-day window what was said.
         if not re.fullmatch(r"(?:지금|현재|오늘|today|now)\W*", endw) and not re.search(r"\d+\s*시|자정|정오|\d{1,2}:\d{2}", endw) or end <= now_ms - HOUR_MS and not re.search(r"\d+\s*시|자정|정오|\d{1,2}:\d{2}", endw):
             return f"{said_start.group(0).strip() + ' ' if said_start else ''}{said_end.group(0).strip()}"
     if said_len:
-        n = int(said_len.group(1) or said_len.group(3))
-        unit = {"일": DAY_MS, "주": 7 * DAY_MS, "개월": 30 * DAY_MS, "달": 30 * DAY_MS, "시간": HOUR_MS}[said_len.group(2) or said_len.group(4)]
+        n = {"한": 1}.get(said_len.group(1) or said_len.group(3)) or int(said_len.group(1) or said_len.group(3))
+        unit = {"일": DAY_MS, "주일": 7 * DAY_MS, "주": 7 * DAY_MS, "개월": 30 * DAY_MS, "달": 30 * DAY_MS, "시간": HOUR_MS, "분": 60000}[said_len.group(2) or said_len.group(4)]
         # 짧아도 길어도 그 길이가 아니다: "10월 20일 0시부터 48시간" 을 기간 읽기가 지금까지(7.5일)로 읽었다(QA 9차 H-1). / Shorter or longer than said: refused.
         if not 0.9 * n * unit <= end - begin <= 1.1 * n * unit + HOUR_MS:
             return said_len.group(0).strip()
@@ -366,13 +508,34 @@ def _span_mismatch(text: str, span, now_ms: int) -> str:
     return ""
 
 
-def period_of(svc, request: str, now_ms: int) -> Tuple[int, int, str]:
+def _without_names(text: str, name: str = "") -> str:
+    """대상 이름(글자가 든 객체 토큰, name 인자, 종류 낱말 앞의 영문 낱말)을 뗀 문장 -- 기간 검사용. "esx08 일별"·"ks-mgmt-cl01 일주일" 의 '08'·'01' 이 뒤의 "일" 과
+    이어져 "08 일" 로 읽혀 기간 거절이 됐다(관리자 QA 3회차 Q820c-2). 숫자만의 토큰(날짜·IP)은 두어 날짜 대조가 그대로 돈다.
+    The sentence without its object names (lettered tokens, the name argument, the word before a kind word) for the period checks: the digits
+    ending "esx08" / "ks-mgmt-cl01" joined the following "일" into a day of the month and refused (admin QA round 3, Q820c-2). Digit-only tokens
+    (dates, IPs) stay so the date checks still run."""
+    rest = text or ""
+    if name:
+        rest = rest.replace(name, " ")
+    for tok in slowdown._object_tokens(rest):
+        rest = rest.replace(tok, " ")
+    before = _name_before_kind(rest)
+    if before:
+        rest = re.sub(r"(?<![A-Za-z0-9_.-])" + re.escape(before) + r"(?![A-Za-z0-9_.-])", " ", rest)
+    return rest
+
+
+def period_of(svc, request: str, now_ms: int, name: str = "") -> Tuple[int, int, str]:
     """(begin, end, 표시 문구). "N일 전부터" 는 여기서, 다른 기간은 _parse_time_range(못 읽은 기간은 query() 가 먼저 거절한다),
     없으면 지난 7일 -- 랩에서 24시간 안의 vMotion 은 대개 0 이라 하루는 너무 짧고, 추이 기본(TREND_DEFAULT_DAYS)과 같다.
     (begin, end, label): "N days ago" here, other periods via _parse_time_range, else the last 7 days -- a day is mostly 0
     in the lab and 7 is the trend default."""
+    # "이틀에 한 번 vMotion 횟수": 빈도는 못 읽은 기간이 아니다 -- 거절하지 않고 기본 기간으로(#1170 Q-9).
+    # How often is no period left unread: the default period, not a refusal (#1170 Q-9).
+    request = timeofday.periods_only(request)
     m = slowdown._AGO.search(request or "")
-    if m:
+    ago = timeofday.ago(request or "", now_ms)
+    if m and (ago is None or ago.rolling):       # "3일 전부터 어제까지" 는 기간 읽기가 읽는다 / read by the period reader
         n, unit = int(m.group(1)), m.group(2)
         begin = now_ms - n * {"일": DAY_MS, "시간": HOUR_MS, "분": 60000}[unit]
         tail = (request or "")[m.end():]
@@ -388,7 +551,8 @@ def period_of(svc, request: str, now_ms: int) -> Tuple[int, int, str]:
             # the slowdown route's #767 O-41 hole). Off the calendar it is an unread onset; answer() refuses in the period-refusal words.
             return None, None, m.group(0)
         return begin, now_ms, f"{n}{unit} 전부터"
-    two = _two_periods(request)
+    plain = _without_names(request, name)
+    two = _two_periods(plain)
     if two:
         return None, None, two
     span = svc._parse_time_range(request, now_ms=now_ms)
@@ -397,22 +561,40 @@ def period_of(svc, request: str, now_ms: int) -> Tuple[int, int, str]:
         # (QA 5차 M-4): "요청한 기간" 이라 적고 좁은 수를 내지 않고 거절한다. "N일 전부터"(_AGO)와 "10월 1일부터" 는 지금까지로 바르게 읽는다.
         # "작년부터", "어제부터", "지난달부터" are read as that one year / day / month; with no end word after 부터 and the read end not now,
         # that is a window nobody asked for (QA 5th pass M-4): refused instead of a narrow sum labelled "요청한 기간".
-        bad = _span_mismatch(request or "", span, now_ms)
+        # "10월 20일부터 어제까지" 의 두 끝은 timeofday.points 가 함께 읽은 것이라 견줄 것이 없다. / Both its ends were read together: nothing to check.
+        bad = "" if timeofday.points(request or "", now_ms) or timeofday.nearest_hours(request or "", now_ms) else _span_mismatch(plain, span, now_ms)
         if bad:
             return None, None, bad
         label = "요청한 기간"
         weekday = re.search(r"[월화수목금토일]요일", request or "")
         if weekday:
             label = "요청한 기간"                                  # "지난주 수요일" 은 그 하루 -- 7일 라벨을 달지 않는다(QA 9차 M-4) / a weekday is that day
-        elif re.search(r"이번\s*주|요번주|금주|this\s+week", request or "", re.I):
-            label = "요청한 기간(이번 주는 최근 7일로 읽음)"     # main 의 기간 읽기 뜻(2026-10-20 사용자 결정) -- 첫 줄에 그렇다고 적는다(QA 7차 M-3) / main's reader: said on line one
-        elif re.search(r"(?<!지)지난\s*주|저번\s*주|(?<!지)지난주|last\s+week", request or "", re.I):
-            label = "요청한 기간(지난 주는 최근 7일로 읽음)"     # 같은 뜻, 같은 표시(QA 8차 B-8) / the same reading, said the same way
+        elif weekspan.kind(plain) == weekspan.THIS:
+            label = "요청한 기간(이번 주는 월요일 0시부터)"        # 어느 주로 읽었는지 첫 줄에(QA 7차 M-3; 달력 주는 관리자 2026-12-22) / which week, on line one
+        elif weekspan.kind(plain) == weekspan.LAST:
+            label = "요청한 기간(지난 주는 월~일)"               # 같은 표시(QA 8차 B-8) / said the same way
         return span[0], span[1], label
-    said = _TIME_SAID.search(request or "")
+    said = _TIME_SAID.search(plain)
     if said:
         return None, None, said.group(0)    # 때를 말했는데 못 읽었다: 기본 7일이 아니라 거절 / a time said but not read: refuse, no default
     return now_ms - DEFAULT_DAYS * DAY_MS, now_ms, f"지난 {DEFAULT_DAYS}일(기본)"
+
+
+AM_NOTE = " (오전·오후 없이 말한 시각은 오전으로 읽음 — 오후면 \"오후 2시\" 처럼)"
+
+
+def _bare_morning(text: str, begin: Optional[int], end: Optional[int]) -> bool:
+    """말한 시각이 모두 오전·오후·24시 표기 없는 1~11시이고 읽은 창의 시작·끝에서 오전으로 쓰였는가("어제 2시부터 4시까지"). 13 이상의 시각이나 때 낱말·HH:MM 이
+    하나라도 있으면("9시부터 18시까지", "18시부터 9시까지") 말한 이가 이미 가렸다(#875 리뷰 P3).
+    Every clock said is a bare 1-11 o'clock (no 오전/오후, no 24-hour figure) and was read as the morning at the window's edge."""
+    if begin is None or end is None:
+        return False
+    found = [m for m in _CLOCK.finditer(text or "") if m.group(0).strip()]
+    if not found or any(m.group(1) or not m.group(2) or not 1 <= int(m.group(2)) <= 11 for m in found):
+        return False
+    edges = {_dt.datetime.fromtimestamp(x / 1000.0, KST).hour for x in (begin, end)}
+    # Every one, not any: "어제 10시부터 2시까지" is read 10:00~14:00 -- the 2 went to the afternoon, so "read as the morning" would be false (#889 P2).
+    return all(int(m.group(2)) in edges for m in found)
 
 
 # answer() 의 되묻기가 쓰는 이름: 1회차의 사전 검사(_KNOWN_ASCII)는 허용 목록으로 들어갔다. / The ask-back's name; round 1's vocabulary check is now the allow list.
@@ -493,6 +675,69 @@ def _fold(pts: List[Tuple[int, float]], begin: int, width_days: int) -> Dict[int
     return acc
 
 
+# 아직 오지 않은 기간("vMotion 다음 주 추이") -- 기간 읽기가 그 말을 모르는 채 기본 7일(지난 7일)을 답했다(#875 리뷰 P3). 예측하지 않고 거절한다.
+# "다음 날" 은 시각 대조가 쓰는 말이라 넣지 않는다. 뒤에 한글이 오면 받지 않는 것은 "다음 해결"·"다음 주요" 를 거르기 위한 것인데 조사도 한글이라
+# "다음 주에/의 vMotion 몇 번" 이 빠져 지난 7일(기본)로 답했다(#889 사후 확인 P2, 12-02). 조사를 닫힌 목록으로 받았더니 "다음 주쯤"·"다음 주부터는"·"다음 주에만" 이
+# 또 빠졌다(#898 QA P2-2) -- 그래서 조사 대신 **이어지면 다른 낱말이 되는 꼬리**(주요·주의회·달력·해결·해당·해제·주기·주차)만 막는다. "다음 주말" 은 막지 않는다(그것도 아직 오지 않은 때).
+# 지난 기간을 말한 뒤 꼬리에 "다음 주에 보고/정리/확인/요약" 이 붙은 문장("지난 7일 vMotion 횟수 다음 주에 보고")은 미래를 묻는 것이 아니다(#898 QA P2-1, main 은 답했다):
+# 때 낱말 뒤 조사 다음에 일하는 동사가 바로 오고 **문장에 지난 기간 말이 있을 때만** 미래로 보지 않는다 -- 지난 기간 없는 "vMotion 횟수 다음 주 확인" 은
+# "다음 주 것을 확인" 이라 거절이다(#898 QA 2회차 P2-N1: 동사만 보고 기본 7일로 답했다). 붙여 쓴 "다음주·다음달" 은 `\s*` 가 받는다(QA 2회차 P3).
+# A period that has not come yet ("vMotion 다음 주 추이") was answered with the default last 7 days (#875 review P3): refused, no forecast.
+# "다음 날" (the next day in a clock range) is not one. The no-Hangul-after guard kept "다음 해결"/"다음 주요" out but also particles (#889 check P2); a
+# closed particle list then missed "다음 주쯤"/"다음 주부터는" (#898 QA P2-2), so only the tails that make another word are blocked ("다음 해줘" too, QA round 2).
+# A work verb right after ("… 다음 주에 보고" = report it next week) is not a future period only when the sentence names a past period (#898 QA P2-1, round 2 P2-N1).
+# "요" 는 띄어 쓴 "다음 주요" 뒤에 낱말(한글이든 영문이든 -- "다음 주요 host")이 이어지면 다른 낱말이고, 붙여 쓴 "다음주요" 만 "다음 주 + 요" 다(#898 QA 3회차 P3-N4,
+# #899 QA P3-3 안 (a)): 붙여 쓴 꼴은 뒤에 한글 낱말이 올 때만 꼬리("다음주요 이슈"), "다음주요 vMotion 횟수"·문장 끝 "다음주요" 는 미래다.
+# A spaced "다음 주요" followed by any word (Hangul or Latin, "다음 주요 host") is another word; only the solid "다음주요" is "다음 주" + polite 요 (#898 QA round 3
+# P3-N4, #899 QA P3-3 option a): the solid form is a tail only before a Hangul word.
+_TAIL_WORDS = r"의회|력|결|당|제|기|차|줘|서|야|봐"
+_FUTURE_TAIL = r"요(?=\s*[가-힣])|" + _TAIL_WORDS            # 붙여 쓴 꼴의 꼬리 / tails after the solid form
+
+
+def _next_unit(units: str) -> str:
+    """"다음 주·달·…" 꼴(그룹 없이) -- 띄어 쓴 꼴과 붙여 쓴 꼴의 꼬리가 다르다. 띄어 쓴 꼴의 "요" 뒤는 글자·숫자일 때만 낱말이다 -- 문장부호(`\\S`)까지 받았더니
+    "vMotion 횟수 다음 주요?"·"… 다음 주요." 가 "주요 + 낱말" 로 읽혀 기본 7일로 답했다(#903 QA P2).
+    The "다음 <unit>" shape; the spaced and solid forms take different tails. After a spaced "요" only a letter or digit is a word: `\\S` also took
+    punctuation, so "다음 주요?" / "다음 주요." answered the default 7 days (#903 QA P2)."""
+    return (r"(?:다음\s+(?:" + units + r")(?!요(?=\s*[가-힣A-Za-z0-9])|" + _TAIL_WORDS + r")|다음(?:" + units + r")(?!" + _FUTURE_TAIL + r"))")
+
+
+_FUTURE = re.compile(r"(" + _next_unit(r"주|달|분기|해") + r")|내일|모레|앞으로|향후|"
+                     r"(?<![a-z])(?:next\s+(?:week|month|quarter|year)|tomorrow)(?![a-z])", re.I)
+_WORK_AFTER = re.compile(r"[가-힣]*\s*(?:보고|정리|확인|요약|공유|제출)")
+# 지난 기간 말: 기간 읽기가 지난 창으로 읽는 꼴만(지난·최근·과거·저번·이번·오늘·어제·그제·작년·N일 전·날짜·last/past/yesterday). / Words that name a past period.
+_PAST_SAID = re.compile(r"지난|최근|과거|저번|이번|오늘|어제|그제|그저께|작년|전년|\d+\s*(?:일|주|개월|달|년)\s*전|\d{4}-\d{1,2}-\d{1,2}|\d{1,2}/\d{1,2}|\d{1,2}\s*월\s*\d{1,2}\s*일|"
+                        r"(?<![a-z])(?:last|past|yesterday|today)(?![a-z])", re.I)
+
+
+# 지난 때를 기준으로 한 "그 다음 주"("10월 20일 다음 주에", "지난주 다음 주에", "작년 다음 해에"): 아직 오지 않은 때가 아니라 기준이 있는 때인데 기간 읽기가 읽지 못한다 --
+# "아직 오지 않은 기간" 은 틀린 이유라(#898 QA 1회차 P3-1·3회차) 못 읽은 때의 말("… 형식으로 바꿔")로 거절한다. 바로 뒤에 일하는 동사가 오면("지난주 다음 주에 보고") 할 일이라 여기서 보지 않는다.
+# "The week after <a past point>" is a past-anchored period the reader cannot read, not a future one (#898 QA P3-1): refused in the unread-period words.
+# A work verb right after it ("report it next week") makes it a to-do, left to _future_said.
+# 기준은 `_PAST_SAID` 와 짝: 띄어 쓴 "지난 주"·"저번 주"·"전년"·"last week" 도(#899 QA P3-1), 단위 뒤 꼬리는 `_FUTURE` 와 같다 -- "지난주 다음 주요 클러스터"·"10/20 다음 주차" 는
+# 기준 있는 때가 아니라 main 그대로(#899 QA P3-2). / Anchors paired with `_PAST_SAID` (#899 QA P3-1); the unit takes the same tails as `_FUTURE` (#899 QA P3-2).
+_RELATIVE_NEXT = re.compile(r"((?:(?:지난|저번)\s*(?:주|달)|작년|전년|어제|그제|그저께|\d{1,2}\s*월\s*\d{1,2}\s*일|\d{1,2}/\d{1,2}|\d{4}-\d{1,2}-\d{1,2}|"
+                            r"(?<![a-z])last\s+(?:week|month|year))\s*(?:의\s*)?" + _next_unit(r"주|달|분기|해|날") + r")"
+                            r"(?![가-힣]*\s*(?:보고|정리|확인|요약|공유|제출))", re.I)
+
+
+def _relative_next(plain: str) -> Optional[str]:
+    """지난 때 기준의 "다음 주·달·해·날" 구절(인용용) / The "next … after a past point" phrase to quote."""
+    m = _RELATIVE_NEXT.search(plain or "")
+    return m.group(1).strip() if m else None
+
+
+def _future_said(plain: str) -> Optional[str]:
+    """아직 오지 않은 때 낱말(인용용, 조사 뺀 것) -- 지난 기간을 말한 문장에서 바로 뒤에 일하는 동사가 오는 것은 때가 아니라 할 일이다.
+    The future word to quote (particle dropped); with a past period in the sentence, one followed by a work verb is a to-do, not the period."""
+    m = _FUTURE.search(plain or "")
+    if not m:
+        return None
+    if _WORK_AFTER.match(plain, m.end()) and _PAST_SAID.search(plain[:m.start()] + " " + plain[m.end():]):
+        return None
+    return (m.group(1) or m.group(0)).strip()
+
+
 async def answer(svc, request: str, name: str, budget: Optional[int]) -> Dict[str, Any]:
     cap = budget or svc.config.max_response_chars
     now = int(time.time() * 1000)
@@ -502,7 +747,18 @@ async def answer(svc, request: str, name: str, budget: Optional[int]) -> Dict[st
         said = slowdown._YEARS_AGO.search(request).group(0)
         return svc._cannot_answer(f"onset {said!r} is not read; refusing to fall back to a default period.",
                                   f"'{said}' 부분을 3일 전부터, 지난 30일, 9월 21일부터 같은 형식으로 바꿔 다시 물어봐 주세요.")
-    begin, end, period_label = period_of(svc, request, now)
+    plain = _without_names(request, name)
+    rel = _relative_next(plain)
+    if rel:
+        return svc._cannot_answer(f"period {rel!r} is anchored to a past point and is not read; refusing to fall back to a default period.",
+                                  f"'{rel}' 부분을 3일 전부터, 지난 30일, 9월 21일부터 같은 형식으로 바꿔 다시 물어봐 주세요.")
+    said = _future_said(plain)
+    if said:
+        return svc._cannot_answer(f"period {said!r} has not come yet; vMotion counts are not forecast.",
+                                  f"'{said}' {eun(said)} 아직 오지 않은 기간이라 vMotion 횟수가 없습니다(예측하지 않습니다). "
+                                  "지난 7일·어제·지난주 같은 지난 기간으로 물어봐 주세요.")
+    begin, end, period_label = period_of(svc, request, now, name)
+    am_note = AM_NOTE if _bare_morning(_without_names(request, name), begin, end) else ""
     if begin is None:
         # 긴 숫자는 통째로 되풀이하지 않는다(#699): 11자리 넘는 수는 앞 네 자리만. / Long digit runs are not echoed whole (#699).
         said = re.sub(r"\d{11,}", lambda m: m.group(0)[:4] + "…", period_label)
@@ -520,7 +776,7 @@ async def answer(svc, request: str, name: str, budget: Optional[int]) -> Dict[st
                                         f"(예: \"ks-mgmt-cl01 vMotion 몇 번 했어?\"). 전체를 보려면 \"vMotion 추이\" 라고만 물으세요."),
                     "note": "Reply with `suggested_reply` only; the next sentence is a NEW tool call.",
                     "used": {"source": "follow-up", "unread_name": unread}}
-        return await _all_clusters(svc, request, begin, end, period_label, cap)
+        return await _all_clusters(svc, request, begin, end, period_label, cap, am_note)
     # 되묻기 후보는 vMotion 수가 있는 종류(클러스터·호스트)만(#638 namepick). / Ask-back candidates: the kinds with the counts.
     picked = await svc._perf_resource(target, request, named_only=True, answerable=KINDS, cap=cap)
     if picked.get("error"):
@@ -568,7 +824,7 @@ async def answer(svc, request: str, name: str, budget: Optional[int]) -> Dict[st
         # 첫 줄에는 수만 -- "0회(이 기간에 vMotion 없음)(그중 DRS 0회(이 기간에 …))" 는 읽기 어려웠다(158 11-27). / Line one takes the bare count.
         drs = f"(그중 DRS {_n(totals[N_DRS])}회)" if totals[N_DRS] is not None else "(그중 DRS 확인 못 함)"
     head = (f"{lead}{picked['name']} vMotion {count_text(totals.get(N_VMOTION), points, expected)}{drs} -- {period_label} "
-            f"{_span(begin, end)} KST, {src}.{_gap(points, begin, end, hourly)}")
+            f"{_span(begin, end)} KST{am_note}, {src}.{_gap(points, begin, end, hourly)}")
     rows = [f"| {label} | {count_text(totals[k], points if k == N_VMOTION else None, expected, _WHAT[k])} | {k} |" for k, label in keys]
     if kind == HOST:
         rows.append(f"| DRS vMotion | 호스트에는 없는 지표(cluster only) | {N_DRS} |")
@@ -621,7 +877,7 @@ def _daily_table(series: Dict[str, List[Tuple[int, float]]], keys, begin: int, e
     return head + "\n" + "\n".join(lines)
 
 
-async def _all_clusters(svc, request: str, begin: int, end: int, period_label: str, cap: int) -> Dict[str, Any]:
+async def _all_clusters(svc, request: str, begin: int, end: int, period_label: str, cap: int, am_note: str = "") -> Dict[str, Any]:
     """대상 없는 "vMotion 추이"·"vMotion 몇 번 일어났어?": 클러스터마다 한 줄(overall.py 가 CPU·메모리 추이에 하는 것과 같은 꼴).
     No target: one row per cluster, as overall.py does for the CPU/memory trend."""
     from . import scope
@@ -679,7 +935,7 @@ async def _all_clusters(svc, request: str, begin: int, end: int, period_label: s
     if _DRS_SAID.search(request or ""):
         drs_read = [t[N_DRS] for t in data.values() if t.get(N_DRS) is not None]
         drs = f"(그중 DRS {_n(sum(drs_read))}회{'' if len(drs_read) == len(data) else ' 이상, 일부 확인 못 함'})" if drs_read else "(그중 DRS 확인 못 함)"
-    head = (f"{scope_txt} vMotion 합계 {total_txt}{drs} -- {period_label} {_span(begin, end)} KST, "
+    head = (f"{scope_txt} vMotion 합계 {total_txt}{drs} -- {period_label} {_span(begin, end)} KST{am_note}, "
             f"출처 Operations {N_VMOTION} {unit} 합계 {points}점(화면 값과 미대조, unverified).{gap_txt}")
     table_head = "| 클러스터(Cluster) | " + " | ".join(label for _, label in keys) + " |\n|---|" + "---|" * len(keys) + "\n"
     tail = "횟수는 Operations 가 5분마다 센 값을 더한 것입니다. 한 클러스터의 날짜별 추이는 이름을 붙여 물으세요(예: 첫 칩)."

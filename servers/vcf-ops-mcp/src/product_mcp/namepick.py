@@ -100,6 +100,12 @@ def gwa(word: str) -> str:
     return ("과" if batchim else "와") if ok else "과(와)"
 
 
+def eun(word: str) -> str:
+    """보조사 "은"/"는" -- vmotion 의 미래 기간 거절 문구("'다음 주' 은(는)", #898 QA P3)에 쓴다. / The topic particle "은"/"는"."""
+    ok, batchim, _ = _final(word)
+    return ("은" if batchim else "는") if ok else "은(는)"
+
+
 def _key(row: Dict[str, Any]) -> Tuple[str, str]:
     return (str(row.get("name") or "").lower(), str(row.get("kind") or ""))
 

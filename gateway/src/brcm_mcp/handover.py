@@ -27,6 +27,7 @@ which has no paging, says so.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import copy
 import json
@@ -34,15 +35,16 @@ import os
 import logging
 import re
 import time
-from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set, Tuple
 
 from .backends import (logs_kb_patterns, logs_object_name, logs_searched_phrases, ops_alert_topics, ops_capacity_words,
                        ops_detail_topics, vcenter_asks_space_users)
 from . import backends, charts, colourkind, incident, infra, infraline, infratypo, issues, ledger, logdiskother, logsdocs, starter, statefine
-from . import vccolour, vkspresence
+from . import avisehost, future, language, notgreen, opsown, restaside, vccolour, vkspresence, vmlb, vmotionsum
 from . import fleet as fleet_mod
 from . import targets as targets_mod
 from .vmtopo import complete as complete_vm_topology, is_vm_topology, segments_of, wire_len
+from . import askback, halfanswer, helpask, issuesfirst, readonlyask, rowpick
 
 log = logging.getLogger("brcm_mcp.handover")
 
@@ -66,6 +68,30 @@ _where_offered = contextvars.ContextVar("brcm_handover_where_offered", default=(
 # for Logs 에서 로그 보여줘" and the gateway sent it to ops_query.
 _NOT_MOUNTED = ("for logs", "for networks", "log insight", "loginsight",
                 "로그 인사이트", "operations for log", "operations for network")
+
+# Avi's members' VM column (#1092) and Avi's engine hosts (avisehost.py, #959 A-04) ask vCenter a question of the gateway's
+# own, in follow_call's inner box. Its writes stay out of the user's memory only for the groups vCenter reads from the
+# ledger, so both are added only where vCenter reads every group of its memory from it (ledger.follow_reads_vcenter) --
+# not the groups the lookups were measured to write. That measurement (#1092 QA r5/r6, #1101 before QA r1) counted only
+# the fields a lookup set to a value, and both lookups end in remember_fleet, which also empties rest_page/no_more_hint
+# (rest) and kb_page/last_was_kb (doc): with doc or rest kept in vCenter's own slot, the page the user saw before Avi's
+# answer was gone at "다음 페이지" (#1101 QA r1 P2-1). test_avi_se_host and test_avi_members_vm measure the writes as a
+# diff from a full seed and check them against this gate.
+
+
+def _vcenter_reads_ledger(turn: "Turn") -> bool:
+    """Whether a lookup of the gateway's own may be asked of vCenter in this call: vCenter reads every group of its memory
+    from the ledger (the setting), and this Turn was not made while the ledger's file rested. The setting alone is not
+    enough: a Turn made in the rest (Turn.unread) is read by no group until the file is read again (A's #1104), so in that
+    minute vCenter answers from its own slot and the lookup's remember_fleet emptied the list the user saw -- "VM 목록 ->
+    Avi 점검 -> 다음 페이지" was "없습니다" (A's review on #1101, P2). One test for every question of the gateway's own to
+    vCenter -- Avi's members' VM column, Avi's engine hosts, the vMotion summary's two (vmotionsum.run's `vcenter_ok`) --
+    so they cannot drift (#1104 QA r1: the VM column's was left on the setting alone while the vMotion summary's had the
+    Turn). Every merged answer's call (Handover._caller's required `vcenter_ok`) takes it too, or is a named exemption
+    whose answer stands on vCenter's part -- the cause analysis, the vCenter's colour, the main issues, the VM's load
+    balancer, the infrastructure overview (G-1 of #1104 QA r2 and A's review on #1113;
+    test_turn_reread_779.TestEveryHiddenVcenterQuestionHasOneGate holds both lists)."""
+    return ledger.follow_reads_vcenter() and turn.unread is None
 
 # Only a bare continuation counts: "계속 발생하는 알람 보여줘" carries "계속" and
 # is a new question. The products' own word lists are broader because each
@@ -165,6 +191,9 @@ _LIST_NOUNS = (
     ("datastore", re.compile(r"데이터스토어|(?<![a-z])datastores?(?![a-z])", re.I), ("vcenter", "ops")),
     ("cluster", re.compile(r"클러스터|(?<![a-z])clusters?(?![a-z])", re.I), ("vcenter", "ops")),
     ("list", re.compile(r"목록|리스트|결과|표|항목|(?<![a-z])lists?(?![a-z])", re.I), ("vcenter", "ops", "logs", "nsx")),
+    # Avi's pool members ("멤버 나머지 보여줘" after "big-pool 풀 멤버 상태"): Avi's own continuation is the gateway's
+    # (avi_members_rest below) -- the noun is taken only after a members answer that offered more.
+    ("member", re.compile(r"멤버|서버|백엔드|(?<![a-z])(?:members?|servers?|backends?)(?![a-z])", re.I), ("avi",)),
 )
 # The noun first, at most one more list noun after it ("알림 목록 나머지"), one particle, then the continuation.
 _NOUN_LEAD = (re.compile(r"^\s*([A-Za-z가-힣]+)\s+(\S.*)$", re.S),
@@ -200,14 +229,110 @@ def offers_more(payload: Any) -> bool:
     return bool(m) and int(m.group(2) or m.group(1)) < int(m.group(3))
 
 
+# "나머지 다 보여줘", "남은 거 전부 보여줘": the continuation with "all" in it (#852 G-71). No product pages on it and the
+# gateway did not take it for a continuation, so a redirect pointing back at the tool went out and the model called
+# again. Asked as the bare continuation: the products answer one page within the cap either way, and say what is left.
+# "전부 다"·"모두 다" said twice and a polite "요" end (review R928 P3-1: "나머지 전부 다 보여줘" still went out twice).
+_REST_ALL = re.compile(r"^\s*(?:나머지|남은\s*(?:거|것|건)?)\s*(?:것|거)?\s*(?:도|은|는)?\s*"
+                       r"(?:(?:전부|모두)\s*다|다|전부|모두|전체|싹\s*다)\s*"
+                       r"(?:보여\s*줘요?|보여\s*주세요|보여\s*줄래요?|보여요?|알려\s*줘요?|알려\s*주세요|줘요?|주세요)?\s*[.?!~]*\s*$"
+                       r"|^\s*(?:show\s+(?:me\s+)?)?(?:all\s+the\s+rest|the\s+rest\s+all|everything\s+else|all\s+remaining)"
+                       r"\s*[.?!]*\s*$",
+                       re.I)
+
+
+# The same continuation with a particle, "좀" or an asking end on it: "나머지만 보여줘", "그 나머지 보여줘", "나머지 좀 보여줄래?".
+# _PAGING above does not take these, vCenter's own rule does (any sentence with "나머지" in it), so they stayed with the tool
+# they were asked of: "VM 목록 -> an NSX document -> 나머지만 보여줘" of vcenter_query went on with the VM list of two answers
+# back, and "나머지 보여줘" there with the document (QA of #1156). Asked as the bare one, every wording goes to the product that
+# answered last. The whole sentence only: a noun before or after it ("VM 나머지만 보여줘", "나머지 VM 보여줘") names its list and
+# is read as before, and so does "다음 페이지", which goes on with the list seen last in the tool asked.
+_REST_ASK = r"(?:줘(?:요|봐요?)?|주세요|주라|줄래요?|주실래요?|주시겠어요?|(?:줄|주실)\s*수\s*있(?:어요?|나요|을까요?|습니까))"
+_REST_SAID = re.compile(r"^\s*(?:그\s*)?나머지\s*(?:것|거)?\s*(?:들)?\s*(?:만|을|를|도|은|는)?\s*(?:좀|마저)?\s*"
+                        r"(?:(?:보여|알려)\s*" + _REST_ASK + r"|보여요?|볼래요?|볼게요?|" + _REST_ASK + r"|부탁(?:해요?|드려요|합니다)?)?"
+                        r"\s*[.?!~]*\s*$")
+
+
+def _rest_tail(text: str) -> bool:
+    return asks_for_rest(text) or bool(_REST_ALL.match(text or ""))
+
+
+# A document by its number ahead of a bare continuation: "KB 440685 나머지만 보여줘", "p.529 나머지 보여줘", the chip's
+# "VCF 9.1 문서 p.529 나머지 보여줘". The whole sentence: the number at its head, and what is left a continuation the
+# gateway knows bare (_rest_tail) -- "나머지만" read as "나머지" (the admin's call on #1091, (나) for the document number
+# only; test_cover_discarded G61-5r and G61-5s).
+# The page: whatever names the document ahead of "p.N" (the chip's "VCF 9.1 문서 p.529", another manual's "Lenovo SR650 V4
+# 이벤트 코드 p.52", or nothing) -- read against the page vCenter showed last, not against a list of document names (#1103
+# QA r2 P3-B: "vcf x 문서" only, and the other manuals' chips stopped).
+_DOC_LEAD = re.compile(r"^\s*(?:kb\s*[-#]?\s*\d{4,8}|(?P<doc>[^\n]{0,120}?)(?<![a-z0-9])p\s*\.?\s*(?P<page>\d{1,5}))(?:\s*의)?\s+",
+                       re.I)
+# The page of a document answer's head as the gateway kept it (Turn.last_ref, "VCF 9.1 문서 p.529 · VCF Operations").
+_REF_PAGE = re.compile(r"^(?P<doc>.*?)\bp\.(?P<page>\d{1,5})\b")
+_ONLY = re.compile(r"^(\s*(?:나머지|남은\s*(?:거|것)?))\s*만(?=\s|$)")
+# A polite end on the continuation ("나머지 보여줘요"): the chip's sentence as the user may type it (#1103 QA r2 P3-B).
+_POLITE_END = re.compile(r"요(?=\s*[.?!~]*\s*$)")
+
+
+def _same_document(said: str, seen: str) -> bool:
+    """Whether the document named ahead of "p.N" is the one vCenter showed: the same words, spaces and case aside, a version
+    said shorter standing for the one shown ("VCF 9 문서" for "VCF 9.1 문서" -- not "VCF 9.0 문서")."""
+    said, seen = (re.sub(r"\s+", "", x.lower()) for x in (said, seen))
+    if not said or said == seen:
+        return True
+    shape = re.sub(r"\d+(?:\\\.\d+)*", lambda m: m.group(0) + r"(?:\.\d+)*", re.escape(said))
+    return bool(re.fullmatch(shape, seen))
+
+
+def doc_number_rest(request: str, reading: str = "") -> bool:
+    """Whether the sentence is a document's number and a bare continuation, nothing else (see _DOC_LEAD), that vCenter is
+    the one to answer. A KB number names one article whichever product holds it. A page number does not: each product's
+    bundle numbers its own copy of the manual -- NSX's p.2773 is "Deploy an NSX Edge Cluster …", vCenter's "Set the
+    Standby NSX Global Manager"; NSX's p.8786 "Port Groups", vCenter's "Sample Code for Storage" (#1103 QA r1 P2-1:
+    handed on always, "p.2773 나머지 보여줘" after NSX's page opened vCenter's other page). So "p.N" is vCenter's only
+    when the page vCenter showed last (`reading`, Turn.last_ref -- "" once another product answered) is that page of that
+    document."""
+    m = _DOC_LEAD.match(request or "")
+    tail = _ONLY.sub(r"\1", request[m.end():]) if m else ""
+    # The sentence as said first, the polite end taken off only where that does not read: "보여주세요" is a shape the bare
+    # forms know, and taking its "요" leaves "보여주세", which they do not (#1103 QA r3 R3-1).
+    if not (m and (_rest_tail(tail) or _rest_tail(_POLITE_END.sub("", tail)))):
+        return False
+    if m.group("page") is None:
+        return True                                   # a KB number
+    seen = _REF_PAGE.match(reading or "")
+    if not seen or int(seen.group("page")) != int(m.group("page")):
+        return False
+    return _same_document(m.group("doc") or "", seen.group("doc"))
+
+
+def continuation_shaped(request: str) -> bool:
+    """Whether the sentence is a continuation in any shape the gateway knows: bare ("나머지 보여줘"), with "all" ("나머지 다
+    보여줘"), or after one or two words ("호스트 나머지 보여줘", "알람 목록 나머지") whatever list they name. Only for
+    back_to_the_caller: whether a redirect that points back at the tool called is the end of a continuation (#852 G-71 --
+    the noun forms outside the last list kept that redirect, and the model's second call was the one cut, two calls)."""
+    return _rest_tail(request or "") or names_its_list(request)
+
+
+def names_its_list(request: str) -> bool:
+    """A continuation said after one or two words -- "세그먼트 나머지 보여줘", "알람 목록 나머지" -- in the shapes
+    continuation_shaped knows (the bare one and "나머지 다 보여줘" are not it)."""
+    request = request or ""
+    if _rest_tail(request):
+        return False
+    return any(m is not None and _rest_tail(m.group(2)) for m in (lead.match(request) for lead in _NOUN_LEAD))
+
+
 def bare_continuation(request: str, product: str, listed: Optional[str] = None, ops_alerts: bool = False) -> str:
     """The bare continuation in "<list noun> 나머지 보여줘" when the noun names the list `listed` (the last question that
-    was not a continuation) asked for of `product`; else "". `ops_alerts`: Operations' last alert answer promised more."""
+    was not a continuation) asked for of `product`, and for "나머지 다 보여줘" and "나머지만 보여줘" (_REST_ALL, _REST_SAID)
+    always; else "". `ops_alerts`: Operations' last alert answer promised more."""
     if asks_for_rest(request):
         return ""
+    if _REST_ALL.match(request or "") or _REST_SAID.match(request or ""):
+        return "나머지 보여줘"
     for lead in _NOUN_LEAD:
         m = lead.match(request or "")
-        if not m or not asks_for_rest(m.group(2)):
+        if not m or not _rest_tail(m.group(2)):
             continue
         words = m.group(1).split()
         words[-1] = _NOUN_PARTICLE.sub("", words[-1])
@@ -216,7 +341,7 @@ def bare_continuation(request: str, product: str, listed: Optional[str] = None, 
             # Operations not "continue" at all, so "VM next" without its noun came back as no_match (review R760r3-1). A tail
             # with a number ("다음 10줄 보여줘", "나머지 15개") says how much, and goes as said.
             tail = m.group(2).strip()
-            return tail if re.search(r"\d", tail) else "나머지 보여줘"
+            return tail if re.search(r"\d", tail) and asks_for_rest(tail) else "나머지 보여줘"
         return ""
     return ""
 
@@ -913,13 +1038,41 @@ NEXT_TURN = ("Next question, even \"나머지 보여줘\": a NEW tool call -- ne
              "result or reuse this KB.")
 
 
-def steer_next_turn(payload: Optional[Dict[str, Any]]) -> bool:
-    """Add NEXT_TURN to a document answer's note; True when the payload changed."""
-    if not isinstance(payload, dict) or payload.get("source") != "kb" or NEXT_TURN in str(payload.get("note", "")):
+# The same, said short, for a document answer with little room left under its cap. It keeps the words that set off the
+# 10-22 call-less answer: the pages that lose room are the middle pages, the very place the next message is "나머지 보여줘"
+# (#1040 QA P2: 11 of 77 document pages; admin 12-11 -- keep this middle form, drop the sentence only when it does not fit).
+NEXT_TURN_SHORT = "Next, even \"나머지 보여줘\": a NEW tool call."
+# The cap the product fitted its document answer to: *_KB_RESPONSE_CHARS, or the product's answer cap when that is not
+# set (vcenter_mcp.server and nsx_mcp.server pick it the same way).
+_DOCUMENT_CAP_ENV = {"vcenter": ("VC_KB_RESPONSE_CHARS", "VC_MAX_RESPONSE_CHARS"),
+                     "nsx": ("NSX_KB_RESPONSE_CHARS", "NSX_MAX_RESPONSE_CHARS"),
+                     "ops": ("OPS_MAX_RESPONSE_CHARS", "API_MAX_RESPONSE_CHARS"), "logs": ("LOGS_MAX_RESPONSE_CHARS",)}
+
+
+def document_cap(tool: str) -> int:
+    """The wire cap of a document answer of `tool`'s product, read as the product reads it (scaled, #990)."""
+    from .incident import _chars
+    return _chars(*_DOCUMENT_CAP_ENV.get(product_of(tool), _DOCUMENT_CAP_ENV["vcenter"]))
+
+
+def steer_next_turn(payload: Optional[Dict[str, Any]], cap: int = 0) -> bool:
+    """Add NEXT_TURN to a document answer's note; True when the payload changed.
+
+    Within `cap` (wire_len): the sentence went on top of an answer the product had fitted to its cap, so a page of 2,372
+    characters left as 2,475 with the cap at 2,400 (#1038 QA P3; rule 5). The whole sentence where it fits, the short one
+    where only that does, and nothing where neither does -- the product's answer is not cut for it. `cap` 0: not
+    measured."""
+    if not isinstance(payload, dict) or payload.get("source") != "kb":
         return False
     note = str(payload.get("note") or "").rstrip()
-    payload["note"] = f"{note} {NEXT_TURN}" if note else NEXT_TURN
-    return True
+    if NEXT_TURN in note or NEXT_TURN_SHORT in note:
+        return False
+    for sentence in (NEXT_TURN, NEXT_TURN_SHORT):
+        added = f"{note} {sentence}" if note else sentence
+        if not cap or wire_len(dict(payload, note=added)) <= cap:
+            payload["note"] = added
+            return True
+    return False
 
 
 def answered(payload: Optional[Dict[str, Any]]) -> bool:
@@ -1113,15 +1266,62 @@ def same_page(mine: Optional[Dict[str, Any]], theirs: Optional[Dict[str, Any]]) 
     return bool(a and b and a == b)
 
 
-def dropped_rest(request: str, target: str, dropped: Optional[str]) -> bool:
-    """Whether "나머지 보여줘", handed on to `target`, would continue the answer the hand-over asked of that product and dropped
-    on an earlier question (Turn.dropped, review R771r3-2). Only "나머지" and only that product: any other question goes on.
+def rest_of_an_unseen_list(source: str, request: str, args: Dict[str, Any], turn: "Turn") -> bool:
+    """Whether vcenter_query, asked with this sentence, would go on with the list the last hand-over asked of it and dropped
+    (#953 C-07). vCenter pages on more wordings than the gateway takes for the bare "나머지 보여줘" -- "나머지 VM만 보여줘",
+    "나머지 목록 보여줘", "다음 페이지" -- and such a sentence is not sent to the product that answered last but asked of vCenter as it
+    came: "전체 18대 중 16~18번째" under NSX's document page. The caller asks it as the bare one, so every wording gets one
+    answer. Only where vCenter's memory is the process's (BRCM_LEDGER_FOLLOW off, or the ledger's file resting): read from
+    the ledger, it never held the dropped list. A document's number at the head names what to go on with (_DOC_LEAD)."""
+    return (source == "vcenter_query" and turn.dropped == "vcenter" and turn.last_product not in (None, "vcenter")
+            and not args.get("name") and not _vcenter_reads_ledger(turn)
+            and not _DOC_LEAD.match(request or "") and backends.vcenter_reads_rest(request))
+
+
+def dropped_rest(request: str, target: str, dropped: Optional[str], ledger_holds_nsx: bool = False) -> bool:
+    """Whether "나머지 보여줘", handed on to `target`, would continue the document the other product's was weighed against and
+    dropped on an earlier question (Turn.dropped, written by _other_documents alone; review R771r3-2). Only "나머지" and only
+    that product: any other question goes on.
+
+    NSX's half is off where NSX reads its memory from the ledger (`ledger_holds_nsx`, nsx_reads_the_ledger: both of NSX's
+    groups read, the Turn read, and both products' boxes there -- a guarded import that failed gives none, #1105 QA r1 P2-1,
+    r2 P3-b; #982 decision (나), the last step): a page of NSX's dropped answer is in no row, NSX
+    reads the row of what the user saw at the start of the call, and the "나머지" is answered from that -- nothing to go on
+    with, NSX's own sentence (the guard after this one, paging_nothing), never the page. Measured on both products' real
+    code (the 51 first questions whose NSX answer is dropped, four flows, VC_TURN_MEMORY global and none): with the
+    groups read, 154 of 408 cells change and only in wording -- this sentence becomes NSX's "이전 답이 완결됐거나 세션이
+    바뀌었습니다" -- and no page the user did not see comes out; with "nsx.none" or the follow off, NSX's memory is the
+    process's, and the same removal brings back 102 such pages and 3 list ends: the record stands there. vCenter's half
+    stands in every setting (QA r2 of #1078, P1).
     Turn.dropped is cleared only where it is written -- a question the chosen tool answered with no hand-over, where the
     other documents are weighed again (_other_documents) -- so a question handed to another tool before or after its answer
     (pre_route, post_route) or answered by a gateway merge leaves it, and the "나머지" after it is stopped too: always a page
     the user never saw (review R771r5-2). A question answered with no hand-over in between clears it, and a later "나머지"
-    can still reach the dropped page -- the limit main's weak-document swap (G-01) has too (R771r4-1)."""
+    can still reach the dropped page -- the limit main's weak-document swap (G-01) has too (R771r4-1).
+
+    What is left of the device (W-779 step 5): the hand-overs that ask a product first and go on with main's route when its
+    answer is not the one wanted (PNIC_NOW, PNIC_LONGER, LOGS_DOCS) write no record any more. What they drop is vCenter's
+    or Operations', the turn is put back as it was (Turn.books) and vCenter reads its memory from the ledger's follow, so
+    the record changed one sentence's wording and no page. NSX's memory is not in the ledger: a page of NSX's dropped
+    here is still in it, and a "나머지" asked of vcenter_query is handed to NSX where vCenter has nothing of its own to go on
+    with: right after the question where it holds no memory (VC_TURN_MEMORY off, or session with no conversation header),
+    and with its memory on (159) once a question answered by a hand-over has come in between (QA of #1052). That is the
+    road this record still stands on where NSX's memory is not read from the ledger (test_cover_dropped)."""
+    if dropped == "nsx" and ledger_holds_nsx:
+        return False
     return bool(dropped) and asks_for_rest(request) and product_of(target) == dropped
+
+
+def nsx_reads_the_ledger(turn: Optional["Turn"]) -> bool:
+    """NSX's continuation memory at this call is the ledger's row, not the process's: both of NSX's groups read
+    (ledger.READ_GROUPS_NAMED, the default since the admin's decision 3 on #1083), the conversation's follow read -- a
+    Turn made while the file rested (Turn.unread) is not, and the products answer from their own memory until it is --
+    and NSX given the box at all: follow_box sets it on both products' variables, and a guarded import that failed
+    (backends.turn_context, backends.nsx_turn_context) sets none, so NSX answers from its own memory whatever the setting
+    says (#1105 QA r1 P2-1: the cover was off there and the page NSX was asked for and dropped came out, 6 of 8 cells)."""
+    return (turn is not None and turn.unread is None
+            and set(ledger.READ_GROUPS_NAMED) <= ledger.follow_groups()
+            and backends.turn_context()[0] is not None and backends.nsx_turn_context()[0] is not None)
 
 
 def reason_over_miss(source: str, mine: Optional[Dict[str, Any]], theirs: Optional[Dict[str, Any]]) -> bool:
@@ -1302,6 +1502,170 @@ NSX_SIDE_NONE = {"status": 200, "ok": True, "data": [],
                  "used": {"source": "gateway-no-rest"}}
 NSX_SIDE_SECONDS = 600.0
 
+# Avi's pool members table goes on after the last row it showed (#1094, #959 A-01): its answer names the place in `more.after`,
+# and Avi reads it back off the sentence as "[avi-members-after <place>]" (avi_mcp/check.py MEMBERS_AFTER -- this is the
+# gateway's copy of the shape; no import crosses into the product). Avi keeps no memory of its own, so the gateway holds the
+# place of the last members answer the user got (Turn.avi_after) and asks Avi the same question with it when "나머지 보여줘"
+# comes next -- before this, "나머지" reached Avi bare and Avi answered its virtual-service list.
+AVI_AFTER = re.compile(r"\s*\[avi-members-after [A-Za-z0-9_-]*\]")
+# The place as Avi writes it (base64url of the row's pool, address, ...). Its length is the pool name's: 512 refused a
+# 400-character name's place that Avi had carried, and the next "나머지" was told the table had ended (#1107 QA r1, 400:2800).
+# The place rides in an answer within Avi's cap, so that bounds it; this only keeps out what is not one.
+AVI_AFTER_TOKEN = re.compile(r"^[A-Za-z0-9_-]{1,8192}$")
+# How long the place is held: as long as the products hold a list ("나머지" after ten minutes is a new question there too).
+AVI_REST_SECONDS = 600.0
+# "나머지 서버 보여줘", "남은 멤버 보여줘": the continuation with the members named after it -- read only where the last answer
+# was Avi's members table that offered more (the noun first, "멤버 나머지 보여줘", is bare_continuation's).
+# Also the polite and asking ends ("나머지 보여줘요", "나머지 멤버들도 보여줄래?") and a list word after the noun ("남은 서버
+# 목록 보여줘"), which no product pages on (#1107 QA r1 P3-3) -- read only there, so "나머지" alone is the table's too.
+_AVI_REST_END = (r"(?:보여\s*줘요?|보여\s*주세요|보여\s*줄래요?|보여\s*주실래요?|보여\s*주시겠어요?|보여요?|볼래요?"
+                 r"|알려\s*줘요?|알려\s*주세요|알려\s*줄래요?|줘요?|주세요)?")
+_AVI_REST_NAMED = re.compile(r"^\s*(?:나머지|남은)\s*(?:거|것)?\s*(?:풀\s*)?(?:(?:멤버|서버|백엔드)\s*(?:들)?\s*(?:목록|리스트|표)?)?\s*"
+                             r"(?:도|은|는|를|을|들도)?\s*" + _AVI_REST_END + r"\s*[.?!~]*\s*$"
+                             r"|^\s*(?:show\s+(?:me\s+)?)?the\s+rest\s+of\s+the\s+(?:members|servers|backends)\s*[.?!]*\s*$", re.I)
+# The member words and the general list words: "멤버 나머지 보여줘", "서버 목록 나머지" before the continuation.
+_AVI_REST_NOUNS = re.compile(r"멤버|서버|백엔드|목록|리스트|표|(?:members?|servers?|backends?|lists?)", re.I)
+AVI_REST_CHIP = "나머지 보여줘"
+# The continuation after a members answer that showed its last row (one page of all of them, or the last page): there is no
+# place to go on from, and asked bare Avi answered its virtual-service list (159, run 49959736277: "Avi 풀 멤버 상태 보여줘"
+# -> "나머지 보여줘" -> "Avi 가상 서비스 5개").
+AVI_MEMBERS_END = {"status": 200, "ok": True, "data": [],
+                   "reply": "이어서 보여줄 서버가 없습니다 — 직전 답의 Avi 풀 멤버 표는 마지막 서버까지 보였습니다.",
+                   "next": ["Avi 풀 상태 보여줘", "Avi 가상 서비스 목록 보여줘"],
+                   "used": {"source": "gateway-no-rest"}}
+# ... and after one whose rows Avi cut at its cap with no place to go on from (a long pool name at a low cap -- avi-mcp's
+# last_resort, #1094 QA r3 Q2): rows were left out, so "the last server was shown" would be untrue (#1107 QA r1 P2-1). The
+# same words as Avi's own last note on such a page (#1106, NO_MORE_HERE).
+AVI_MEMBERS_STOPPED = {"status": 200, "ok": True, "data": [],
+                       "reply": "여기서 더 이어 볼 수 없습니다(상한) — 직전 답의 Avi 풀 멤버 표는 상한 때문에 서버를 다 싣지 못했고, "
+                                "풀 이름이 길어 다음 쪽을 이어 물을 수 없습니다.",
+                       "next": ["Avi 풀 상태 보여줘", "Avi 가상 서비스 목록 보여줘"],
+                       "used": {"source": "gateway-no-rest"}}
+# The continuation when the answer the user saw last was Avi's and not its virtual-service list: a check ("VIP 10.0.0.10 접속이
+# 안 돼"), the problem summary, the pool, service engine or alert list, a VRF answer, an error (#959 A-03, from the #935
+# review). Avi pages on nothing and keeps no memory, so "나머지 보여줘" reached Avi bare and Avi read it as "list the virtual
+# services" -- a table the user never asked for, given as if it went on from the answer above. Only after the service list
+# is that Avi's own continuation (the same list again, as on main); the members table is #1107's (Turn.avi_after) first.
+# With its particle: "점검 결과로", "풀 목록으로".
+AVI_KIND_SAID = {"check": "Avi 점검 결과로", "summary": "Avi 문제 요약으로", "pool": "Avi 풀 목록으로",
+                 "serviceengine": "Avi 서비스 엔진 목록으로", "alert": "Avi 알림 목록으로", "vrf": "Avi VRF 답으로",
+                 "out_of_scope": "Avi 범위 밖 안내로"}
+AVI_KIND_SAID_ELSE = "Avi 의 답으로"      # a kind added later, or an answer with none (Avi's read error)
+AVI_LISTS_AGAIN = "virtualservice"       # the one Avi answer whose bare "나머지" Avi answers itself (its list again)
+AVI_NO_REST_NEXT = ["Avi 가상 서비스 목록 보여줘", "Avi 알림 보여줘"]
+
+
+def avi_no_rest(kind: Optional[str], cut: str = "") -> Dict[str, Any]:
+    """The nothing-to-continue answer after an Avi answer of `kind` that is not the service list. `cut` ("3개", "2대·1건")
+    is what that answer said it left out at its cap: then "nothing" would be untrue -- rows were left out, they just cannot
+    be paged to -- so it says so and how to reach them, as AVI_MEMBERS_STOPPED does for the members table (#1126 QA r1 P3-1)."""
+    said = AVI_KIND_SAID.get(kind or "", AVI_KIND_SAID_ELSE)
+    if cut:
+        josa = "은" if cut.endswith("건") else "는"
+        reply = (f"줄인 {cut}{josa} 이어 볼 수 없습니다 — 직전 답은 {said}, 이어서 볼 쪽이 없는 답입니다. "
+                 "이름(name)이나 상태로 좁혀 물어보세요.")
+    else:
+        reply = f"이어서 보여줄 내용이 없습니다 — 직전 답은 {said}, 이어서 볼 쪽이 없는 답입니다."
+    return {"status": 200, "ok": True, "data": [], "reply": reply,
+            "next": list(AVI_NO_REST_NEXT), "used": {"source": "gateway-no-rest"}}
+
+
+# Avi's lines under any table it cut (service._fit "…외 3개는 줄였습니다.", vrf._fit "…외 3개는 줄였습니다. 이름(name)으로 …",
+# check.Table "…외 2대는 줄였습니다(상한)." or "(풀 서버 2대는 상한으로 줄였습니다.)"): the count and the unit, read for
+# avi_no_rest's "줄인 N개" -- read off the reply because Avi carries no field for it on every kind.
+_AVI_ANY_CUT = re.compile(r"^…외 (\d+)(개|대|건)(?:은|는) 줄였습니다|^\(\S.*? (\d+)(개|대|건)(?:은|는) 상한으로 줄였습니다\.\)$", re.M)
+
+
+def avi_cut_said(payload: Any) -> str:
+    """What an Avi answer said it left out ("3개", "2대·1건" for two tables), "" when it left out nothing."""
+    if not isinstance(payload, dict):
+        return ""
+    cuts = [f"{m.group(1) or m.group(3)}{m.group(2) or m.group(4)}"
+            for m in _AVI_ANY_CUT.finditer(str(payload.get("reply") or ""))]
+    return "·".join(cuts)
+
+
+# Avi's line under a members table it cut at its cap (check.Table): "…외 N대는 줄였습니다(상한)." under the rows shown, or
+# "(풀 서버 N대는 상한으로 줄였습니다.)" where none is. The VM column keeps it right under the table (vmlb.members_reply).
+_AVI_MEMBERS_CUT = re.compile(r"^…외 \d+대는 줄였습니다\(상한\)\.$|^\(풀 서버 \d+대는 상한으로 줄였습니다\.\)$", re.M)
+
+
+def is_avi_members(payload: Any) -> bool:
+    """Avi's own members answer (kind "members"), with or without a place to go on from."""
+    return isinstance(payload, dict) and payload.get("kind") == "members" and payload.get("source") == "avi"
+
+
+def avi_kind(payload: Any) -> Optional[str]:
+    """The kind of Avi's own answer ("" for one with none, an error), or None when the answer is not Avi's."""
+    if not isinstance(payload, dict) or payload.get("source") != "avi":
+        return None
+    return str(payload.get("kind") or "")
+
+
+def avi_kind_rest(request: str) -> bool:
+    """The bare continuation ("나머지 보여줘", on any tool): the paging route sends it to the product that answered last,
+    Avi, which pages on nothing and reads it as "list the virtual services" -- so it is answered before Avi is asked.
+    Every other shape is judged by what Avi answers (avi_rest_shaped, OwnerHandover._avi_no_rest_after), not by guessing
+    how Avi reads it: the guess took "남은 멤버 보여줘" -- Avi's members table -- for the service list (#1126 QA r1 P2-1)."""
+    return asks_for_rest(strip_question_label(fold_blank_runs(request or "")))
+
+
+def avi_rest_shaped(request: str) -> bool:
+    """A continuation that names no list before it and is not the bare one ("남은 거 보여줘", "나머지 서버 보여줘", "the
+    rest of the members" -- #1107's _AVI_REST_NAMED): if Avi answers it with its virtual-service list, Avi read it as that
+    list from nothing to go on from. "나머지 다 보여줘" and "나머지 보여줘요" (_REST_ALL, _REST_SAID) are not read here:
+    bare_continuation has asked them as the bare one before, so avi_kind_rest stopped them before Avi. A question that names the list ("Avi 가상 서비스 목록 보여줘",
+    "나머지 가상 서비스 보여줘") is not this shape: the list it gets is the one asked for."""
+    return bool(_AVI_REST_NAMED.match(strip_question_label(fold_blank_runs(request or ""))))
+
+
+def avi_members_rest(request: str) -> bool:
+    """A continuation Avi's members table can be asked with: the bare one ("나머지 보여줘"), one naming its members after
+    ("나머지 서버 보여줘") or before ("멤버 나머지 보여줘" -- bare_continuation's shape, which it takes only while the last
+    answer offers more; after the last page it is read here, #1107 QA r1 P3-1)."""
+    text = strip_question_label(fold_blank_runs(request or ""))
+    if _rest_tail(text) or _AVI_REST_NAMED.match(text):
+        return True
+    for lead in _NOUN_LEAD:
+        m = lead.match(text)
+        if m and (_rest_tail(m.group(2)) or _AVI_REST_NAMED.match(m.group(2))):
+            words = m.group(1).split()
+            words[-1] = _NOUN_PARTICLE.sub("", words[-1])
+            if all(_AVI_REST_NOUNS.fullmatch(w) for w in words):
+                return True
+    return False
+
+
+def avi_members_cut(payload: Dict[str, Any], continued: bool) -> bool:
+    """Whether Avi's members answer left out rows at its cap: its cut line under the table, or -- for a first answer, whose
+    rows are all of them -- fewer rows carried than `member_count`. An answer that goes on carries only rows from its place,
+    so there only the line says it."""
+    rows, total = payload.get("pools"), payload.get("member_count")
+    if not continued and isinstance(rows, list) and isinstance(total, int) and len(rows) < total:
+        return True
+    return bool(_AVI_MEMBERS_CUT.search(str(payload.get("reply") or "")))
+
+
+def avi_place(payload: Any) -> Optional[str]:
+    """The place an Avi members answer goes on from (`more.after`), or None when it offers no more or is not that answer."""
+    if not is_avi_members(payload):
+        return None
+    more = payload.get("more")
+    token = more.get("after") if isinstance(more, dict) else None
+    return token if isinstance(token, str) and AVI_AFTER_TOKEN.match(token) else None
+
+
+def with_rest_chip(payload: Dict[str, Any], cap: int) -> Dict[str, Any]:
+    """Avi's members answer with "나머지 보여줘" as its first chip. It takes the place of the last of Avi's chips when there are
+    two or more (shorter than either, so the answer stays within the room it was fitted to); added alone only within `cap`."""
+    chips = [c for c in (payload.get("next") or []) if isinstance(c, str) and c != AVI_REST_CHIP]
+    if len(chips) >= 2:
+        chips = chips[:-1]
+    out = dict(payload, next=[AVI_REST_CHIP] + chips)
+    if not chips and wire_len(out) > cap:
+        return payload
+    return out
+
 
 def back_to_the_caller(payload: Optional[Dict[str, Any]], tool: str) -> Optional[Dict[str, Any]]:
     """The nothing-to-continue answer when the redirect `payload` sends the model back to `tool`, the tool this call came
@@ -1317,16 +1681,31 @@ def back_to_the_caller(payload: Optional[Dict[str, Any]], tool: str) -> Optional
     against the incoming tool, not by any words.
 
     The answer keeps what the steps after this one read off the payload it replaces to know whose answer it was: the
-    fleet router's `target` (a copy's answer -- _discarded_page_kept's copy_answer and seen_doc, infraline's line,
+    fleet router's `target` (a copy's answer -- the document being read (_note_reading), infraline's line,
     starter's chips, logdiskother's chips, the flow log all read it; dropped, a legacy copy's "nothing" counted as the
     mounted vCenter's and shut the "해결 방법" door of the page set aside, review R812-1), and the keys the products and
     the router put in `used` (the router's vm_check, read by infraline), under the gateway's own `source`."""
     if not tool or redirected_to(payload) != tool:
         return None
+    return nothing_here(payload, redirect_to=tool)
+
+
+def paging_nothing(payload: Optional[Dict[str, Any]]) -> bool:
+    """A product's paging saying "nothing here to continue -- ask the other tool". Not the other answers that name
+    another tool (`redirect: other_tool` is also how a product hands a whole question on: a licence server's outage is
+    vCenter's, an ESXi host list is vCenter's): those carry `error` and a `used.source` of their own."""
+    if not isinstance(payload, dict) or payload.get("redirect") != "other_tool" or payload.get("error"):
+        return False
+    used = payload.get("used")
+    return isinstance(used, dict) and used.get("source") == "paging"
+
+
+def nothing_here(payload: Optional[Dict[str, Any]], **used_too: Any) -> Dict[str, Any]:
+    """A product's "nothing to continue, ask the other tool" as the end of it: its own sentence, the redirect gone."""
     payload = payload or {}
     said = payload.get("suggested_reply")
     used = payload.get("used") if isinstance(payload.get("used"), dict) else {}
-    out = dict(DROPPED_REST, used=dict(used, source=DROPPED_REST["used"]["source"], redirect_to=tool))
+    out = dict(DROPPED_REST, used=dict(used, source=DROPPED_REST["used"]["source"], **used_too))
     if isinstance(said, str) and said.strip():
         out["reply"] = said.strip()
     if payload.get("target"):
@@ -1650,7 +2029,7 @@ def bare_relation(request: str, name: str = "") -> bool:
     return not re.search(r"[0-9A-Za-z가-힣]", rest)
 
 
-def _kb_route(entry: Optional[Dict[str, Any]], mounted_tools: Set[str]) -> List[Tuple[str, str]]:
+def _kb_route(entry: Optional[Dict[str, Any]], mounted_tools: Set[str]) -> Route:
     """The route to a pinned KB, or []: the receiving tool opens "KB <n> 해결 방법" by number, so a page
     id that is not a number ("vcf91-nsx-edge-...") and a tool that is not mounted have none."""
     if entry and entry.get("tool") in mounted_tools and re.fullmatch(r"\d{4,}", str(entry.get("kb", ""))):
@@ -1679,6 +2058,11 @@ _OPS_SUBJECT = re.compile(r"용량|capacity|부족|running\s*out|disk\s*space|�
 DATASTORE_SPACE = "datastore space"
 DATASTORE_USAGE = "datastore usage now"
 DATASTORE_USERS = "datastore space users"
+EVALUATION = "evaluation licence"
+STS_CERTS = "sts certificate"
+VM_ALLOCATED = "vm allocation ranking"
+NETWORK_COUNT = "network count"
+HOST_LIST = "host list"
 _DS_USAGE_WORD = re.compile(r"사용률|사용율|utili[sz]ation|(?<![a-z])usage(?![a-z])", re.I)
 _DS_USAGE_NOT = re.compile(r"추이|트렌드|trend|예측|forecast|지난|최근|어제|오늘|이번|\d+\s*(?:분|시간|일|주|개월|달)"
                            r"|hours?|days?|weeks?|months?|상위|하위|(?<![a-z])(?:top|bottom)(?![a-z])|순위|rank"
@@ -1733,9 +2117,30 @@ def asks_datastore_space_list(request: str) -> bool:
     return not (is_how_to(text) or asks_kb_resolution(text) or _CAUSE.search(text))
 
 
-def asks_datastore_usage_now(request: str) -> bool:
-    """The datastores' used % as vCenter's list computes it now: a line ("80% 이상") or an order."""
+# "여유 공간이 20% 미만인 데이터스토어 있어?" asked of ops_top_n (158, 12-28) was "20.0GB 미만 1개": its metric is GB, and the 20 lost its %.
+# An allow-list -- the line, the datastores and the words that ask, each once -- so "… 에 할당된 VM 목록", a name, a period, a "말고" stay.
+_DS_FREE_LINE = re.compile(r"(?:여유|남은)\s*(?:공간|용량|율|비율)?\s*(?:이|가|은|는)?\s*\d{1,3}(?:\.\d+)?\s*(?:%|퍼센트|프로)\s*(?:미만|이하|이상|초과)"
+                           r"(?:\s*(?:인|으?로\s*남은))?(?![가-힣]*\s*(?:아닌|아니))", re.I)
+_DS_FREE_WORDS = re.compile(r"중(?:에서?)?(?=\s|$)|(?<![가-힣])(?:것|거|게)|목록|리스트|몇\s*개(?:야|예요|인가요|인지)?|있(?:어요?|나요?|는지|습니까)"
+                            r"|(?:(?:조회|확인)(?:\s*해)?\s*)?(?:보여|알려|찾아)?\s*(?:줘요?|주세요|줄래요?)|조회|확인"
+                            r"|(?<![가-힣])(?:현재|지금|전체|모든|좀)(?![가-힣])", re.I)
+
+
+def asks_datastore_free_now(request: str) -> bool:
+    """The datastores by a line on their free %, which vCenter's list computes now, and nothing else."""
     text = request or ""
+    if re.match(r"\s*(?:이|그|저|해당)\s*데이터", text):
+        return False                                       # leans on the answer before it
+    rest, stores = re.subn(r"데이터\s*스토어(?:들)?|(?<![a-z])datastores?(?![a-z])", " ", text, flags=re.I)
+    rest, lines = _DS_FREE_LINE.subn(" ", rest)
+    return stores == 1 and lines == 1 and not re.sub(r"[은는이가을를의도만]|[\s?.!,~]+", "", _DS_FREE_WORDS.sub(" ", rest))
+
+
+def asks_datastore_usage_now(request: str) -> bool:
+    """The datastores' used % as vCenter's list computes it now: a line ("80% 이상", or "여유 공간 20% 미만") or an order."""
+    text = request or ""
+    if asks_datastore_free_now(text):
+        return True
     if not (_DS_WORD.search(text) and _DS_USAGE_WORD.search(text)):
         return False
     if _DS_USAGE_NOT.search(text) or _NAME_WORD.search(text) or is_how_to(text):
@@ -1875,7 +2280,7 @@ ALERT_SETUP = "alert setup how-to"
 # A chip of a document answer that logs_query handed out, asked of logs_query again ("KB 312194 요약해줘", "… (p.5346) 보여줘",
 # "관련 문서" -- review R782r3-4): the product whose page it is answers; a refusal leaves it to Logs as on main.
 LOGS_DOC_REF = "chip of a document answer"
-FALL_BACK_ON_REFUSAL = (DATASTORE_SPACE, CAPACITY, KB_SYMPTOM, ALERT_SETUP, EOS_OTHERS, LOGS_DOC_REF)
+FALL_BACK_ON_REFUSAL = (DATASTORE_SPACE, CAPACITY, KB_SYMPTOM, ALERT_SETUP, EOS_OTHERS, LOGS_DOC_REF, "avi service check")
 
 
 # The route reason that also drops `name`: the documents are searched by the sentence, and a
@@ -1898,6 +2303,8 @@ PAGING_UNNAMED = "paging, name dropped"
 # Two VMs that cannot talk, asked of a tool that is not NSX's (#417): the names are in the sentence, and a `name`
 # the model lifted (one of the two) would turn nsx_query's answer into that one object's.
 VM_PAIR = "vm pair firewall"
+# An Avi service (a VIP, a virtual service) that cannot be reached, asked of another tool (admin 12-06): Avi's own check.
+AVI_SERVICE = "avi service check"
 # A VM's packet drops asked of another tool (#418): Operations reads the rx/tx drop counters.
 PACKET_DROP = "packet drop counters"
 # A host's physical NICs' drops with no period or one of an hour at most (#768 G-62): vCenter's physical NIC table.
@@ -1906,6 +2313,11 @@ PNIC_NOW = "physical nic drops, last hour"
 # with one line saying they are the host's sum and not one vmnic's (pnic_sum_line, R786-7).
 PNIC_LONGER = "physical nic drops, longer period"
 VKS_CERTS = "vks certificates"
+VCF_EOS = "vcf end of support"
+# The accounts whose password expired or is expiring, asked of logs_query (#1096 QA F2, issues.asks_password_accounts):
+# Operations' password table. Taken only when it is that table (issues.read_passwords); anything else Operations answers
+# -- no password API on it, a refusal -- is dropped and Logs answers as on main.
+LOGS_PASSWORD = "logs: password expiry accounts"
 # Not in FALL_BACK_ON_REFUSAL: netdrop's "no_data" (a counter not collected) carries an "error" key but is the honest
 # answer ("읽지 못함, 0 이 아님"); the refusals QA saw ("확인할 곳: NSX", "이름을 말해 주세요") are kept out by the rung's
 # own conditions instead (a name, no NSX object, no "why").
@@ -1917,7 +2329,38 @@ OTHER_LOG_DOCS = logdiskother.ROUTE
 # not fleet.GENERIC_NAMES, whose prod·lab·management·workload·cluster are the cluster names of many sites (review R750-5).
 _PRODUCT_WORDS = frozenset({"vsan", "cmmds", "vcenter", "vc", "vcsa", "esx", "esxi", "nsx", "nsxt", "nsx-t", "vcf", "sddc",
                             "sddc-manager", "sddcmanager", "ops", "operations", "vrops", "aria", "vks", "supervisor", "vsphere"})
-_DROP_NAME = (KB_HOWTO, LOGS_DOCS, LOGS_WHERE, LOGS_DOCS_CHIP, LOGS_DOC_REF, KB_SYMPTOM, PAGING_UNNAMED, DATASTORE_SPACE, VM_PAIR, LOG_DISK, ALERT_SETUP, EOS_OTHERS, OTHER_LOG_DOCS)
+
+
+def _sends_name(why: str, name: str) -> bool:
+    """Whether the `name` the model sent travels with a hand-over. A product word is no object: on an sweep route it made
+    vCenter look for a cluster called "vSAN" (159, 11-19), and on the host-uptime hand-over "esxi 의 업타임 시간 알려줘" +
+    name="esxi" made Operations look for a host called "esxi" and answer not-found instead of the hosts' uptime -- the very
+    failure that hand-over is for (Codex on #1167, 12-24). A real host name travels.
+    On the host-uptime hand-over the kind word is no object either: name="호스트", "host" and "esxi 호스트" made Operations
+    look for an object of that name and answer not-found (admin's post-merge review of #1167, P3)."""
+    low = name.strip().lower()
+    if why == HOST_UPTIME:
+        words = low.split()
+        # "모든 호스트", "전체" (#1195): how many are meant, and no name either.
+        return not (words and all(w in _PRODUCT_WORDS or w in _HOST_KIND_WORDS or w in _ALL_WORDS for w in words))
+    if why == VMOTION_FAILED:
+        return not vmotionsum.is_the_word(name)
+    return not (why.startswith("sweep ") and low in _PRODUCT_WORDS)
+
+
+_HOST_KIND_WORDS = frozenset({"호스트", "호스트들", "host", "hosts"})
+_ALL_WORDS = frozenset({"모든", "전체", "전부", "all", "목록", "리스트"})
+
+
+def _uptime_request(request: str) -> str:
+    """The sentence the host-uptime hand-over sends when the `name` was a kind word and is not sent: "업타임 알려줘" +
+    name="호스트" was moved for the host in the name, and without it Operations would read a sentence that says no kind.
+    The kind is said in the sentence instead. A sentence that says a host already travels as it is."""
+    return request if _HOST_SAID.search(request) else f"호스트 {request}"
+
+
+_DROP_NAME = (VCF_EOS, KB_HOWTO, LOGS_DOCS, LOGS_WHERE, LOGS_DOCS_CHIP, LOGS_DOC_REF, KB_SYMPTOM, PAGING_UNNAMED, DATASTORE_SPACE, VM_PAIR, LOG_DISK, ALERT_SETUP, EOS_OTHERS, OTHER_LOG_DOCS,
+              DATASTORE_USAGE, HOST_LIST, VM_ALLOCATED, STS_CERTS, EVALUATION, NETWORK_COUNT)
 
 # Operations' vSAN adapter names its cluster object "vSAN Cluster(<cluster>)" (VirtualSANDCCluster), and a model lifts that name
 # into `name` along with the MTU chip the answer offered ("ks-mgmt-cl01 vMotion VMkernel MTU 보여줘", #768 G-59, #624 621-9).
@@ -2010,6 +2453,12 @@ _VM_PATH = re.compile(r"(?<![a-z0-9-])t[01](?![a-z0-9-])|tier\s*-?\s*[01](?![0-9
                       # "<vm> 어느 세그먼트에 붙어 있어?" went to nsx_query and died as "no segment of that name"
                       # (ops200 #193, 159, 2026-10-30): which segment a VM sits on is the VM's own picture.
                       r"|(?:어느|어떤|무슨)\s*세그먼트|세그먼트에\s*(?:붙|연결|물려)|which\s+segment", re.I)
+# "sc-fill01 이 붙은 세그먼트 이름이랑 게이트웨이 IP" (159, 12-29): "'sc-fill01' 이름의 세그먼트는 없습니다". Of one name, to the sentence's
+# end: "… 세그먼트 말고", "… 세그먼트의 다른 VM" and two VMs' stay where they were.
+_VM_ITS_SEGMENT = re.compile(
+    r"(?:이|가)\s*(?:현재\s*|지금\s*)?(?:붙은|붙어\s*있는|연결된|연결되어\s*있는|연결돼\s*있는|물린|물려\s*있는)\s*(?:nsx\s*)?세그먼트"
+    r"(?:\s*(?:이름|게이트웨이|gateway|ip|서브넷|주소|정보|대역|이랑|랑|와|과|하고|및|,|의|은|는|이|가|을|를|좀|뭐(?:야|예요|지)?|어디(?:야|예요)?"
+    r"|(?:보여|알려|찾아)\s*(?:줘(?:요)?|주세요|줄래)))*\s*[?.!]*\s*$", re.I)
 # Other relations of a named object, kept where they were: NSX group/tag membership and DFW,
 # Operations' capacity (QA on #43: "ks-translate 그룹 관계" became the VM chart). Not "포트그룹".
 _VM_NOT = re.compile(r"(?<!포트)(?<!포트 )그룹|(?<!port)(?<!port )groups?|태그|(?<![a-z])tags?(?![a-z])|dfw|방화벽"
@@ -2094,6 +2543,12 @@ def known_vm(name: str) -> bool:
     return at is not None and time.time() - at <= KNOWN_VM_TTL
 
 
+def vm_picture_sentence(request: str, name: str) -> str:
+    """The sentence vCenter is asked for the picture. It reads "어느 세그먼트에 붙어 있어?" as one and "… 이 붙은 세그먼트" not: with the user's words
+    the probe said "not_a_vm" of a VM that is there, and NSX's "no such segment" stood (159, 12-29)."""
+    return f"{name} 은 어느 세그먼트에 붙어 있어?" if _VM_ITS_SEGMENT.search(request or "") else request
+
+
 def vm_topology_name(request: str, args: Dict[str, Any], exclude: bool = True) -> str:
     """The name to ask vcenter_query about first, when the sentence is a named object's picture,
     relationships or network path -- a VM's own topology if the name is a VM -- else "".
@@ -2109,6 +2564,9 @@ def vm_topology_name(request: str, args: Dict[str, Any], exclude: bool = True) -
     # "네트워크 경로" is the path a VM's traffic takes, not a how-to's "경로" (where a file is).
     if not name or is_how_to(re.sub(r"(?:네트워크|network)\s*경로", " ", text, flags=re.I)):
         return ""
+    if _VM_ITS_SEGMENT.search(text):
+        # "sc-fill01이 붙은 세그먼트": the particle written on the name was read as its last letter, and no VM is called that.
+        name = re.sub(r"(?<=[A-Za-z0-9])(?:이|가)$", "", name)
     bare = _without_names(text, name)
     if _TOPOLOGY_NOT.search(bare) or _VM_NOT.search(bare):
         return ""
@@ -2116,6 +2574,8 @@ def vm_topology_name(request: str, args: Dict[str, Any], exclude: bool = True) -
     # and vCenter decides -- a VM may well be called "ks-vc01" or "app01.corp.local" (QA2 on #43).
     if exclude and _NOT_VM_NAME.search(name) and not known_vm(name):
         return ""
+    if _VM_ITS_SEGMENT.search(text) and len(sentence_names(text)) <= 1:
+        return name
     if _VM_PATH.search(text) or _RELATION.search(text) or _DIAGRAM.search(text):
         return name
     return ""
@@ -2568,8 +3028,9 @@ def issues_with_action(source: str, request: str, args: Dict[str, Any], mounted_
     return issues.choice_to_make()
 
 
-# The rungs of pre_route. Each takes the same arguments -- (source, request, args, last_product,
-# mounted_tools, last_kb, target_name, named), see _Call -- and answers one of three ways:
+# The rungs of pre_route. Each takes the call as one _Call -- most read three or four of its eight fields, and as
+# eight positional arguments a field added or swapped had to be followed through every rung by hand, with nothing
+# failing when one was missed (BACKLOG #67) -- and answers one of three ways:
 #   None       this rung does not apply; the next one is asked
 #   []         stop: the tool the model chose answers (a route found "nothing to move")
 #   [(target, why), ...]   the routes, in the order to try
@@ -2593,6 +3054,9 @@ class _Call(NamedTuple):
     named: bool
 
 
+Rung = Callable[[_Call], Optional[Route]]
+
+
 def _alarm_symptom(source: str, request: str) -> bool:
     """An alarm NAME told as a symptom, asked of a tool that is not the documents' (#393): read by two rungs --
     the alert-list rung must not take "TRUSTED_ROOTS 인증서 만료 alarm 이 떠" asked of logs_query as a list, and the
@@ -2601,48 +3065,186 @@ def _alarm_symptom(source: str, request: str) -> bool:
                 and backends.vcenter_alert_symptom(request))
 
 
-def _paging(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _paging(c: _Call) -> Optional[Route]:
     """A continuation answers alone: the paging route is the whole answer, and a bare "나머지 보여줘" has
     none of the words the rungs below look for (pinned by test_a_paging_sentence_routes_alone, 11-09)."""
-    if asks_for_rest(request):
-        if named:
+    if asks_for_rest(c.request):
+        if c.named:
             # Sent to the product that answered last -- with nothing answered yet, the product of the
             # tool asked ("esx08 다음 10줄" asked of logs_query pages Logs' view, QA L1) -- without the name.
-            product = last_product or product_of(source)
+            product = c.last_product or product_of(c.source)
             target = f"{product}_query"
-            if target in mounted_tools or (target == "logs_query" and logs_mounted(mounted_tools)):
+            if target in c.mounted_tools or (target == "logs_query" and logs_mounted(c.mounted_tools)):
                 return [(target, PAGING_UNNAMED)]
         # "나머지 보여줘" goes to the product that answered last. `name` only: an object_name whose
         # target is not mounted still pages here (the shape before the two blocks were one).
-        if not args.get("name") and last_product:
-            target = f"{last_product}_query"
-            if last_product != product_of(source) and target in mounted_tools:
+        if not c.args.get("name") and c.last_product:
+            target = f"{c.last_product}_query"
+            if c.last_product != product_of(c.source) and target in c.mounted_tools:
                 return [(target, "paging")]
     return None
 
 
-def _solution(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+# "KB 문서 몇 개야?" is about the documents held, not the remedy of the answer before it: vCenter keeps it from its own follow-up, and right after an NSX
+# document it was sent to NSX for that document's next page (159, 12-29). The whole sentence, no "관련" and no subject.
+_COUNTS_DOCUMENTS = re.compile(r"\s*(?:(?:지금|현재|총|전체|이\s*서버(?:가|에|의)?|가진|가지고\s*있는|보유한|있는)\s*)*(?:(?:broadcom\s*)?kb\s*(?:문서|자료)?|문서|매뉴얼|자료)\s*(?:들)?\s*(?:은|는|이|가)?\s*(?:총|전부|모두|다)?\s*"
+                               r"(?:몇\s*(?:개|편|건)|개수|수)\s*(?:(?:나|이나)?\s*(?:야|예요|이야|인가요?|있어요?|있나요?|돼요?|되나요?|가지고\s*있어요?))?(?:\s*(?:알려|보여)\s*(?:줘요?|주세요))?\s*[?.!~]*\s*", re.I)
+
+
+def _solution(c: _Call) -> Optional[Route]:
     """"해결 방법" about the answer before it goes to the product that gave that answer -- what the products' hand-off
     records did before the gateway turned them off for its own products (backends.product_handoff_env, #669).
     vCenter and NSX only: they keep the last question to find its remedy; a Logs answer's follow-up is _kb_followup's."""
-    if args.get("name") or last_product not in ("vcenter", "nsx") or last_product == product_of(source):
+    if c.args.get("name") or c.last_product not in ("vcenter", "nsx") or c.last_product == product_of(c.source):
         return None
-    target = f"{last_product}_query"
-    if target in mounted_tools and backends.asks_for_solution(request):
+    target = f"{c.last_product}_query"
+    if target in c.mounted_tools and backends.asks_for_solution(c.request) and not _COUNTS_DOCUMENTS.fullmatch(c.request):
         return [(target, "follow-up")]
     return None
 
 
-def _vm_pair(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+# The traffic between two VMs is Operations for Networks' when the user names it, and without the name when ni_query was called and the record is
+# plainly asked for (admin 12-24, _asks_the_record; it was only by name from 12-01). Whether they can talk, the rules, and a plain "X 와 Y 통신" stay
+# nsx_query. #417 is from before that server was here, and took "NI web-01 통신 db-01 빼고" to the rules that cover both.
+_NI_NAMED = re.compile(r"Operations\s*for\s*Networks|Network\s*Insight|(?<![\w-])NI(?![A-Za-z0-9-])|vRNI|네트워크\s*인사이트", re.I)
+_TRAFFIC_SAID = re.compile(r"통신|트래픽|흐름|플로우|(?<![a-z])(?:flows?|traffic)(?![a-z])", re.I)
+# Whether they CAN talk, and what is wrong when they do not, is the rules' to answer: "통신 돼?", "막혔어?", "통신 오류".
+_NOT_ITS_RECORD = re.compile(
+    # 막히다 / 막다 in any ending (막혔·막힌·막는·막아), not 마지막
+    r"허용|차단|(?<!마지)(?:막[가-힣]|막\s|막$)|거부|거절|방화벽|규칙|룰(?!렛)|정책|왜|이유|원인|문제|오류|에러|장애|이상|점검|진단|불가|가능|못\s*[하해]|안\s*[돼되됨된]|않|끊|실패|드롭|드랍"
+    r"|(?:통신|트래픽|연결)\s*(?:이|은|는|도)?\s*(?:잘\s*)?(?:돼|되(?:나|니|는|고\s*있|어|요|지)|됩|될|됨)"
+    r"|(?<![a-z])(?:dfw|acls?|allow|permit|den(?:y|ied|ies)|block|drop|reject|firewall|rules?|polic|why|fail|error|problem|issue|reachable|can(?:no|'?)t|can(?=\s))", re.I)
+
+
+# Without NI named (admin 12-24, changing 12-01) the record has to be asked for plainly: a time, something left out, the most, the amount,
+# which ports. "web-01 과 db-01 통신" alone is as well about the rules and stays theirs.
+_RECORD_TIME = re.compile(
+    r"(?:최근|지난|이번|저번)\s*(?:\d{1,3}\s*)?(?:분|시간|주일|주말|주|일|개월|달)|(?<![\w.\-])\d{1,3}\s*(?:분|시간|주일|주|일|개월|달)|오늘|어제|그제|그저께|하루|이틀|사흘|일주일"
+    r"|(?<![a-z])(?:(?:last|past|this)\s+(?:\d{1,3}\s+)?(?:minutes?|hours?|days?|weeks?|months?)|today|yesterday)(?![a-z])", re.I)
+_RECORD_MARK = re.compile(
+    r"(?:빼|제외|말)(?:고|하고|한)|가장|많이|많은|제일|상위|트래픽|통신량|전송량|기록|내역|이력|(?:어느|어떤|무슨|몇\s*번)\s*포트|포트\s*(?:목록|별)"
+    r"|(?<![a-z])(?:traffic|flows?|except|excluding|without|most|top|history|(?:which|what)\s+ports?)(?![a-z])", re.I)
+# Allow-list (docs/KOREAN-PHRASING-CHECKLIST.md rule 1): one word outside it ("열어줘", "보안 그룹", "설정") and the sentence stays with the rules.
+_RECORD_WORD = re.compile(
+    r"(?:VM|서버|가상|머신|가상머신|호스트|둘|두|대|사이|간|서로|통신|통신한|통신하는|통신했던|트래픽|통신량|전송량|흐름|플로우|기록|내역|이력|포트|번|어느|어떤|무슨|몇|목록|리스트|별|상위|순위|순|가장|많이|많은|제일|주고받은|오간|빼고|제외|제외하고|제외한|말고|중|중에|동안|얼마나"
+    r"|얼마|총|전체|모든|지금|현재|언제|마지막|뭐|있어|있나|있었어|했어|했나|했는지|해|하나|한|거|것|건|좀|다시|보여|보여줘|보여주세요|알려|알려줘|알려주세요|확인|확인해|확인해줘|조회|조회해|조회해줘|요약|정리|줘|해줘|봐줘)"
+    r"(?:에서|에는|에|의|은|는|이|가|을|를|도|만|으로|로|부터|까지|별로|야|이야|인지|과|와|이랑|랑|하고)?|에서|에게|에|의|은|는|이|가|을|를|과|와|이랑|랑|하고|으로|로|부터|까지|동안|간|만|도"
+    r"|vms?|traffic|flows?|show|me|list|the|of|between|and|from|to|with|on|in|for|over|during|since|except|excluding|without|most|top|history|which|what|how|much|many|ports?|talk(?:ed)?|please", re.I)
+# A letter in it, or an address: "24" of "최근 24시간" was a name, and the time was gone.
+_RECORD_NAME = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])"
+                          r"|(?<![A-Za-z0-9_.\-])(?=[A-Za-z0-9_.]*[\d\-_])(?=[0-9_.\-]*[A-Za-z])[A-Za-z0-9][A-Za-z0-9_.\-]*[A-Za-z0-9](?![A-Za-z0-9_\-])")
+
+
+def _asks_the_record(request: str) -> bool:
+    words = _RECORD_NAME.sub(" , ", request)               # a digit of a name is no time
+    if not (_RECORD_TIME.search(words) or _RECORD_MARK.search(words)):
+        return False
+    return all(_RECORD_WORD.fullmatch(w) or w.isdigit() for w in re.findall(r"[가-힣]+|[A-Za-z]+|\d+", _RECORD_TIME.sub(" ", words)))
+
+
+def _ni_traffic(request: str) -> bool:
+    """Is a sentence sent to ni_query about the traffic that was, and not about whether it may or can pass?"""
+    return bool(_TRAFFIC_SAID.search(request) and not _NOT_ITS_RECORD.search(request) and (_NI_NAMED.search(request) or _asks_the_record(request)))
+
+
+def _vm_pair(c: _Call) -> Optional[Route]:
     """"sc-fill01 VM 과 sc-mig01 VM 통신에 문제가 있는지 확인해봐" (159, 2026-11-10, #417): asked of vcenter_query
     the answer was one VM's alarms and a menu of policy names; asked of logs_incident, that VM's logs. NSX's own
     route (dfw_between, the rules that cover both VMs) is the first layer of the connectivity check
     (docs/CONNECTIVITY-20261109.md, L2), so the sentence goes there from any other tool. NSX decides what
     the sentence is (backends.nsx_asks_vm_pair = routes.match_route, one definition); a cause analysis of ONE
     named object does not match it and keeps the incident route below."""
-    if source != "nsx_query" and "nsx_query" in mounted_tools and backends.nsx_asks_vm_pair(request):
+    if c.source == "ni_query" and _ni_traffic(c.request):
+        return None
+    if c.source != "nsx_query" and "nsx_query" in c.mounted_tools and backends.nsx_asks_vm_pair(c.request):
         return [("nsx_query", VM_PAIR)]
     return None
+
+
+# "web-01 이랑 db-01 통신 불가인데 게이트웨이는 정상이야 원인 알려줘" (#1195): NSX takes "게이트웨이는 정상인데" for the clue it is, and "정상이야" for a question about the gateway
+# ("정상이야?"), so the sentence went to a KB. With the cause asked right behind it, it is a statement, and is said to NSX in the ending that it reads. The whole
+# sentence only: two names, that they cannot talk, the gateway, and the ask for the cause.
+_NAME_OF_TWO = r"(?!(?:gw|g/w|gateway)(?![\w.-]))[A-Za-z][\w.-]*[A-Za-z0-9]"
+_PAIR_CLUE = re.compile(
+    rf"\s*{_NAME_OF_TWO}\s*(?:vm\s*)?(?:이랑|랑|과|와|하고)\s*{_NAME_OF_TWO}\s*(?:vm\s*)?(?:이|가|은|는|의|끼리|간|사이)?\s*(?:통신|핑|ping)\s*(?:이|가|은|는)?\s*"
+    r"(?:불가(?:능)?(?:한|인)?데|안\s*(?:되는데|돼는데|됨|돼))\s*,?\s*(?:게이트웨이|gateway|g/w|gw)\s*(?:는|은|쪽은)?\s*정상(?P<said>이야|이에요|입니다)\s*[.,]?\s*"
+    r"(?:원인|이유)\s*(?:을|를|이|가)?\s*(?:좀\s*)?(?:(?:알려|찾아|분석해|파악해|확인해)\s*(?:줘요?|주세요|봐)|뭐(?:야|예요|지)|분석|파악)\s*[?.!~]*\s*", re.I)
+
+
+def pair_clue_said(request: str) -> str:
+    m = _PAIR_CLUE.fullmatch(request) if request and len(request) <= 200 else None      # a long run of spaces took seconds
+    said = f"{request[:m.start('said')]}인데{request[m.end('said'):]}" if m else ""
+    return said if said and backends.nsx_asks_vm_pair(said) and not backends.nsx_asks_vm_pair(request) else ""
+
+
+# The sentence says it is about a load-balanced service: an address alone may be a VM's or a host's ("10.0.0.5 연결 안 돼"),
+# which is not Avi's to answer. "로드 밸런서" alone is not here: NSX's own LB has its route (review R931-1).
+_AVI_SAID = re.compile(r"nsx[-\s]?alb|nsx\s*advanced\s*load\s*balancer|avi\s*lb|(?<![a-z])(?:vips?|avi|alb)(?![a-z])|"
+                       r"(?<![a-z])vs(?![a-z.])|가상\s*서비스|virtual\s*services?", re.I)
+# Allow-list (docs/KOREAN-PHRASING-CHECKLIST.md rule 1): the sentence is taken only when every word left, once the service
+# words and the target (an address, a name with a VS/VIP part) are taken out, is a known word -- a trouble word, an ending, a
+# request ("알려줘", "부탁드려요"), a port -- after its particle (a word's end only). Anything else -- a product (NSX
+# Manager, T0, Supervisor, vCenter), a log, a document, a metric, "말고", a second name, "vs" between two names -- leaves the
+# sentence where it went (review R931-1 P1-1, P2-1). Wide on endings (R931-2 P1-A): Avi's "no such service" sends the call
+# back to the tool the model chose, so a wider net costs one Avi call, never an answer.
+_AVI_PRODUCT = re.compile(r"(?:vmware\s*)?(?:avi|nsx[-\s]?alb)\s*(?:로드\s*밸런서|load\s*balancer)", re.I)
+_AVI_TARGET = (
+    re.compile(r"(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?![\d.])"),
+    re.compile(r"(?<![A-Za-z0-9_.-])[A-Za-z][A-Za-z0-9_.-]*[-_.](?:vs|vip)(?:\d+)?(?:[-_.][A-Za-z0-9]+)*(?![A-Za-z0-9_.-])"
+               r"|(?<![A-Za-z0-9_.-])(?:vs|vip)[-_.][A-Za-z0-9_.-]+(?![A-Za-z0-9_.-])", re.I),
+)
+_AVI_PARTICLE = re.compile(r"(?:으로|에서|에게|이랑|랑|이나|이|가|은|는|을|를|의|에|로|도|만)$")
+_AVI_KNOWN = re.compile(
+    r"(?:접속|연결|통신|점검|진단|원인|이유|왜|불가|실패|실패했어|실패해|실패함|끊김|끊겼어|끊겼|끊겨|끊어짐|끊긴|문제|오류|에러|장애|"
+    r"확인|체크|안|못|안돼|안돼요|안됨|안되요|안되는|안되네|안되고|돼|돼요|됨|되|되는|되요|됩니다|되나요|되네요|되고|돼서|되서|"
+    r"되는지|되는데|되는데요|돼요|되나|되네|있어|있어요|있나|있나요|있는지|줘|줘요|해봐|해볼래|할래|하는데|"
+    r"알려|알려줘|알려줘요|알려주세요|알려줄래|보여|보여줘|보여주세요|부탁|부탁해|부탁해요|부탁드려요|부탁드립니다|해|해줘|해요|해주세요|"
+    r"확인해|확인해줘|확인해주세요|확인해봐|봐|봐줘|봐주세요|주세요|좀|지금|갑자기|계속|자꾸|요|"
+    r"https?|포트|port|\d{1,5}번?|"
+    r"unreachable|reachable|connect(?:s|ed|ion|ivity)?|reach|check|troubleshoot|why|can'?t|cannot|not|don'?t|doesn'?t|does|do|"
+    r"to|the|is|are|my|our|i|we|users?|clients?|from|on|please|failing|fails?|failed|down)", re.I)
+
+
+def _known_word(word: str) -> bool:
+    """The word is known words glued together ("점검해줘" = 점검 + 해줘, "접속안돼" = 접속 + 안돼, R931-3 P2-1 / P3-2), a
+    particle at its end allowed; "해결방법" is not ("결" and "방법" are no known words)."""
+    for w in dict.fromkeys([word, _AVI_PARTICLE.sub("", word)]):
+        if not w:
+            return True              # a particle standing alone ("10.0.0.10 으로")
+        ok = [True] + [False] * len(w)
+        for i in range(1, len(w) + 1):
+            ok[i] = any(ok[j] and _AVI_KNOWN.fullmatch(w[j:i]) for j in range(max(0, i - 12), i))
+        if ok[-1]:
+            return True
+    return False
+
+
+def avi_service_sentence(request: str) -> bool:
+    # Two addresses ("10.0.0.10 vs 10.0.0.11", "10.0.0.10, 10.0.0.99") ask of two services; Avi's check reads one (R931-3 P3-3).
+    if len(_AVI_TARGET[0].findall(request or "")) > 1:
+        return False
+    text = _AVI_PRODUCT.sub(" ", request or "")
+    for rx in _AVI_TARGET:
+        text = rx.sub(" ", text)
+    text = _AVI_SAID.sub(" ", text)
+    return all(_known_word(word) for word in re.split(r"[\s?!.,~:;()？！。、]+", text) if word)
+
+
+def _avi_service(c: _Call) -> Optional[Route]:
+    """"VIP 10.0.0.10 접속이 안 돼" asked of vcenter_query or nsx_query: Avi's one-service check (its engines and their
+    hosts, the pool's servers, its alerts) -- only where avi_query is mounted, only when the sentence is nothing but a
+    load-balanced service in trouble (avi_service_sentence) and Avi itself reads it as a check (backends.avi_asks_check).
+    Avi's "no such service" or "not mine" sends the call back to the tool the model chose (FALL_BACK_ON_REFUSAL)."""
+    if (c.source != "avi_query" and "avi_query" in c.mounted_tools
+            and (_AVI_SAID.search(c.request or "") or _AVI_PRODUCT.search(c.request or ""))
+            and avi_service_sentence(c.request) and backends.avi_asks_check(c.request, (c.args or {}).get("name", "") or "")):
+        return [("avi_query", AVI_SERVICE)]
+    return None
+
+
+def avi_checked(payload: Optional[Dict[str, Any]]) -> bool:
+    """Whether Avi's answer is a service it checked (kind "check", found > 0) -- not "no such service" or out of scope."""
+    return isinstance(payload, dict) and payload.get("kind") == "check" and bool(payload.get("found"))
 
 
 # A physical NIC or the counter's meaning is vCenter's or the documents' ("물리 NIC rx dropped 카운터 의미", #397); an NSX
@@ -2724,7 +3326,7 @@ def _host_nic_window(request: str, target_name: str, args: Dict[str, Any], mount
     return window
 
 
-def _packet_drop(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _packet_drop(c: _Call) -> Optional[Route]:
     """A packet-drop sentence: a host's physical NICs over the last hour are vCenter's, anything else Operations'.
 
     #418 (159, 2026-11-10): "sc-fill01 VM 에서 패킷드롭이 있는지 확인해 봐." went to nsx_query twice and came back as
@@ -2734,22 +3336,20 @@ def _packet_drop(source, request, args, last_product, mounted_tools, last_kb, ta
     (PNIC_NOW, a name that is not esx-shaped checked to be a host first -- see _pnic_host -- and only its NIC table
     taken), a longer period Operations reads the same with one name to Operations, even with a vmnic word; anything
     else, a trend among them, keeps main's route (_host_nic_window). A VM word keeps #418's route."""
-    if "ops_query" not in mounted_tools or not backends.ops_asks_packet_drop(request):
+    if "ops_query" not in c.mounted_tools or not backends.ops_asks_packet_drop(c.request):
         return None
-    window = _host_nic_window(request, target_name, args, mounted_tools)
-    main = None if source.startswith("ops_") else _ops_packet_drop(request, target_name)
-    if window == "now" and "vcenter_query" in mounted_tools:
-        if source == "vcenter_query" and main is None:
+    window = _host_nic_window(c.request, c.target_name, c.args, c.mounted_tools)
+    main = None if c.source.startswith("ops_") else _ops_packet_drop(c.request, c.target_name)
+    if window == "now" and "vcenter_query" in c.mounted_tools:
+        if c.source == "vcenter_query" and main is None:
             return None             # vCenter's table already answers it, as on main
         # What main would do comes after: the route taken when the name is not a host or vCenter does not answer.
-        rest = main if main is not None else _rungs_after(_packet_drop, source, request, args, last_product,
-                                                          mounted_tools, last_kb, target_name, named)
+        rest = main if main is not None else _rungs_after(_packet_drop, c)
         return [("vcenter_query", PNIC_NOW)] + list(rest)
-    if window == "longer" and not source.startswith("ops_"):
+    if window == "longer" and not c.source.startswith("ops_"):
         # What main would do comes after: the route taken when Operations does not answer the whole period (see
         # ops_whole_period) -- rarely, since _host_nic_window asked Operations' own reader first.
-        rest = main if main is not None else _rungs_after(_packet_drop, source, request, args, last_product,
-                                                          mounted_tools, last_kb, target_name, named)
+        rest = main if main is not None else _rungs_after(_packet_drop, c)
         return [("ops_query", PNIC_LONGER)] + list(rest)
     return main
 
@@ -2844,10 +3444,10 @@ def pnic_table(payload: Optional[Dict[str, Any]]) -> bool:
     return "| vmnic |" in str(payload.get("reply") or "")
 
 
-def _rungs_after(rung, *call) -> Route:
+def _rungs_after(rung: Rung, c: _Call) -> Route:
     """What pre_route answers when `rung` and every rung before it have nothing to say."""
     for later in _RUNGS[_RUNGS.index(rung) + 1:]:
-        found = later(*call)
+        found = later(c)
         if found is not None:
             return found
     return []
@@ -2869,49 +3469,58 @@ def _ops_packet_drop(request: str, target_name: str) -> Optional[Route]:
     return [("ops_query", PACKET_DROP)]
 
 
-def _vks_certs(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _vks_certs(c: _Call) -> Optional[Route]:
     """"VKS 인증서 만료일 조회해줘" (2026-11-12, admin request): asked of ops_query it came back as the VCF Fleet
     certificate list -- other certificates -- and vcenter_query handed every VKS sentence to Operations. vCenter now
     reads the Supervisor's API certificate and every VKS control plane's (vks_certs.py) and decides the sentence
     itself (backends.vcenter_asks_vks_certs: no how-to, symptom, log, alert or other product's certificate), so a
     replace how-to still reaches the documents and "VKS 인증서 오류 로그" the logs. Early: "VKS 인증서 문제 있는지
     확인해줘" is no incident and no issue list. A name travels with it (a VKS cluster narrows the table)."""
-    if source.startswith("vcenter_") or "vcenter_query" not in mounted_tools or not backends.vcenter_asks_vks_certs(request):
+    if c.source.startswith("vcenter_") or "vcenter_query" not in c.mounted_tools or not backends.vcenter_asks_vks_certs(c.request):
         return None
     return [("vcenter_query", VKS_CERTS)]
 
 
-def _kb_followup(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _vcf_eos(c: _Call) -> Optional[Route]:
+    """"VCF 9 지원 종료일" (2026-12-24): vCenter's server holds the dates and their sources (vcenter_mcp.vcf_eos); ops_query said "no
+    route", Logs has none, and NSX showed a page of its manual. The product judges the whole sentence (backends.vcenter_dates_the_end),
+    so one that asks anything beside the date stays. The name the model lifted ("VCF 9") is no object: dropped (_DROP_NAME)."""
+    if c.source.startswith("vcenter_") or "vcenter_query" not in c.mounted_tools or not backends.vcenter_dates_the_end(c.request):
+        return None
+    return [("vcenter_query", VCF_EOS)]
+
+
+def _kb_followup(c: _Call) -> Optional[Route]:
     """A fix question about what the logs answer just found goes to the KB that answer named, from
     whichever tool the model picked (159 showcase F3, 2026-10-22); the same KB when the sentence
     names the pattern, whatever came before it (another chat's answer may sit in between: the
     memory is shared)."""
-    got = (_kb_route(kb_followup(request, last_kb), mounted_tools) if last_kb else []) \
-        or _kb_route(kb_by_pattern(request), mounted_tools)
+    got = (_kb_route(kb_followup(c.request, c.last_kb), c.mounted_tools) if c.last_kb else []) \
+        or _kb_route(kb_by_pattern(c.request), c.mounted_tools)
     if got:
         return got
     return None
 
 
-def _alert_detail(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _alert_detail(c: _Call) -> Optional[Route]:
     """An alert-topic question the model sent to logs_incident/logs_query goes to Operations' alert
     detail, the sentence unchanged (159, 2026-10-22)."""
-    if (source in ("logs_incident", "logs_query") and "ops_query" in mounted_tools
-            and asks_ops_alert_detail(request)):
+    if (c.source in ("logs_incident", "logs_query") and "ops_query" in c.mounted_tools
+            and asks_ops_alert_detail(c.request)):
         return [("ops_query", "alert detail")]
     return None
 
 
-def _alert_list(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _alert_list(c: _Call) -> Optional[Route]:
     """An alert LIST question the model sent to logs_query answered as the last 24 hours' log summary (#234, 159 11-03
     16:30: "활성 알림 보여줘", "esx08 알림 현황"). Operations' alerts, with A's four boundaries (11-04): a vCenter alarm word
     keeps vCenter's own route (the next rung), a log word keeps the log search, logs_incident (alert + logs = a cause) is
     untouched, and a how-to or cause is not a list."""
-    if (source == "logs_query" and "ops_query" in mounted_tools and _ALERT_WORD.search(request)
-            and not asks_for_log_lines(request) and not _vc_alarm_word(request)
-            and not _NSX_WORD.search(request) and not is_how_to(request) and not _CAUSE.search(request)
-            and not _alarm_symptom(source, request)                 # "<alarm name> 이 떠" is the document's (#393)
-            and not charts.kind_of(request)):                        # "진행 중 알림 간트 차트로" is the chart route's
+    if (c.source == "logs_query" and "ops_query" in c.mounted_tools and _ALERT_WORD.search(c.request)
+            and not asks_for_log_lines(c.request) and not _vc_alarm_word(c.request)
+            and not _NSX_WORD.search(c.request) and not is_how_to(c.request) and not _CAUSE.search(c.request)
+            and not _alarm_symptom(c.source, c.request)                 # "<alarm name> 이 떠" is the document's (#393)
+            and not charts.kind_of(c.request)):                        # "진행 중 알림 간트 차트로" is the chart route's
         return [("ops_query", "alert list")]
     return None
 
@@ -2942,7 +3551,7 @@ def _sets_alerts_up(request: str) -> bool:
     return bool(m) and all(w in _SETUP_TAIL for w in re.findall(r"[a-z가-힣]+", request[m.end():].lower()))
 
 
-def _kb_howto(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _kb_howto(c: _Call) -> Optional[Route]:
     """A fix/procedure question goes to the documents, without the name (rehearsal 2026-10-22): a host
     in `name` turns vcenter_query into that host's state, and logs_*/ops_query have no KB to answer
     from. NSX's procedures are in nsx_query's documents. Not with a cause word: "esx08 장애 원인과
@@ -2952,8 +3561,8 @@ def _kb_howto(source, request, args, last_product, mounted_tools, last_kb, targe
     own definition, so a sentence naming NSX lands on nsx_query's documents above, not here.
     Not a self-handover from an unnamed vcenter_query -- it answers that itself (#190). With a name
     it still comes here, like the 해결 방법 shape below, so the name is dropped and the KB path runs."""
-    host_help = (asks_host_connection_help(request, target_name)
-                 and (source != "vcenter_query" or named))
+    host_help = (asks_host_connection_help(c.request, c.target_name)
+                 and (c.source != "vcenter_query" or c.named))
     # "TRUSTED_ROOTS 인증서 만료 alarm 이 떠", "Operations 에 NSX password expired 경고가 계속 떠" (#393, 159 journal
     # 2026-11-09): the model sent an alarm NAME told as a symptom to ops_query, as the instructions say alerts are
     # Operations', and the Fleet certificate / password tables came back as the answer -- a state, for a sentence
@@ -2961,40 +3570,40 @@ def _kb_howto(source, request, args, last_product, mounted_tools, last_kb, targe
     # The product's ladder decides (backends.vcenter_alert_symptom = vcenter_mcp.kb.alert_symptom, A's rung 5',
     # one definition), and only with an alert word, so "ESXi NTP 시간이 안 맞아" asked of ops_query keeps its route. A
     # record word ("지금 떠 있어?", "몇 건") is not a symptom there, so alert lists and counts stay Operations'.
-    alarm_symptom = _alarm_symptom(source, request)
+    alarm_symptom = _alarm_symptom(c.source, c.request)
     # "알림 설정 방법" asked of logs_query was answered with the last 24 hours' log summary (#659 G-07, #372 4): an alert word
     # keeps a sentence out of asks_kb_resolution (an alert's FIX is Operations'), and no other rung took it. How to set
     # alerts up is a procedure in the documents -- Operations itself answers it "확인할 곳: vCenter MCP (문서 검색)", and
     # vCenter with the KB loaded opens "Configure Mail Server" / "Setup Syslog Configuration". Only the shape that says
     # it: a how-to whose alert word is followed by its settings. logs_incident keeps its alert-detail path as on main, and
     # Operations' own how-to subjects (NTP, certificates, passwords -- _OPS_OWN_HOWTO) stay where the plain how-to rung leaves them.
-    if (source == "logs_query" and is_how_to(request) and _sets_alerts_up(request)
-            and not asks_for_log_lines(request) and not _CAUSE.search(request) and not _OPS_OWN_HOWTO.search(request)):
-        docs = "nsx_query" if _NSX_WORD.search(request) or _NSX_ONLY.search(request) else "vcenter_query"
-        if docs in mounted_tools:
+    if (c.source == "logs_query" and is_how_to(c.request) and _sets_alerts_up(c.request)
+            and not asks_for_log_lines(c.request) and not _CAUSE.search(c.request) and not _OPS_OWN_HOWTO.search(c.request)):
+        docs = "nsx_query" if _NSX_WORD.search(c.request) or _NSX_ONLY.search(c.request) else "vcenter_query"
+        if docs in c.mounted_tools:
             return [(docs, ALERT_SETUP)]
     # "ESXi 호스트가 예고 없이 재부팅됐어 원인 찾는 법" asked of logs_incident went to ops_query four times in a row,
     # no_match each time (159 journal, 2026-11-09): a HOW TO FIND the cause is a procedure, not a cause analysis of
     # one object (which needs a name: "esx08 장애 원인과 해결 방법", QA M2). Only the "원인 … 찾는/파악하는 법" shape,
     # unnamed, passes the cause gate below.
-    cause_howto = (bool(_CAUSE_HOWTO.search(request)) and not named
-                   and not _CAUSE_HOWTO_NOT.search(request) and not sentence_names(request))
-    if (asks_kb_resolution(request) or host_help or alarm_symptom) and (not _CAUSE.search(request) or cause_howto):
+    cause_howto = (bool(_CAUSE_HOWTO.search(c.request)) and not c.named
+                   and not _CAUSE_HOWTO_NOT.search(c.request) and not sentence_names(c.request))
+    if (asks_kb_resolution(c.request) or host_help or alarm_symptom) and (not _CAUSE.search(c.request) or cause_howto):
         # NSX-only subjects (transport nodes, service definitions...) have their KB at nsx_query (A's L1 on #130).
-        docs = "nsx_query" if _NSX_WORD.search(request) or _NSX_ONLY.search(request) else "vcenter_query"
+        docs = "nsx_query" if _NSX_WORD.search(c.request) or _NSX_ONLY.search(c.request) else "vcenter_query"
         host_conn = docs == "vcenter_query" and host_help
-        if docs in mounted_tools and (
-                (source == docs == "vcenter_query" and named)
+        if docs in c.mounted_tools and (
+                (c.source == docs == "vcenter_query" and c.named)
                 or host_conn
-                or (cause_howto and source != docs)
-                or ((source.startswith("logs_")
-                     or (source == "ops_query" and _VSPHERE_FIX.search(request)
-                         and not _OPS_SUBJECT.search(request)))
-                    and not _OPS_OWN_HOWTO.search(request))):
+                or (cause_howto and c.source != docs)
+                or ((c.source.startswith("logs_")
+                     or (c.source == "ops_query" and _VSPHERE_FIX.search(c.request)
+                         and not _OPS_SUBJECT.search(c.request)))
+                    and not _OPS_OWN_HOWTO.search(c.request))):
             return [(docs, KB_HOWTO)]
         # The alarm-name symptom alone (no fix word): its own reason, so a refusal from the documents falls back
         # to the alert answer the model asked for (FALL_BACK_ON_REFUSAL) instead of standing as the reply.
-        if alarm_symptom and docs in mounted_tools and source != docs:
+        if alarm_symptom and docs in c.mounted_tools and c.source != docs:
             return [(docs, KB_SYMPTOM)]
     return None
 
@@ -3290,12 +3899,12 @@ def logs_lines_chip(request: str) -> str:
     return logsdocs.procedure_chip(rest) if rest and _LOG_WORD.search(rest) else ""
 
 
-def _logs_docs_chip(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _logs_docs_chip(c: _Call) -> Optional[Route]:
     """The documents chip pressed (logsdocs.CHIP), before _kb_howto: the chip's own route, so its answer is the documents'
     page or "찾지 못했습니다" whichever rung would read its words -- _kb_howto's KB_HOWTO passed vCenter's not_available_yet
     to "how to find failed logins 문서에서 찾아줘". Below Operations' alert rungs (a chip never carries an alert word)."""
-    if source in ("logs_query", "vcenter_query") and logsdocs.chip_core(request) is not None:
-        return _logs_docs(source, request, args, last_product, mounted_tools, last_kb, target_name, named)
+    if c.source in ("logs_query", "vcenter_query") and logsdocs.chip_core(c.request) is not None:
+        return _logs_docs(c)
     return None
 
 
@@ -3305,40 +3914,40 @@ _DOC_REF = re.compile(r"(?<![\w./{}-])kb\s*\d{4,}(?![\w.-])|(?<![\w.])p\.\s*\d{1
 _RELATED_DOCS = re.compile(r"^\s*관련\s*(?:된\s*)?문서(?:는|도|가)?$|^\s*related\s+(?:docs?|documents?|articles?)$", re.I)
 
 
-def _logs_doc_ref(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _logs_doc_ref(c: _Call) -> Optional[Route]:
     """A chip of the document answer logs_query just handed out, asked of logs_query again (review R782r3-4): with this
     route vCenter's and NSX's pages are answers of a logs_query call, and a model that pressed "KB 326327 요약해줘" with the
     tool it had just used got Logs' 24-hour summary. Only when a document product gave the last answer, and only what names
     a page or an article (or bare "관련 문서"); with 로그 or a named object in it ("esx08 로그에 나온 KB 318050", "KB 318050 관련
     로그 보여줘") it may ask for this environment's lines and stays Logs' -- as does everything when the product declines
     (FALL_BACK_ON_REFUSAL). Below _kb_followup, which opens the KB a Logs answer named."""
-    if source != "logs_query" or last_product not in ("vcenter", "nsx") or not logsdocs.enabled():
+    if c.source != "logs_query" or c.last_product not in ("vcenter", "nsx") or not logsdocs.enabled():
         return None
-    docs = f"{last_product}_query"
-    if docs not in mounted_tools or _DOC_IN_LINES.search(request) or "로그" in request or object_name(request):
+    docs = f"{c.last_product}_query"
+    if docs not in c.mounted_tools or _DOC_IN_LINES.search(c.request) or "로그" in c.request or object_name(c.request):
         return None
-    if _DOC_REF.search(request) or _RELATED_DOCS.search(_asking_words_off((request or "").strip())):
+    if _DOC_REF.search(c.request) or _RELATED_DOCS.search(_asking_words_off((c.request or "").strip())):
         return [(docs, LOGS_DOC_REF)]
     return None
 
 
-def _logs_docs(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _logs_docs(c: _Call) -> Optional[Route]:
     """A clear procedure asked of logs_query, or the documents chip pressed, goes to the documents (logs_document_shape,
     #766 L-14): NSX's subjects to nsx_query, the rest to vcenter_query, whose bundle also carries the VCF Operations for
     Logs pages. The name is dropped, as for any how-to (LOGS_DOCS and LOGS_DOCS_CHIP in _DROP_NAME). The chip asked of
     vcenter_query asks vcenter_query itself, so a `name` the model lifted does not turn it into that object's state.
     Every other sentence is left to the rungs below and to Logs (the line and chip are added after Logs answers)."""
-    if source not in ("logs_query", "vcenter_query", "nsx_query"):
+    if c.source not in ("logs_query", "vcenter_query", "nsx_query"):
         return None
-    shape = logs_document_shape(request)
-    if source != "logs_query":
-        if shape == logsdocs.CHIP and source == "vcenter_query":
+    shape = logs_document_shape(c.request)
+    if c.source != "logs_query":
+        if shape == logsdocs.CHIP and c.source == "vcenter_query":
             # Asked of the documents' own tool: asked again by its core -- vCenter reads "<…> 방법 문서에서 찾아줘" as a bare
             # follow-up ("어떤 문제의 해결 방법인지", no_previous_question) and redirects "<…> 로그 어떻게 봐" to Logs, whose
             # summary the user already had; the core alone is its document search (LOGS_DOCS_CHIP in _forward).
-            return [(source, LOGS_DOCS_CHIP)]
-        lines = logsdocs.lines_core(request)
-        if (lines is not None and "logs_query" in mounted_tools and _LOG_WORD.search(lines)
+            return [(c.source, LOGS_DOCS_CHIP)]
+        lines = logsdocs.lines_core(c.request)
+        if (lines is not None and "logs_query" in c.mounted_tools and _LOG_WORD.search(lines)
                 and logs_document_shape(lines) in (logsdocs.DOCUMENTS, logsdocs.COMPONENT, logsdocs.AMBIGUOUS)):
             # The chip back to the lines, asked of the documents' tool (vCenter's or NSX's -- NSX answered it with the same
             # page again, R782r3-4): a how-to about logs, as every sentence the chip is offered under is. Not any procedure:
@@ -3347,14 +3956,14 @@ def _logs_docs(source, request, args, last_product, mounted_tools, last_kb, targ
         return None
     if shape not in (logsdocs.DOCUMENTS, logsdocs.COMPONENT, logsdocs.CHIP):
         return None
-    docs = "nsx_query" if _NSX_WORD.search(request) or _NSX_ONLY.search(request) else "vcenter_query"
+    docs = "nsx_query" if _NSX_WORD.search(c.request) or _NSX_ONLY.search(c.request) else "vcenter_query"
     if shape == logsdocs.COMPONENT:
         # Only when the middleware asks on behalf of the marked call (_log_component_named says why), and only vCenter:
         # kb/nsx has no operations note, so an NSX word's where sentence has no rows to be answered with and stays Logs'.
-        named = _log_component_named.get() and docs == "vcenter_query" and docs in mounted_tools
+        named = _log_component_named.get() and docs == "vcenter_query" and docs in c.mounted_tools
         return [(docs, LOGS_WHERE)] if named else None
-    if docs not in mounted_tools:
-        if shape == logsdocs.DOCUMENTS or "vcenter_query" not in mounted_tools:
+    if docs not in c.mounted_tools:
+        if shape == logsdocs.DOCUMENTS or "vcenter_query" not in c.mounted_tools:
             return None
         docs = "vcenter_query"              # the chip was pressed for the documents: the ones mounted, not Logs' summary again
     return [(docs, LOGS_DOCS if shape == logsdocs.DOCUMENTS else LOGS_DOCS_CHIP)]
@@ -3370,36 +3979,36 @@ def _logs_docs(source, request, args, last_product, mounted_tools, last_kb, targ
 # "db-01 언제부터 느려졌는지 모르겠어"), nothing below would move them and the wrong tool answered.
 
 
-def _chart_followup(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _chart_followup(c: _Call) -> Optional[Route]:
     """"진행 중 알림 간트 차트로 그려줘", "로그 패턴 원형 그래프로 그려줘": the chips a table answer left when
     its charts did not fit the cap (charts.py). The chart is drawn from the base question's answer."""
-    if charts.enabled() and charts.kind_of(request) and charts.base_question(request, mounted_tools):
+    if charts.enabled() and charts.kind_of(c.request) and charts.base_question(c.request, c.mounted_tools):
         return [(charts.ROUTE, "chart follow-up")]
     return None
 
 
-def _chart_bare(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _chart_bare(c: _Call) -> Optional[Route]:
     """A bare "원형 차트로 보여줘" with a chart of that kind drawn in the last 15 minutes: that chart (11-02)."""
-    if (charts.enabled() and charts.bare_chart_ask(request)
-            and charts.recent_any(charts.kind_of(request)) is not None):
+    if (charts.enabled() and charts.bare_chart_ask(c.request)
+            and charts.recent_any(charts.kind_of(c.request)) is not None):
         return [(charts.ROUTE, "chart follow-up")]
     return None
 
 
-def _slowdown(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _slowdown(c: _Call) -> Optional[Route]:
     """"<vm> 어제 15시부터 느려졌어", "언제부터 느려졌는지 모르겠어", "다음 변화점 보여줘": Operations'
     slowdown answer, the sentence unchanged (slowdown.py / slowchart.py), from whichever tool."""
-    if (source in QUERY_TOOLS or source.startswith("logs_") or source.startswith("ops_")) \
-            and slowdown_route(source, request, args, mounted_tools):
+    if (c.source in QUERY_TOOLS or c.source.startswith("logs_") or c.source.startswith("ops_")) \
+            and slowdown_route(c.source, c.request, c.args, c.mounted_tools):
         return [("ops_query", "slowdown")]
     return None
 
 
-def _incident(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _incident(c: _Call) -> Optional[Route]:
     """A cause question about one object: vCenter's state and alarms, Operations' alerts and the logs
     in one answer (incident.py), whichever tool the model picked -- before the logs rungs below,
     which would send it to logs_incident alone."""
-    if incident_target(source, request, args, mounted_tools):
+    if incident_target(c.source, c.request, c.args, c.mounted_tools):
         return [(incident.ROUTE, "incident analysis")]
     return None
 
@@ -3483,34 +4092,85 @@ def asks_health_colour(source: str, request: str, args: Dict[str, Any], mounted_
     return bool(name or ops_shape or _VCENTER_WORD.search(text))
 
 
-def _vcenter_colour(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _vm_lb(c: _Call) -> Optional[Route]:
+    """"web01 VM 이 붙은 로드밸런서 상태": one VM by its name beside a load-balancer word -- vCenter's guest address and
+    Avi's pools with that address as a server in one answer (vmlb.py, #959 A-01). Asked of vCenter or of Avi; only
+    where both are mounted. vCenter alone knew the VM and not Avi; Avi alone had no service of that name."""
+    if (c.source not in ("vcenter_query", "avi_query") or "avi_query" not in c.mounted_tools
+            or "vcenter_query" not in c.mounted_tools):
+        return None
+    if vmlb.asks(c.request, c.target_name.strip()):
+        return [(vmlb.ROUTE, "vm load balancer")]
+    return None
+
+
+def _vcenter_colour(c: _Call) -> Optional[Route]:
     """"왜 vc가 레드야": the vCenter by the word, no object named -- Operations' colour basis for the mounted vCenter and
     vCenter's triggered alarms side by side (vccolour.py, demo 11-19). Operations alone answered no_match."""
-    if source == "nsx_query" or "ops_query" not in mounted_tools or "vcenter_query" not in mounted_tools:
+    if c.source == "nsx_query" or "ops_query" not in c.mounted_tools or "vcenter_query" not in c.mounted_tools:
         return None
-    if vccolour.asks(request, target_name.strip(), bool(sentence_names(request or ""))):
+    if vccolour.asks(c.request, c.target_name.strip(), bool(sentence_names(c.request or ""))):
         return [(vccolour.ROUTE, "vcenter colour")]
     return None
 
 
-def _health_colour(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _health_colour(c: _Call) -> Optional[Route]:
     """The health colour of a named object: Operations' alerts on it (see asks_health_colour)."""
-    if asks_health_colour(source, request, args, mounted_tools, last_product):
+    if asks_health_colour(c.source, c.request, c.args, c.mounted_tools, c.last_product):
         return [("ops_query", "health colour")]
     return None
 
 
-def _issues(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _vmotion_summary(c: _Call) -> Optional[Route]:
+    """"vMotion 현황", "vMotion 문제 있어?": Operations' counts and vMotion alerts with vCenter's failed tasks and VMkernel table in
+    one answer (vmotionsum.py, #957 G-68). Before the issues rung: "vMotion 문제 있어?" was the whole fleet's issues summary.
+    From the query tools and logs_query (as issues), with vCenter and Operations both mounted -- one alone is its own answer."""
+    if (c.source not in ("vcenter_query", "ops_query", "logs_query") or "ops_query" not in c.mounted_tools
+            or "vcenter_query" not in c.mounted_tools):
+        return None
+    if vmotionsum.asks(c.request, c.target_name):
+        return [(vmotionsum.ROUTE, "vmotion summary")]
+    return None
+
+
+VMOTION_FAILED = "failed vmotion"
+
+
+def _vmotion_failed(c: _Call) -> Optional[Route]:
+    """"실패한 vMotion 있어?" asked of ops_query (158, 12-28) was "모르는 질문": Operations counts vMotions, the failed tasks are vCenter's
+    (its own judgement, backends.vcenter_lists_failed_vmotion). A VM's name goes along; one the sentence does not have stays."""
+    name = c.target_name.strip()
+    if (c.source.startswith("ops_") and "vcenter_query" in c.mounted_tools
+            and (not c.named or name and name.lower() in c.request.lower())
+            and backends.vcenter_lists_failed_vmotion(c.request, name)):
+        return [("vcenter_query", VMOTION_FAILED)]
+    return None
+
+
+def _logs_password(c: _Call) -> Optional[Route]:
+    """"비밀번호 만료된 계정 보여줘" asked of logs_query -- the main-issues summary's own chips, pressed with the tool that
+    summary came from (#1096 QA F2) -- was Logs' search of lines with those words, not the accounts the summary named.
+    The same sentence asked of vcenter_query or ops_query reaches Operations' table (vCenter hands it on); from logs_query
+    it goes there too. Only the closed sentence (issues.asks_password_accounts): a log search ("비밀번호 만료 로그 찾아줘")
+    stays Logs'. No `name`: the table is the fleet's, and a name the model put there is Logs' object, not an account.
+    BRCM_ISSUES_PASSWORD=off promises no password call to Operations, so it leaves the sentence to Logs as on main."""
+    if (c.source == "logs_query" and "ops_query" in c.mounted_tools and not c.named
+            and issues.passwords_enabled() and issues.asks_password_accounts(c.request)):
+        return [("ops_query", LOGS_PASSWORD)]
+    return None
+
+
+def _issues(c: _Call) -> Optional[Route]:
     """The fleet's main issues with no object named: Operations' ACTIVE alerts, the week's log patterns
     and vCenter's alarms in one answer (issues.py). BRCM_ISSUES=off leaves the sentence where it was."""
-    if issues.enabled() and asks_for_issues(source, request, args, mounted_tools):
+    if issues.enabled() and asks_for_issues(c.source, c.request, c.args, c.mounted_tools):
         return [(issues.ROUTE, "issues summary")]
-    if issues_pick(source, request, args, mounted_tools) is not None:
+    if issues_pick(c.source, c.request, c.args, c.mounted_tools) is not None:
         return [(issues.ROUTE, "issues summary of one infrastructure")]
     return None
 
 
-def _infra(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _infra(c: _Call) -> Optional[Route]:
     """"VMware 인프라 현황 보여줘", "7버전 환경 보여줘", "VCF 인프라 항목별 현황", "ks-vcs7 인프라 현황 보여줘":
     the list of the registered infrastructures (two or more), those of one kind, or one of them item by
     item (infra.py, 2026-11-14). From the query tools (not nsx_query) with vcenter_query mounted; a named
@@ -3518,56 +4178,253 @@ def _infra(source, request, args, last_product, mounted_tools, last_kb, target_n
     "인프라 현황 보여줘" is about. "VMware 인프라 현황" with one infrastructure registered stays Operations' fleet
     picture; plain "VCF 인프라 현황" is the VCF infrastructure's answer under that picture since 11-17 (infra.FLEET).
     BRCM_INFRA=off leaves the sentence where it was."""
-    if infra.enabled() and source in ("vcenter_query", "ops_query") and "vcenter_query" in mounted_tools:
-        scope = infra.asks_for_infra(request, target_name)
+    if infra.enabled() and c.source in ("vcenter_query", "ops_query") and "vcenter_query" in c.mounted_tools:
+        scope = infra.asks_for_infra(c.request, c.target_name)
         if scope == infra.FLEET:
             # "VCF 인프라 현황": Operations' own answer until 11-17. When no vCenter answers, the merge gives the
             # sentence back (infra.Unanswered) and it goes where it went on main -- the routes the later rungs give.
-            after = _RUNGS[_RUNGS.index(_infra) + 1:]
-            rest = next((found for found in (rung(source, request, args, last_product, mounted_tools, last_kb,
-                                                  target_name, named) for rung in after) if found is not None), [])
+            rest = _rungs_after(_infra, c)
             return [(infra.ROUTE, f"infra overview ({scope})")] + list(rest)
         if scope:
             return [(infra.ROUTE, f"infra overview ({scope})")]
     return None
 
 
-def _capacity(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _ops_own(c: _Call) -> Optional[Route]:
+    """A subject only Operations answers, asked of another product's tool (opsown.py, #1164): a host that dropped off in a
+    period, the HA admission control choice here, a failed upgrade precheck, vGPU per host, rightsizing, the alert
+    definitions. After the merged analysis (a host's fault now is its answer) and before the logs rungs, which took the
+    precheck. Operations' refusal is the answer (opsown.TOPIC says why), so asked of ops_query the precheck stays there.
+    A legacy vCenter's sentence stays: Operations reads only the mounted one. Behind it stand the routes of the sentence
+    without Operations, for when it cannot be reached (opsown.unreachable) or does not answer in time."""
+    if "ops_query" not in c.mounted_tools:
+        return None
+    why = opsown.route(c.source, c.request, c.target_name)
+    if not why or targets_mod.legacy_named(targets_mod.configured(), c.request, c.target_name):
+        return None
+    if c.source.startswith("ops_"):
+        return [] if why == opsown.PRECHECK else None
+    return [("ops_query", why), *_pre_route(c.source, c.request, c.args, c.last_product, set(c.mounted_tools) - {"ops_query"}, c.last_kb)]
+
+
+def _capacity(c: _Call) -> Optional[Route]:
     """"클러스터별 남은 용량 얼마나 돼?", "ks-mgmt-cl01 에 VM 몇 대 더 올릴 수 있어?" asked of vcenter_query
     came back as the cluster list / 15 VMs (A's M2 on #150): Operations' capacity answer (headroom,
     runway, VMs more), the sentence unchanged. Not with a datastore word: the datastore list and its
     free space are vCenter's (asks_datastore_space_list below)."""
-    if not source.startswith("ops_") and "ops_query" in mounted_tools and asks_ops_capacity(request):
+    if not c.source.startswith("ops_") and "ops_query" in c.mounted_tools and asks_ops_capacity(c.request):
         return [("ops_query", CAPACITY)]
     return None
 
 
-def _cluster_list(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _cluster_list(c: _Call) -> Optional[Route]:
     """"클러스터 목록/현황/조회" asked of Operations (demo rehearsal, 2026-10-30): vCenter's clusters sweep
     (hosts, VMs, CPU, memory, DRS, HA, status; #142). A capacity, usage, trend or vSAN question stays."""
-    if (source.startswith("ops_") and "vcenter_query" in mounted_tools and not named
-            and re.search(r"클러스터\s*(?:목록|현황|조회|리스트|정보|전체)", request)
+    if (c.source.startswith("ops_") and "vcenter_query" in c.mounted_tools and not c.named
+            and re.search(r"클러스터\s*(?:목록|현황|조회|리스트|정보|전체)", c.request)
             and not re.search(r"용량|사용률|사용량|추이|예측|남은|여유|runway|vsan|k8s|kubernetes|vks|supervisor|알림|알람|구성도|토폴로지|관계",
-                              request, re.I)
+                              c.request, re.I)
             # "NSX edge 클러스터 현황" is the edge clusters, NSX's (A's review of #111); the next rung takes it.
-            and not _NSX_WORD.search(request)):
+            and not _NSX_WORD.search(c.request)):
         return [("vcenter_query", "cluster list")]
     return None
 
 
-def _nsx_fault(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+# vSphere's hosts asked for as a list, or their connection, power or maintenance state, and nothing else (#953 C-06). An
+# allow-list: what is left of the sentence once these words are gone has to be empty, so an object's name, an NSX word
+# ("NSX 호스트 목록", "호스트 스위치 모드"), a cause, a how-to or a thing to do ("호스트 연결해줘") keeps its own way.
+_HOST_LIST_SUBJECT = re.compile(r"호스트(?:들)?|(?<![a-z])hosts?(?![a-z])", re.I)
+_HOST_LIST_WORDS = re.compile(
+    # The state left out, right behind its own word ("유지보수 모드 아닌 호스트", "유지보수 모드인 호스트 빼고"): "호스트 말고 …" asks for no hosts.
+    r"(?<=모드)\s*(?:인|이|가)?\s*(?:것|거)?\s*(?:아닌|빼고|제외하고|말고(?!\s*도))|"
+    r"목록|리스트|현황|몇\s*대(?:야|예요|인가요|인지|나)?|연결|접속|전원|파워|상태|유지\s*(?:보수|관리)|메인터넌스|모드|중인|켜진|꺼진"
+    r"|(?:끊긴|끊어진|인)(?:\s*(?:것|거|게))?|있(?:어요?|나요?|는지|습니까)"
+    r"|(?:(?:조회|확인|정리)(?:\s*해)?\s*)?(?:보여\s*|알려\s*|뽑아\s*)?(?:줘요?|주세요|줄래요?)|조회|확인"
+    r"|(?<![a-z])(?:list|show|get|connection|connected|disconnected|power(?:ed)?|state|states|status|maintenance|mode"
+    r"|how\s+many|are\s+there)(?![a-z])", re.I)
+_HOST_LIST_FILL = re.compile(
+    r"(?<![a-z])(?:esxi?|vsphere|vcenter|me|the|all|of|and|with|their|in|its|please)(?![a-z])|전체|모든|모두|전부|현재|지금|각"
+    r"|그리고|및|이랑|랑|하고|[과와의을를은는이가도에]|[\s?.!,~·]+", re.I)
+# "연결된 호스트", behind an NSX answer as well the hosts connected to that segment.
+_JOINED_HOSTS = re.compile(r"(?:연결|접속)\s*(?:된|되는|(?:돼|되어)\s*있는)|(?<![a-z])(?<!not )(?<!not-)connected(?![a-z])", re.I)
+
+
+def asks_host_list(request: str) -> bool:
+    """The vSphere hosts, or their connection / power / maintenance state, and nothing else (see _HOST_LIST_WORDS). "이 호스트들
+    목록" leans on the answer before it, whose product the model picked."""
+    if re.match(r"\s*이\s*호스트", request or ""):
+        return False
+    # "응답 없는 호스트 있어?", "연결 안 된 호스트 빼고 보여줘": the condition vCenter picks its hosts by, as vCenter reads it.
+    if not _JOINED_HOSTS.search(request or "") and backends.vcenter_picks_hosts_by_connection(request or ""):
+        return True
+    rest, hosts = _HOST_LIST_SUBJECT.subn(" ", request or "")
+    rest, asked = _HOST_LIST_WORDS.subn(" ", rest)
+    return bool(hosts and asked) and not _HOST_LIST_FILL.sub("", rest)
+
+
+# Asked of an Operations tool, only the states vCenter alone has: its list there is names and health, and "호스트 목록", "호스트 상태"
+# stay its. "호스트 전원" alone may be the watts Operations measures, and "호스트 연결 끊김" its record of the past disconnects.
+_HOST_STATE = re.compile(r"유지\s*(?:보수|관리)|메인터넌스|(?<![a-z])maintenance(?![a-z])|(?:연결|접속|전원|파워)\s*상태|켜진|꺼진"
+                         r"|(?<![a-z])(?:connection|power)\s+stat(?:e|us)(?![a-z])", re.I)
+_HOST_CUTS = re.compile(r"끊(?:김|어짐)(?!\s*상태)", re.I)
+_HOST_KIND_NAME = re.compile(r"(?:esxi?\s*)?(?:호스트(?:들)?|hosts?|hostsystem)|esxi?|all|전체|\*", re.I)
+
+
+def asks_host_state(request: str) -> bool:
+    """The hosts by their maintenance, connection or power state now, and nothing else (asks_host_list's allow-list): a
+    period, a history or a cause is a word outside it, so "지난주 끊긴 호스트" and "연결 끊긴 원인" stay with Operations (#1164)."""
+    text = request or ""
+    return (asks_host_list(text) and not _HOST_CUTS.search(text)
+            and bool(_HOST_STATE.search(text) or backends.vcenter_picks_hosts_by_connection(text)))
+
+
+# vCenter picks its hosts by "유지보수" and does not by these two: "메인터넌스 모드인 호스트 있어?" was "호스트 4대를 표시합니다", with no mode in the
+# table (QA of this rung).
+_MODE_BY_OTHER_WORDS = re.compile(r"유지\s*관리|메인터넌스", re.I)
+
+
+def host_list_question(request: str) -> str:
+    """The sentence vCenter is sent for the hosts by their state (_MODE_BY_OTHER_WORDS)."""
+    return _MODE_BY_OTHER_WORDS.sub("유지보수", request)
+
+
+def _host_list(c: _Call) -> Optional[Route]:
+    """"ESXi 호스트 목록이랑 연결 상태 보여줘" asked of nsx_query (#953 C-06). NSX hands a VM, datastore or cluster list on by its
+    own table of topics, but reads its documents first, and the hosts' sentences are close enough to one: "문서에서 해당 내용을
+    찾지 못했습니다", or KB 380439 on the exclusion list for "호스트 목록 보여줘". vCenter was asked beside it, and its host table
+    dropped as no document (_other_documents). The hosts are vCenter's; NSX's own are the transport nodes, by that name. It
+    moves right after their table too: NSX has no answer to "연결 끊긴 호스트 있어?" there but a KB about something else (QA of #1178)."""
+    if c.source == "nsx_query" and "vcenter_query" in c.mounted_tools and not c.named and asks_host_list(c.request):
+        return [("vcenter_query", HOST_LIST)]
+    # 158, 12-28: "유지보수 모드인 호스트 있어?" asked of ops_query was a miss the model read out as "none", and "연결 끊긴 호스트 있어?" the
+    # disconnect alarms of 30 days. Operations has neither state.
+    if _from_ops(c, _HOST_KIND_NAME) and asks_host_state(c.request):
+        return [("vcenter_query", HOST_LIST)]
+    return None
+
+
+def _from_ops(c: _Call, kind: "re.Pattern[str]") -> bool:
+    """Asked of an Operations tool with vCenter mounted, about no object: no `name`, or the kind itself in it (`kind`), which a
+    model fills in and _DROP_NAME leaves behind. `metric`, `kind` and `top` of ops_top_n never travel (_forward)."""
+    return (c.source.startswith("ops_") and "vcenter_query" in c.mounted_tools
+            and (not c.named or bool(kind.fullmatch(c.target_name.strip()))))
+
+
+# "메모리를 가장 많이 할당받은 VM 5개는?" asked of ops_top_n (158, 12-28) was the usage-% ranking: Operations ranks what a VM uses, the size
+# it was given is vCenter's. Whole sentences: 할당 beside anything else ("할당량 대비 사용률", "할당된 호스트", a cluster) stays.
+_VM_WORD = r"(?:vms?|가상\s*머신)(?:들)?"
+_MOST = r"(?:가장|제일)"
+_GIVEN = r"할당\s*(?:받은|된|한)"
+_COUNT = r"(?:\s*(?:상위|top)?\s*\d{1,2}\s*(?:개|대)?)?"
+_SHOWN = (r"(?:\s*(?:은|는|을|를|이|가))?(?:\s*(?:목록|리스트|순위))?(?:\s*(?:뭐야|뭐예요|무엇인가요|(?:좀\s*)?(?:보여|알려|찾아)\s*(?:줘요?|주세요|줄래요?)))?"
+          r"\s*[?.!]*\s*")
+_VM_ALLOCATED = re.compile(
+    rf"\s*(?:(?P<a>메모리|램|v?cpu|디스크)\s*(?:를|을)?\s*{_MOST}\s*많이\s*{_GIVEN}\s*{_VM_WORD}{_COUNT}"
+    rf"|{_MOST}\s*많은\s*(?P<b>메모리|램|v?cpu)\s*(?:를|을)\s*{_GIVEN}\s*{_VM_WORD}{_COUNT}"
+    rf"|(?P<c>메모리|램|v?cpu|디스크)\s*할당량\s*(?:이|은)?\s*{_MOST}\s*(?:큰|많은)\s*{_VM_WORD}{_COUNT}"
+    rf"|(?P<d>메모리|램|v?cpu)\s*할당량\s*(?:상위|top)\s*\d{{1,2}}\s*(?:개|대)?\s*(?:의\s*)?{_VM_WORD})"
+    rf"(?P<stores>\s*(?:와|과|랑|이랑|하고)?\s*(?:그|각)?\s*(?:{_VM_WORD})?\s*(?:이|가)?\s*(?:쓰는|사용하는|사용\s*중인|있는|의)?\s*데이터\s*스토어)?{_SHOWN}", re.I)
+# "VM 디스크 할당 용량 상위 5개", "디스크 큰 VM 5개" (159, 12-29) were rankings by CPU usage: no metric was read. The same shapes as Operations'
+# own asked_shapes.disk_allocation, which refuses them when it stands alone.
+_VM_DISK_SIZE = re.compile(
+    rf"\s*(?:{_VM_WORD}\s*(?:의|중(?:에서?|에)?)?\s*)?(?:(?P<sized>(?:디스크\s*)?(?:할당|프로비저닝)(?:된|한|받은)?\s*(?:디스크\s*)?(?:용량|크기|량)?|디스크\s*(?:용량|크기))|디스크)\s*(?:이|가)?\s*"
+    rf"(?:(?:{_MOST}\s*)?(?:큰|(?(sized)(?:많은|높은)|(?!)))\s*{_VM_WORD}(?:\s*(?:상위|top)?\s*\d{{1,2}}\s*(?:개|대)(?!\s*(?:이상|이하|초과|미만|넘|월)))?"
+    rf"|(?(sized)(?:상위|top)\s*\d{{1,2}}\s*(?:개|대)?(?:\s*(?:의\s*)?{_VM_WORD})?|(?!))){_SHOWN}", re.I)
+_VM_KIND_NAME = re.compile(r"(?:vms?|가상\s*머신|virtual\s*machines?|all|전체|\*)", re.I)
+
+
+def asks_vm_allocation(request: str) -> str:
+    """"memory", "cpu" or "disk" when the whole sentence ranks the VMs by what they were given, else ""."""
+    text = re.sub(r"\s+", " ", request or "").strip()          # blank patterns in a row go back over a run of blanks for seconds
+    if len(text) > 120:
+        return ""
+    found = _VM_ALLOCATED.fullmatch(text)
+    if not found:
+        sized = _VM_DISK_SIZE.fullmatch(text) and re.search(_VM_WORD, text, re.I) and re.search(r"디스크|프로비저닝", text)
+        return "disk" if sized else ""
+    what = next(v for v in (found["a"], found["b"], found["c"], found["d"]) if v).lower()
+    what = "disk" if what == "디스크" else "cpu" if what.endswith("cpu") else "memory"
+    return "" if found["stores"] and what != "disk" else what
+
+
+def vm_allocation_question(request: str) -> str:
+    """The sentence vCenter is sent. It sorts by the given disk only in the table with the datastores ("전체 188대 중 15대를 표시합니다.
+    … 조건으로 적용하지 않았습니다" without them), so a disk ranking asks for that table; the rest travel as written."""
+    if asks_vm_allocation(request) != "disk" or _DS_WORD.search(request.replace("데이터 스토어", "데이터스토어")):
+        return request
+    count = re.search(r"\d{1,2}", request)
+    return f"디스크를 가장 많이 할당받은 VM {count.group(0) if count else 5}개와 그 VM들이 쓰는 데이터스토어"
+
+
+def _vm_allocated(c: _Call) -> Optional[Route]:
+    """See _VM_ALLOCATED. "메모리 많이 쓰는 VM" has no 할당 and is Operations' as before."""
+    if _from_ops(c, _VM_KIND_NAME) and asks_vm_allocation(c.request):
+        return [("vcenter_query", VM_ALLOCATED)]
+    return None
+
+
+# vCenter's errors that say it was not read, for the sentences of 12-28 that another tool was asked. A refusal ("no_match") or "none" is an answer.
+_VCENTER_NOT_READ = ("request_failed", "vim_request_failed", "vim_unavailable", "query_failed", "license_read_failed", "license_assignments_failed")
+
+
+def vcenter_unread(why: str, source: str, request: str, payload: Optional[Dict[str, Any]]) -> str:
+    """Why vCenter could not be read, where Operations may know the fact itself: "연결 끊긴 호스트 있어?" with vCenter down lost its
+    "esx11 … 아직 복구 안 됨" (QA, 12-28). Then the chosen tool is asked, and answers if it knows (operations_knows). "" for the rest of
+    that day's routes, whose failure stands: Operations' "0건" of the maintenance mode, its list of every host for the evaluation licence,
+    "0개" for the STS certificate and its usage ranking for the allocated size all read as an answer."""
+    ours = (why == VMOTION_FAILED or why == DATASTORE_USAGE and asks_datastore_free_now(request)
+            or why == HOST_LIST and source.startswith("ops_") and not _IN_MODE_SAID.search(request))
+    if not ours or not isinstance(payload, dict):
+        return ""
+    if payload.get("error") in _VCENTER_NOT_READ:
+        return str(payload["error"])
+    status = payload.get("status")
+    return f"HTTP {status}" if isinstance(status, int) and (status in (401, 403) or status >= 500) else ""
+
+
+_IN_MODE_SAID = re.compile(r"유지\s*(?:보수|관리)|메인터넌스|maintenance", re.I)
+# What an answer of Operations to those three has in it when it is one. Its names of every host ("응답 없는 호스트 있어?"), its GB for the %
+# asked and a ranking by the metric the model picked have not. "vCenter disconnect 알람 0건" neither: with vCenter unread, no alarm is not
+# "every host is connected".
+_OPERATIONS_KNOWS = {HOST_LIST: re.compile(r"vCenter disconnect(?![^\n]*알람 0건)", re.I), DATASTORE_USAGE: re.compile(r"\d\s*%\s*(?:미만|이하|이상|초과)"),
+                     VMOTION_FAILED: re.compile(r"vmotion[^\n]*(?:실패|fail)|(?:실패|fail)[^\n]*vmotion", re.I)}
+
+
+def operations_knows(why: str, payload: Optional[Dict[str, Any]]) -> bool:
+    """Whether the chosen tool's answer states the fact vCenter could not be read for (_OPERATIONS_KNOWS)."""
+    return answered(payload) and bool(_OPERATIONS_KNOWS[why].search(str((payload or {}).get("reply") or "")))
+
+
+# "네트워크 몇 개야?" asked of nsx_query (158, 12-28) was "이 질문은 NSX 서버가 답하는 항목에 없습니다": NSX counts segments by that name. Only the
+# count of all of them; any other word keeps the sentence with NSX.
+_NETWORK_COUNT = re.compile(r"\s*(?:(?:현재|지금|전체|우리)\s*)?네트워크\s*(?:가|는|은)?\s*(?:(?:총|모두|전부)\s*)?"
+                            r"(?:몇\s*개(?:야|예요|인가요|인지|\s*있(?:어요?|나요?|습니까))?|(?:개수|갯수)(?:는|를|가)?)"
+                            r"(?:\s*(?:알려|보여)\s*(?:줘요?|주세요|줄래요?))?\s*[?.!]*\s*", re.I)
+_NETWORK_KIND_NAME = re.compile(r"(?:네트워크|networks?|all|전체|\*)", re.I)
+
+
+def _network_count(c: _Call) -> Optional[Route]:
+    """The number of networks asked of nsx_query is vCenter's count (see _NETWORK_COUNT). Operations found nothing of it ("이 질문에 해당하는
+    값을 Operations 에서 찾지 못했습니다", #1195)."""
+    if ((c.source == "nsx_query" and "vcenter_query" in c.mounted_tools and not c.named or _from_ops(c, _NETWORK_KIND_NAME))
+            and _NETWORK_COUNT.fullmatch(c.request)):
+        return [("vcenter_query", NETWORK_COUNT)]
+    return None
+
+
+def _nsx_fault(c: _Call) -> Optional[Route]:
     """"NSX 에 오류 난 거 있어?" asked of vcenter_query opened a KB (159, 2026-10-30): an NSX fault question
     with no how-to is NSX's alarm list."""
-    if (source in ("ops_query", "vcenter_query") and "nsx_query" in mounted_tools and not named
-            and re.search(r"(?<![a-z])nsx(?![a-z])", request, re.I)
+    if (c.source in ("ops_query", "vcenter_query") and "nsx_query" in c.mounted_tools and not c.named
+            and re.search(r"(?<![a-z])nsx(?![a-z])", c.request, re.I)
             # "NSX 현황", "NSX edge 클러스터 현황" asked of Operations or vCenter (A's M1 on #174, review of #111):
             # NSX's one-answer overview (#174), not Operations' objects or vCenter's cluster list.
-            and re.search(r"에러|오류|장애|문제|이상|알람|경보|error|alarm|현황|overview", request, re.I)
+            and re.search(r"에러|오류|장애|문제|이상|알람|경보|error|alarm|현황|overview", c.request, re.I)
             # A cause question is a document's or an incident's -- except the one NSX answers from its alarm table, each
             # alarm with its own cause: "NSX 알람 원인 알려줘" (#652 admin QA, R652-1). The product decides which sentences
             # those are (nsx_asks_alarm_cause): an alarm, a node or a document named is not one, and stays.
-            and not is_how_to(request)
-            and (not _CAUSE.search(request) or backends.nsx_asks_alarm_cause(request))):
+            and not is_how_to(c.request)
+            and (not _CAUSE.search(c.request) or backends.nsx_asks_alarm_cause(c.request))):
         return [("nsx_query", "nsx subject")]
     return None
 
@@ -3580,45 +4437,79 @@ def _nsx_fault(source, request, args, last_product, mounted_tools, last_kb, targ
 _NSX_BACKUP_SETTING = re.compile(r"주기|스케줄|스케쥴|일정|설정|구성|여부|서버|켜져|켜졌|꺼져|활성|schedule|interval|enabled", re.I)
 
 
-def _nsx_backup(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _nsx_backup(c: _Call) -> Optional[Route]:
     """"NSX Manager 백업 주기/설정 여부" asked of Operations or vCenter is NSX's own backup configuration.
     The route's own words and exclusions decide whether NSX answers it (`nsx_asks_backup_setting`: a how-to, a restore, a
     failure, another product's backup are not); the setting words decide whether it is moved."""
-    if (source in ("ops_query", "vcenter_query") and "nsx_query" in mounted_tools and not named
-            and _NSX_BACKUP_SETTING.search(request) and backends.nsx_asks_backup_setting(request)):
+    if (c.source in ("ops_query", "vcenter_query") and "nsx_query" in c.mounted_tools and not c.named
+            and _NSX_BACKUP_SETTING.search(c.request) and backends.nsx_asks_backup_setting(c.request)):
         return [("nsx_query", "nsx backup")]
     return None
 
 
-def _nsx_only(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _nsx_only(c: _Call) -> Optional[Route]:
     """An NSX-only subject asked of another product's query tool goes to NSX, the sentence unchanged.
     A how-to too: vCenter's bundle has no NSX KB, so "전송 노드 Unknown 해결 방법" answered KB 318642
     there (A's review of #130, L1); nsx_query searches its own documents."""
-    if (source in ("ops_query", "vcenter_query") and "nsx_query" in mounted_tools
-            and not named and _NSX_ONLY.search(request)):
+    if (c.source in ("ops_query", "vcenter_query") and "nsx_query" in c.mounted_tools
+            and not c.named and _NSX_ONLY.search(c.request)):
         return [("nsx_query", "nsx subject")]
     return None
 
 
-def _segment_vms(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+# "ks-nsx9-edge-01 어느 호스트에 떠 있어?" asked of nsx_query (159, 12-29) was a KB on the transport node's state: which ESXi host an
+# Edge node's VM runs on is vCenter's placement. One name and nothing but the asking.
+_ON_WHICH_HOST = re.compile(r"\s*(?P<name>[A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:엣지|edge)?\s*(?:노드|node|vm)?\s*(?:은|는|이|가)?\s*(?:지금|현재)?\s*(?:어느|어떤|무슨)\s*(?:esxi?\s*)?호스트\s*(?:에서?|위에)?\s*"
+                            r"(?:떠|올라가|올라|돌고|돌아가고|실행\s*중이|배치돼|배치되어|있)?\s*(?:있(?:어(?:요)?|나(?:요)?|니|는지|습니까)|(?:이)?야|인가요)?"
+                            r"\s*(?:(?:알려|보여)\s*(?:줘(?:요)?|주세요))?\s*[?.!]*\s*", re.I)
+VM_HOST = "vm host"
+
+
+def _vm_host(c: _Call) -> Optional[Route]:
+    """Which host a named VM (an Edge node's is one) runs on, asked of nsx_query: vCenter's."""
+    m = _ON_WHICH_HOST.fullmatch(c.request) if c.source == "nsx_query" and "vcenter_query" in c.mounted_tools else None
+    if (m and _NAME_WORD.fullmatch(m.group("name")) and not re.fullmatch(r"esxi?-?\d+[a-z]?(?:\..+)?", m.group("name"), re.I) and not _TIER_TOKEN.fullmatch(m.group("name")) and not _IPV4.fullmatch(m.group("name"))
+            and (not c.named or c.target_name.strip().lower() == m.group("name").lower())):
+        return [("vcenter_query", VM_HOST)]
+    return None
+
+
+# "NSX 인증서 만료일", "NSX 인증서 중 60일 안에 만료되는 것" asked of nsx_query (159, 12-29) opened a KB on another certificate. NSX's are in
+# Operations' fleet certificate list. The dates alone: how to replace one is a document's, an alarm on one is NSX's own.
+_NSX_CERT_DATES = re.compile(
+    r"\s*(?:nsx(?:-t)?(?:\s*(?:manager|매니저))?)\s*(?:의\s*)?인증서(?:들)?\s*(?:의|은|는|이|가|중(?:에서?|에)?)?\s*"
+    r"(?:(?:\d{1,3}\s*(?:일|주|개월|달)|한\s*달|이번\s*달)\s*(?:안에|이내(?:에)?|내에?)?\s*)?(?:언제\s*)?"
+    r"만료(?:일(?:자)?|\s*(?:날짜|예정일|시점|기한))?\s*(?:되는|될|돼|되나요|예정인?|임박(?:한)?|인|이|은|는|을|를)?\s*(?:인증서|것|거|게)?\s*(?:은|는|이|가|만)?\s*"
+    r"(?:언제(?:야|예요|인가요)?|며칠\s*남았(?:어|나요)|있(?:어(?:요)?|나(?:요)?)|(?:알려|보여)\s*(?:줘(?:요)?|주세요)|확인\s*(?:해\s*줘)?|목록)?\s*(?:(?:알려|보여)\s*(?:줘(?:요)?|주세요))?\s*[?.!]*\s*", re.I)
+NSX_CERTS = "nsx certificates"
+
+
+def _nsx_certs(c: _Call) -> Optional[Route]:
+    """When NSX's certificates expire, asked of nsx_query: Operations' certificate list (NSX's own server reads none)."""
+    if (c.source == "nsx_query" and "ops_query" in c.mounted_tools and not c.named and _NSX_CERT_DATES.fullmatch(c.request)):
+        return [("ops_query", NSX_CERTS)]
+    return None
+
+
+def _segment_vms(c: _Call) -> Optional[Route]:
     """"seg-test 와 연결된 VM 보여줘" asked of nsx_query came back no_match ("NSX 서버가 답하는 항목에 없습니다"):
     the VMs on a segment are vCenter's, from the port group of the same name (159, 2026-11-05)."""
-    if (source in ("nsx_query", "ops_query") and "vcenter_query" in mounted_tools
-            and asks_segment_vms(request)):
+    if (c.source in ("nsx_query", "ops_query") and "vcenter_query" in c.mounted_tools
+            and asks_segment_vms(c.request)):
         return [("vcenter_query", "segment vms")]
     return None
 
 
-def _login_events_stay(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _login_events_stay(c: _Call) -> Optional[Route]:
     """Login failures and lockouts, once the model has sent them to vcenter_query, stay there: _LOGIN_FAIL took
     "bxadm@sample.local 로그인 실패 이력" for log lines and moved it to Logs, so no path reached vCenter's
     event sweep (vim_client login_failures) at all (A's H1 on #165, reproduced on 159 with Logs mounted).
     Not changed: sentences asked of ops_query/nsx_query (Logs answers them from the lines, #165's table),
     a log word, a host ("esx09 로그인 실패": hostd's lines carry SSH and DCUI logins the events lack) and the
     log-search verbs of the showcase ("최근 10분 vCenter 에서 로그인 실패한 기록 찾아줘" is Logs')."""
-    if (source == "vcenter_query" and logs_mounted(mounted_tools) and not is_how_to(request)
-            and not _SWEEP_VC_NOT.search(request) and not _LOGIN_LOG_WORD.search(request)
-            and backends.vcenter_sweep_key(request) == "login_failures"):
+    if (c.source == "vcenter_query" and logs_mounted(c.mounted_tools) and not is_how_to(c.request)
+            and not _SWEEP_VC_NOT.search(c.request) and not _LOGIN_LOG_WORD.search(c.request)
+            and backends.vcenter_sweep_key(c.request) == "login_failures"):
         return []
     return None
 
@@ -3700,7 +4591,7 @@ def log_disk_unread(request: str, target: str, kind: str) -> Dict[str, Any]:
             "used": {"route": LOG_DISK, "asked": target, "returned": f"failed: {kind}"}}
 
 
-def _log_disk(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _log_disk(c: _Call) -> Optional[Route]:
     """A full log partition ("/storage/log 가 꽉 찼어") goes to the product's documents from any tool, vcenter_query itself
     included: there its "로그·이벤트" topic refused the bare symptom before the document check ran (#513 -- A's part
     is that check), and from logs_query it was read as a search of every host's lines. NSX's own partitions go to
@@ -3710,105 +4601,151 @@ def _log_disk(source, request, args, last_product, mounted_tools, last_kb, targe
     it ended in a refusal that sent the model in a circle (R528-2). The name is dropped (LOG_DISK in _DROP_NAME).
     Only the tools a question is asked of: `request` is also an argument of logs_correlate and ops_get_metric, whose
     calls are not sentences to re-route (R528-6)."""
-    if source not in QUERY_TOOLS + ("logs_query", "logs_incident") or not asks_log_disk(request):
+    if c.source not in QUERY_TOOLS + ("logs_query", "logs_incident") or not asks_log_disk(c.request):
         return None
-    docs = "nsx_query" if _NSX_WORD.search(request) or _NSX_ONLY.search(request) else "vcenter_query"
-    if docs not in mounted_tools:
+    docs = "nsx_query" if _NSX_WORD.search(c.request) or _NSX_ONLY.search(c.request) else "vcenter_query"
+    if docs not in c.mounted_tools:
         return None
     return [(docs, LOG_DISK)]
 
 
-def _other_log_docs(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _other_log_docs(c: _Call) -> Optional[Route]:
     """"VCF Operations 로그 파티션 정리 문서 찾아줘" -- the chip under another product's full log partition (#768 G-51): the
     documents searched by that product's name, its page or "찾지 못했습니다" (logdiskother). Above _log_disk, which would
     open the vCenter appliance's /storage/log article for these words again, as if it were the product's."""
-    if source not in QUERY_TOOLS + ("logs_query", "logs_incident") or "vcenter_query" not in mounted_tools:
+    if c.source not in QUERY_TOOLS + ("logs_query", "logs_incident") or "vcenter_query" not in c.mounted_tools:
         return None
-    if logdiskother.chip_pressed(request) is None:
+    if logdiskother.chip_pressed(c.request) is None:
         return None
     return [("vcenter_query", OTHER_LOG_DOCS)]
 
 
-def _logs(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _logs(c: _Call) -> Optional[Route]:
     """The logs routes: an alert plus its logs (logs_incident, with logs_query second), log lines, a
     network change asked about after the fact, a cause with a target. Logs first: "어젯밤 유지보수 모드
     사전 점검 실패 원인" is a question about what happened, not a new check (full review 2026-10-15)."""
-    routed = source in QUERY_TOOLS
-    logs: List[Tuple[str, str]] = []
-    if routed and logs_mounted(mounted_tools):
+    routed = c.source in QUERY_TOOLS
+    logs: Route = []
+    if routed and logs_mounted(c.mounted_tools):
         # An alert plus its logs is logs_incident's question, whichever
         # query tool the model picked.
-        if asks_for_alert_logs(request):
+        if asks_for_alert_logs(c.request):
             logs.append(("logs_incident", "alert+logs"))
-        if asks_for_log_search(request):
+        if asks_for_log_search(c.request):
             logs.append(("logs_query", "log lines"))
     # Not from nsx_query: NSX's own changes are not in these host events (QA M3). Not a cause question:
     # logs_incident's analysis keeps it (QA M1).
-    if (not logs and source != "nsx_query" and (source in QUERY_TOOLS or source.startswith("ops_"))
-            and logs_mounted(mounted_tools) and asks_config_change_log(request)
-            and not asks_for_cause(request, named)):
+    if (not logs and c.source != "nsx_query" and (c.source in QUERY_TOOLS or c.source.startswith("ops_"))
+            and logs_mounted(c.mounted_tools) and asks_config_change_log(c.request)
+            and not asks_for_cause(c.request, c.named)):
         logs.append(("logs_query", CONFIG_CHANGE))
-    if routed and logs_mounted(mounted_tools):
-        if not logs and asks_for_cause(request, named):
+    if routed and logs_mounted(c.mounted_tools):
+        if not logs and asks_for_cause(c.request, c.named):
             logs.append(("logs_incident", "cause"))
     if logs:
         return logs
     return None
 
 
-def _vsan_precheck(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _vsan_precheck(c: _Call) -> Optional[Route]:
     """"호스트를 유지보수 모드로 넣으면 데이터 이동량" asked of Operations or NSX is vSAN's pre-check, which
     vcenter_query runs (asks_for_maintenance_precheck; 2026-10-15 lab)."""
-    if (source in ("ops_query", "nsx_query") and "vcenter_query" in mounted_tools
-            and asks_for_maintenance_precheck(request)):
+    if (c.source in ("ops_query", "nsx_query") and "vcenter_query" in c.mounted_tools
+            and asks_for_maintenance_precheck(c.request)):
         return [("vcenter_query", "vsan pre-check")]
     return None
 
 
-def _vsan_rebuild(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _vsan_rebuild(c: _Call) -> Optional[Route]:
     """The vSAN rebuild reserve ("사용률 70% 초과 ... 리빌드 용량 부족 ... 리스크 점검", sweep 원문 4번) is
     Operations' vsan_groups table. Asked of vcenter_query, the 70% in it made the datastore list the answer
     (A's M2 on #165); the vsan word and a rebuild word together are enough to hand it over."""
-    if (source in ("vcenter_query", "nsx_query") and "ops_query" in mounted_tools
-            and _VSAN_REBUILD.search(request) and not is_how_to(request)
-            and not asks_for_maintenance_precheck(request)):
+    if (c.source in ("vcenter_query", "nsx_query") and "ops_query" in c.mounted_tools
+            and _VSAN_REBUILD.search(c.request) and not is_how_to(c.request)
+            and not asks_for_maintenance_precheck(c.request)):
         return [("ops_query", "vsan rebuild")]
     return None
 
 
-def _datastore_space(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _datastore_space(c: _Call) -> Optional[Route]:
     """After the pre-check: "유지보수 모드 남는 용량" is that check, not a list. Unnamed only: vCenter
     answers the list, and one named datastore has no vCenter path that answers its space (the
     routing baseline's "ds detail" is no_match) while ops_get_metric reads it by name."""
-    if (source.startswith("ops_") and "vcenter_query" in mounted_tools
-            and (not named or _DS_KIND_NAME.fullmatch(target_name.strip()))
-            and asks_datastore_space_list(request)):
+    if (c.source.startswith("ops_") and "vcenter_query" in c.mounted_tools
+            and (not c.named or _DS_KIND_NAME.fullmatch(c.target_name.strip()))
+            and asks_datastore_space_list(c.request)):
         return [("vcenter_query", DATASTORE_SPACE)]
     return None
 
 
-def _host_certs(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _host_certs(c: _Call) -> Optional[Route]:
     """The hosts' own certificates are vCenter's host_certs sweep (asks_host_certs; 159, 2026-10-30)."""
-    if source.startswith("ops_") and "vcenter_query" in mounted_tools and not named and asks_host_certs(request):
+    if c.source.startswith("ops_") and "vcenter_query" in c.mounted_tools and not c.named and asks_host_certs(c.request):
         return [("vcenter_query", "host certs")]
     return None
 
 
-def _sweep_vcenter(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+# "STS 인증서 만료일" asked of ops_query (158, 12-28) was Operations' certificate list, which has no STS certificate; "평가판으로 도는 호스트
+# 있어?" its host list, which has no licence. vCenter decides whether it answers the sentence; the words here keep the move to
+# these two subjects, and another product's word keeps Operations' own certificates and licences with it.
+_STS_WORD = re.compile(r"(?<![a-z])sts(?![a-z])|토큰\s*서명", re.I)
+_EVALUATION = re.compile(r"평가판|평가\s*모드|(?<![a-z])evaluation(?![a-z])", re.I)
+_EVALUATED = re.compile(r"호스트(?:들)?|(?<![a-z])(?:hosts?|esxi?\d*|vcenter|vsphere)(?![a-z])", re.I)
+# What may stand beside those two: what is left is empty, or the sentence asks something else of the hosts ("평가판 호스트 CPU 사용률",
+# "지난달 평가판이던 호스트", "평가판 만료되면 호스트 어떻게 돼?" were answered with the licence table; QA of this rung).
+_EVALUATION_ASKED = re.compile(
+    r"(?:라이[선센]스|상태|모드|도는|돌아가는|돌고|쓰는|쓰고|사용하는|사용\s*중인|있는|중인|인|목록|리스트|현재|지금|전체|모든|어떤|어느|몇|(?:몇\s*)?대(?:야|예요|인가요|인지)?|것|거"
+    r"|남은|기간|만료일|언제|이름|혹시|우리|있어|있나|있는지|있습니까|이야|야|인가|인지|맞아|좀|(?:보여|알려|확인|조회|찾아)?(?:해)?(?:줘|주세요|줄래)?"
+    r"|licen[cs]es?|mode|running|using|on|with|in|is|are|any|which|what|list|show|me|the|a|an|there|do|we|have)"
+    r"(?:으로|로|이|가|은|는|을|를|의|에|만|요)?", re.I)
+_OTHER_OWN = re.compile(r"(?<![a-z])(?:vcf|sddc|nsx|avi|aria|operations|ops|fleet)(?![a-z])|플릿|오퍼레이션", re.I)
+_STS_NAME = re.compile(r"(?:vcenter\s*)?sts(?:\s*인증서)?|인증서|certificates?|vcenter", re.I)
+
+
+def _sts_certs(c: _Call) -> Optional[Route]:
+    """The STS signing certificate is in vCenter's own table only (see _STS_WORD)."""
+    if (_from_ops(c, _STS_NAME) and _STS_WORD.search(c.request) and not _OTHER_OWN.search(c.request)
+            and backends.vcenter_reads_certificates(c.request)):
+        return [("vcenter_query", STS_CERTS)]
+    return None
+
+
+def asks_evaluation_hosts(request: str) -> bool:
+    """Which hosts (or the vCenter) run on the evaluation licence, and nothing else (_EVALUATION_ASKED)."""
+    rest, hosts = opsown._ESX.subn(" ", request or "")
+    rest, evaluated = _EVALUATION.subn(" ", rest)
+    rest, said = _EVALUATED.subn(" ", rest)
+    # A word taken out leaves its particle as a token of its own ("평가판으로", "호스트가").
+    left = [t for t in re.split(r"[\s?.!,~]+", rest) if t and not _PARTICLE.fullmatch(t) and not _EVALUATION_ASKED.fullmatch(t)]
+    return bool(evaluated and (hosts or said)) and not left
+
+
+_PARTICLE = re.compile(r"으로|로|이|가|은|는|을|를|의|에|중|중에|중에서", re.I)
+
+
+def _evaluation(c: _Call) -> Optional[Route]:
+    """The hosts that run on the evaluation licence are in vCenter's licence table only (see _STS_WORD)."""
+    if (_from_ops(c, _HOST_KIND_NAME) and asks_evaluation_hosts(c.request)
+            and backends.vcenter_reads_licenses(c.request)):
+        return [("vcenter_query", EVALUATION)]
+    return None
+
+
+def _sweep_vcenter(c: _Call) -> Optional[Route]:
     """The sweep fleet queries (docs/fleet-sweeps-20261102.md): Tools status, host builds, fault domains and login
     events are vCenter's whichever of Operations' or Logs' tools the model picked; the login events
     leave Logs alone (Logs answers them from the log lines too). A name stays with the sentence."""
-    if (not source.startswith("vcenter_") and "vcenter_query" in mounted_tools and not is_how_to(request)
-            and not _SWEEP_VC_NOT.search(request)):
-        sweep = backends.vcenter_sweep_key(request)
-        if sweep == "vm_uptime" and not _VM_UPTIME_OWN.search(request):
+    if (not c.source.startswith("vcenter_") and "vcenter_query" in c.mounted_tools and not is_how_to(c.request)
+            and not _SWEEP_VC_NOT.search(c.request)):
+        sweep = backends.vcenter_sweep_key(c.request)
+        if sweep == "vm_uptime" and not _VM_UPTIME_OWN.search(c.request):
             # "서버 업타임", "가동시간 알려줘" asked of Operations or Logs are not a VM's question:
             # Operations has its uptime metric (sys|uptime_latest), and the VM table would answer a host
             # or an appliance (A on #741). Only a VM word or a VM's power-on phrase moves them -- not the `name`
             # argument: esx08, a cluster or a vCenter in it went to the VM table, while the same name in the
             # sentence stayed with Operations (A's re-review 3 on #741).
             return None
-        if sweep and not (sweep == "login_failures" and source.startswith("logs_")):
+        if sweep and not (sweep == "login_failures" and c.source.startswith("logs_")):
             return [("vcenter_query", f"sweep {sweep}")]
     return None
 
@@ -3817,74 +4754,218 @@ _VM_UPTIME_OWN = re.compile(r"\bvms?\b|vm\s*(?:들|의|이|가|을|를|은|는)|
                             r"언제\s*(?:켜|부팅|재부팅|기동)|부팅된\s*지|기동됐|power\s*-?\s*on|파워\s*온", re.I)
 
 
-def _sweep_nsx(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _ip_owner(c: _Call) -> Optional[Route]:
+    """"192.168.201.8 업타임", "192.168.201.59 는 어떤 VM이야?" are vCenter's (admin, 12-24): only it has both the hosts' vmk and the VMs'
+    guest addresses. Operations gave every host's uptime for an address it has no object by. Asked of vCenter it stays: _host_uptime
+    would send it away. A legacy vCenter named by its address stays as it was."""
+    if "vcenter_query" not in c.mounted_tools:
+        return None
+    # The model asked ni_query for "192.168.201.119 업타임" and NI said it has no uptimes (159, 12-25). Avi keeps all of them: the address may be
+    # a VIP, which vCenter does not know ("10.0.0.11 는 어떤 VM이야?" lost its virtual service, QA of 4597ba8f). NSX, whose uplinks and gateways
+    # have addresses too, and Logs give up an uptime only.
+    if not (c.source == "vcenter_query" or c.source.startswith(("ops_", "ni_"))
+            or c.source in ("nsx_query", "logs_query") and _UPTIME_ASKED.search(f"{c.request} {c.target_name}")):
+        return None
+    if not backends.vcenter_ip_owner(c.request, c.target_name) or targets_mod.legacy_named(targets_mod.configured(), c.request, c.target_name):
+        return None
+    return [] if c.source == "vcenter_query" else [("vcenter_query", IP_OWNER)]
+
+
+IP_OWNER = "ip owner"
+HOST_UPTIME = "host uptime"
+FUTURE_ASIDE = "바로 앞의 답(아직 오지 않은 기간)에는 이어 볼 것이 없어, 그 앞에 보던 것을 이어서 보여 드립니다."
+_UPTIME_ASKED = re.compile(r"업\s*타임|가동\s*(?:시간|기간|일수)|\buptime\b", re.I)
+# A host said as a host: the kind word, the product word ("esxi 의 업타임"), or a host-shaped name -- esx08,
+# esx08.rainbow.lab, esxi01, esxi-01.corp.local, ks-esx01. Not a name that only starts like one: "esx08-holodeck-911"
+# is a VM.
+_HOST_NAME = r"(?<![a-z0-9_.-])(?:[a-z0-9]+-)*esxi?-?\d+[a-z0-9]*(?:\.[a-z0-9.-]+)?(?![a-z0-9_-])"
+_HOST_SAID = re.compile(r"호스트|(?<![a-z0-9_.-])(?:esxi?|hosts?)(?![a-z0-9_-])|" + _HOST_NAME, re.I)
+# The sentence is an allow-list (QA r1 F-1 on #1167): with the host names, host words and uptime words taken off, only the
+# words below -- asking, ranking, threshold and trend words Operations' uptime answers read (#956 O-59) -- and particles
+# may be left. The first cut moved every sentence holding the two words: "esx08 업타임 말고 상태 알려줘", "호스트 업타임
+# 말고 버전 알려줘", "esx08 상태와 버전, 업타임" and "호스트 인증서와 업타임" all lost vCenter's answer to an Operations
+# "not found". One word outside the list and the sentence stays where the model sent it.
+# Only what Operations was seen to answer on 158 (12-23): "esx08 업타임", "호스트별 업타임 보여줘", "업타임 긴 호스트 3대" give System
+# Uptime; "esx08 업타임 추이" came back as the CPU usage trend, so 추이 is not in the list. Operations answers it with the uptime
+# now since #1192, and the sentence still gets there: vCenter hands a trend over as it does any other. "esx08 가동 기간" was
+# no_match then and is read as uptime since #1180 (uptime._WORD), so 가동 기간 is in the list again (admin's post-merge review
+# of #1167, P3).
+# A pointer before the host word ("이 호스트 업타임은?", "그 호스트 업타임", "해당 호스트 업타임") is part of the shape, and
+# _host_uptime moves such a sentence only with a host name in the `name` argument (see _HOST_POINTED).
+_UPTIME_SHAPE = re.compile(
+    r"(?<![가-힣a-z0-9])(?:이|그|해당)\s*(?=호스트|(?:esxi?|hosts?)(?![a-z0-9_-]))|"
+    + _HOST_NAME + r"|호스트(?:들)?|(?<![a-z0-9_.-])(?:esxi?|hosts?)(?![a-z0-9_-])"
+    r"|업\s*타임|가동\s*(?:시간|기간|일수)|\buptime\b"
+    r"|알려\s*(?:줘요?|주세요|줄래)|보여\s*(?:줘요?|주세요|줄래)|확인\s*(?:해\s*(?:줘요?|주세요))?|정리\s*(?:해\s*(?:줘요?|주세요))?"
+    r"|얼마나?\s*(?:돼|됐어|됐나요|되나요|되었어|인가요|야)?|몇\s*(?:일|시간)(?:째|이야|인가요|이나)?|어때|어떻게\s*(?:돼|되나요)"
+    r"|현재|지금|각각?|모든|전체|목록|리스트|현황|정보|값|시간|표로"
+    r"|별(?:로)?|가장|제일|긴|짧은|오래된|오래|순(?:으로|서)?|정렬|상위|하위|\btop\b|\blongest\b|\bshortest\b"
+    r"|\d+\s*(?:대|개|일|시간|주|days?|hours?|d|h)?|넘은|넘는|넘긴|이상|초과|미만|이하|인|된|것"
+    r"|\b(?:show|me|list|what|is|are|the|of|for|all|please|by|per|each|current|and)\b|\bwhat's\b", re.I)
+_UPTIME_LEFT = re.compile(r"[\s?.!,~·:;'\"()\[\]/-]+|[은는이가을를의에도과와랑로만들좀]")
+
+
+# "이 호스트 업타임은?" after "esx08 정보": which host a pointer means is vCenter's memory (vcenter_mcp.pointing), and the
+# gateway cannot read it. The sentence was moved without a name ("이" is a particle to _UPTIME_LEFT) and Operations answered
+# every host's table for the one host asked -- a wrong answer that looks right. With "그"·"해당" the same question stayed with
+# vCenter whatever the model sent. Now the three are one: moved when the model sent the host as `name` (it travels), and
+# left with the tool the model chose when it did not (admin's post-merge review of #1167, P3).
+# What counts as the host in `name` is any name that is not a kind word, a product word or the pointer itself
+# (_names_a_host). The first cut took only the esx shape (_HOST_NAME), and "이 호스트 업타임은?" + name="10.10.10.8" or
+# "호스트01" -- a site that registers its ESXi by address -- lost the uptime main answered (QA of #1203, U-1). Which
+# names are a host's is the allow-list's call as before (_host_uptime_only reads the name too): "bvx-testvm02" and
+# "ks-mgmt-cl01" never reach this check.
+_HOST_POINTED = re.compile(r"(?<![가-힣a-z0-9])(?:이|그|해당)\s*(?:호스트|(?:esxi?|hosts?)(?![a-z0-9_-]))", re.I)
+
+
+_POINTER_WORDS = frozenset({"이", "그", "해당", "저"})
+# "이 서버 업타임", "저 호스트 업타임", "이거 업타임" + name=esx08 (#1195): no_match, the host's state without its uptime, or the VMs on it. "서버",
+# "장비" and "이거" are a host's only by the name beside them, so only an esx-shaped one counts -- name="bvx-testvm01" is that VM's uptime.
+_POINTED_BY_NAME = re.compile(r"(?<![가-힣a-z0-9])(?:(?:이|그|저|해당)\s*(?:서버|장비|호스트)|(?:이|그|저)(?:거|것|건))(?=\s|은|는|의|이|가|$)", re.I)
+
+
+def _said_as_host(request: str, name: str) -> str:
+    """The sentence with its pointer said as "호스트", when the `name` beside it is a host's by its shape."""
+    if not re.fullmatch(_HOST_NAME, (name or "").strip(), re.I) or re.search(_HOST_NAME, request, re.I):
+        return request
+    return _POINTED_BY_NAME.sub("호스트", request, count=1)
+
+
+def _names_a_host(name: str) -> bool:
+    """The `name` beside a pointed host says an object: not empty, and not only kind, product and pointer words
+    ("호스트", "esxi 호스트", "이 호스트")."""
+    # "이호스트", "이 호스트의": the pointer written together, or with its particle.
+    text = re.sub(r"(?<![가-힣a-z0-9])(이|그|저|해당)(?=(?:호스트|서버|장비|esxi?|host)(?:들)?(?:의|은|는)?(?:\s|$))", r"\1 ", name.strip().lower())
+    words = [w for w in (re.sub(r"(?<=[트버비])(?:의|은|는)$", "", w) for w in text.split()) if w not in _POINTER_WORDS]
+    return bool(words) and not all(w in _PRODUCT_WORDS or w in _HOST_KIND_WORDS or w in _ALL_WORDS for w in words)
+
+
+def _host_uptime_only(text: str) -> bool:
+    """The whole sentence is a host's uptime question: nothing is left once the shape's words are taken off."""
+    return not _UPTIME_LEFT.sub("", _UPTIME_SHAPE.sub(" ", text.lower()))
+
+
+def _host_uptime(c: _Call) -> Optional[Route]:
+    """A host's uptime asked of vcenter_query is Operations' (sys|uptime_latest): the reverse of _sweep_vcenter's
+    stay. Asked of ops_query the sentence already stayed there (A on #741), but the model also picks vcenter_query
+    for it, and vCenter has no host uptime -- on 159 "esx08 호스트 업타임 알려줘" ended in "상세 업타임 정보는 제공되지
+    않습니다" and "esxi 의 업타임 시간 알려줘" in "'esxi' 이라는 이름의 객체가 없습니다", while Operations answers both with
+    the hosts' System Uptime (#1161, B 12-22). Only when the whole sentence is that question (_host_uptime_only) and a
+    host is said as a host; a VM word or a power-on phrase is vCenter's VM table (_VM_UPTIME_OWN), a how-to is the
+    documents', a sentence naming a legacy vCenter stays -- Operations reads only the mounted one -- and so does one
+    asking every vCenter ("전체 환경 호스트 업타임", targets.asks_all: main asks all the registered ones, QA r1 F-2)."""
+    text = f"{_said_as_host(c.request, c.target_name)} {c.target_name}".strip()
+    if (c.source == "vcenter_query" and "ops_query" in c.mounted_tools and _UPTIME_ASKED.search(text)
+            and _HOST_SAID.search(text) and not _VM_UPTIME_OWN.search(text) and not is_how_to(c.request)
+            and not targets_mod.asks_all(c.request)
+            and not targets_mod.legacy_named(targets_mod.configured(), c.request, c.target_name)
+            and _host_uptime_only(text)):
+        # A host named in the sentence is moved only when Operations reads that very name there (uptime.named): its reader is
+        # narrower than this allow-list, and a sentence it does not take as named lost the name -- "esx08 호스트 업타임 보여줘요"
+        # came back as every host's table (Codex on #1167, 12-23). A name sent as the `name` argument travels with the call.
+        said = re.search(_HOST_NAME, c.request, re.I)
+        if said and backends.ops_uptime_named(c.request).lower() != said.group().lower():
+            return None
+        if _HOST_POINTED.search(f"{c.request} {c.target_name}") and not said and not _names_a_host(c.target_name):
+            return None                     # a pointer and no host to send: see _HOST_POINTED
+        return [("ops_query", HOST_UPTIME)]
+    return None
+
+
+_POOL_MEMBERS = re.compile(r"(?:풀|(?<![a-z])pool)\s*(?:의\s*)?(?:멤버|members?)", re.I)
+_AVI_VS_SAID = re.compile(r"(?<![A-Za-z0-9_-])(?:avi|alb|vs|vip)(?![A-Za-z0-9_-])|가상\s*서비스|virtual\s*services?", re.I)
+_NSX_LB_SAID = re.compile(r"nsx|(?<![a-z])lb(?![a-z])|로드\s*밸런|load\s*balanc|가상\s*서버|virtual\s*server|세션", re.I)
+
+
+_OPS_NODE = re.compile(r"(?:^|[-_.\d])ops\d*(?:[-_.]|$)", re.I)
+
+
+def _names_operations(request: str, name: str = "") -> bool:
+    """Whether the sentence is of an Operations node: "ks-ops root 비밀번호 만료일" (159, 12-29) was answered "NSX has no node user of that name",
+    for `root` is one of NSX's words too. The accounts of Operations are in Operations' own table. Never with NSX said beside it."""
+    text = f"{request or ''} {name or ''}"
+    if re.search(r"nsx", text, re.I):
+        return False
+    own = infra._ops_host().lower()
+    said = [_NAME_PARTICLE.sub("", m.group(0)).lower() for m in _NAME_WORD.finditer(text)]
+    return any(w in (own, infra._short(own)) or _OPS_NODE.search(infra._short(w)) for w in said)
+
+
+def _sweep_nsx(c: _Call) -> Optional[Route]:
     """The sweep NSX routes: LB configuration, the node password policy, the host switch mode (NSX on
     DVPG) and the node OS asked of vcenter_query or ops_query. Only with an NSX word of their own
     (QA F2): "비밀번호 만료 임박 계정" is Operations' VCF-account password answer, "DVPG 목록" vCenter's
     portgroup table, "비밀번호 정책" alone may be SSO's."""
-    if (not source.startswith("nsx_") and "nsx_query" in mounted_tools and not is_how_to(request)
-            and _SWEEP_NSX_OWN.search(request) and not _SWEEP_NSX_NOT.search(request)):
-        sweep = backends.nsx_sweep_key(request)
+    if (c.source == "avi_query" and _POOL_MEMBERS.search(c.request) and _AVI_VS_SAID.search(c.request)
+            and not _NSX_LB_SAID.search(c.request)):
+        # The model chose Avi and the sentence says a virtual service: "풀 멤버 172.30.0.2 는 어느 VS 뒤에 있어?" came back as NSX's
+        # 100 pools (159, 12-29). "다운된 풀 멤버 있어?" with neither word stays NSX's, as the admin decided.
+        return None
+    if (not c.source.startswith("nsx_") and "nsx_query" in c.mounted_tools and not is_how_to(c.request)
+            and _SWEEP_NSX_OWN.search(c.request) and not _SWEEP_NSX_NOT.search(c.request)):
+        sweep = backends.nsx_sweep_key(c.request)
+        if sweep == "node_password_policy" and _names_operations(c.request, c.target_name):
+            return [("ops_query", "Operations node password")] if not c.source.startswith("ops_") and "ops_query" in c.mounted_tools else None
         if sweep:
             return [("nsx_query", f"sweep {sweep}")]
     return None
 
 
-def _datastore_usage(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _datastore_usage(c: _Call) -> Optional[Route]:
     """"데이터스토어 사용률 80% 이상", "데이터스토어 사용률 높은 순으로": the list's used_pct now. Asked
     of ops_query on 159 (2026-10-26) it reached Operations' metric path, which read 80 as GB.
     A trend, a period or a ranking stays Operations' (its usage-% top N and trend, #78)."""
-    if (source.startswith("ops_") and "vcenter_query" in mounted_tools
-            and (not named or _DS_KIND_NAME.fullmatch(target_name.strip()))
-            and asks_datastore_usage_now(request)):
+    if (c.source.startswith("ops_") and "vcenter_query" in c.mounted_tools
+            and (not c.named or _DS_KIND_NAME.fullmatch(c.target_name.strip()))
+            and asks_datastore_usage_now(c.request)):
         return [("vcenter_query", DATASTORE_USAGE)]
     return None
 
 
-def _space_users_after_vcenter(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _space_users_after_vcenter(c: _Call) -> Optional[Route]:
     """"왜 공간이 부족해?" with no name, right after a vCenter answer (its datastore list or the
     KB it led to): vCenter remembers the datastore and answers with the VMs on it. Asked of
     ops_query on 159 (2026-10-26) it was the cluster capacity forecast. Only after vCenter:
     with no such context vCenter would ask which datastore, no better than today's answer."""
-    if (source != "vcenter_query" and "vcenter_query" in mounted_tools and not named
-            and last_product == "vcenter" and vcenter_asks_space_users(request)):
+    if (c.source != "vcenter_query" and "vcenter_query" in c.mounted_tools and not c.named
+            and c.last_product == "vcenter" and vcenter_asks_space_users(c.request)):
         return [("vcenter_query", DATASTORE_USERS)]
     return None
 
 
-def _space_users_named(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _space_users_named(c: _Call) -> Optional[Route]:
     """With the datastore named in the sentence ("esx10-datastore-bay9 데이터스토어 사용률이 높은 이유가
     뭐야?", rehearsal 2026-10-30) no earlier answer is needed: the model sent it to ops_get_metric,
     which answered a 24-hour usage trend. The VMs on it are vCenter's answer whatever came before."""
-    if (source != "vcenter_query" and "vcenter_query" in mounted_tools
+    if (c.source != "vcenter_query" and "vcenter_query" in c.mounted_tools
             # "sc-nfs01-ds 사용률이 높은 이유": "-ds" followed by a space is a datastore name too (A's L2 on #150).
             # "sc-nfs01-ds에 연결된 VM들의 디스크 사용량" (159, 11-02 12:57; #166): Hangul is \w, so "\b" never
             # falls between "ds" and a particle -- the lookahead vCenter's own rule uses (A's review of #111).
-            and re.search(r"데이터스토어|datastore|(?:^|[-_])ds(?![a-z0-9])", request + " " + target_name, re.I)
-            and vcenter_asks_space_users(request)):
+            and re.search(r"데이터스토어|datastore|(?:^|[-_])ds(?![a-z0-9])", c.request + " " + c.target_name, re.I)
+            and vcenter_asks_space_users(c.request)):
         return [("vcenter_query", DATASTORE_USERS)]
     return None
 
 
-def _physical_topology(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _physical_topology(c: _Call) -> Optional[Route]:
     """"물리 토폴로지" asked of nsx_query or ops_query drew their own pictures (159, 2026-10-21): the
     vmnic-to-switch picture is vcenter_query's (asks_physical_topology)."""
-    if (source in ("ops_query", "nsx_query") and "vcenter_query" in mounted_tools
-            and asks_physical_topology(request)):
+    if (c.source in ("ops_query", "nsx_query") and "vcenter_query" in c.mounted_tools
+            and asks_physical_topology(c.request)):
         return [("vcenter_query", "physical topology")]
     return None
 
 
-def _network_topology(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _network_topology(c: _Call) -> Optional[Route]:
     """The fleet's network picture is NSX's (asks_network_topology; issue #94 item 3) -- after the physical
     one above, before an object's own picture (the VM probe below)."""
-    if (source in ("ops_query", "vcenter_query") and "nsx_query" in mounted_tools and not named
-            and asks_network_topology(request)):
+    if (c.source in ("ops_query", "vcenter_query") and "nsx_query" in c.mounted_tools and not c.named
+            and asks_network_topology(c.request)):
         return [("nsx_query", "network topology")]
     return None
 
 
-def _topology(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _topology(c: _Call) -> Optional[Route]:
     """A named object's picture and the relationship chart.
 
     logs_correlate too: the agent sent "ks-mgmt-cl01 관계 보여줘" there (159, 2026-10-20) -- but only a
@@ -3895,42 +4976,42 @@ def _topology(source, request, args, last_product, mounted_tools, last_kb, targe
     NICs, port groups, NSX segment -> Tier-1 -> Tier-0; 2026-10-21). Not for NSX's own objects
     asked of nsx_query, and from logs_correlate only a bare relationship sentence, as below.
     """
-    routed = source in QUERY_TOOLS
-    probe: List[Tuple[str, str]] = []
-    if "vcenter_query" in mounted_tools and (routed or source == "logs_correlate"):
-        vm_name = vm_topology_name(request, args, exclude=source != "vcenter_query")
-        if vm_name and source == "nsx_query" and _NSX_OBJECT_NAME.search(vm_name):
+    routed = c.source in QUERY_TOOLS
+    probe: Route = []
+    if "vcenter_query" in c.mounted_tools and (routed or c.source == "logs_correlate"):
+        vm_name = vm_topology_name(c.request, c.args, exclude=c.source != "vcenter_query")
+        if vm_name and c.source == "nsx_query" and _NSX_OBJECT_NAME.search(vm_name):
             vm_name = ""
-        if vm_name and source == "logs_correlate" and not bare_relation(request, vm_name):
+        if vm_name and c.source == "logs_correlate" and not bare_relation(c.request, vm_name):
             vm_name = ""
         if vm_name:
             probe = [("vcenter_query", "vm topology")]
-    if ("ops_query" in mounted_tools and asks_for_topology(request, named, target_name)
-            and (source == "vcenter_query"
-                 or (source == "logs_correlate" and bare_relation(request, target_name))
-                 or (source == "nsx_query" and not _RELATION.search(_without_names(request, target_name))
-                     and not object_name(request) and not target_name))):
+    if ("ops_query" in c.mounted_tools and asks_for_topology(c.request, c.named, c.target_name)
+            and (c.source == "vcenter_query"
+                 or (c.source == "logs_correlate" and bare_relation(c.request, c.target_name))
+                 or (c.source == "nsx_query" and not _RELATION.search(_without_names(c.request, c.target_name))
+                     and not object_name(c.request) and not c.target_name))):
         return probe + [("ops_query", "topology")]
     # Asked of vcenter_query with no move to make, vCenter decides itself (its VM path runs first).
-    if probe and source != "vcenter_query":
+    if probe and c.source != "vcenter_query":
         return probe
     return None
 
 
-def _vks_docs(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _vks_docs(c: _Call) -> Optional[Route]:
     """A VKS/Supervisor document question asked of vCenter: vCenter's search over the whole
     bundle picked "Upgrading to VCF Operations 9.1" for "VKS 클러스터 업그레이드 방법" and a
     certmgr section for "Troubleshooting vSphere Supervisor 문서 보여줘" (100-question
     run, 2026-10-17). ops_query searches the same KB among the Supervisor/VKS documents
     (vks.docs_answer); vCenter's own search has no VKS section to narrow to, so the move stays."""
-    if (source == "vcenter_query" and "ops_query" in mounted_tools and not args.get("name")
-            and _VKS_WORD.search(request.lower())
-            and (is_how_to(request) or re.search(r"문서|kb\b|가이드|매뉴얼|troubleshoot", request, re.I))):
+    if (c.source == "vcenter_query" and "ops_query" in c.mounted_tools and not c.args.get("name")
+            and _VKS_WORD.search(c.request.lower())
+            and (is_how_to(c.request) or re.search(r"문서|kb\b|가이드|매뉴얼|troubleshoot", c.request, re.I))):
         return [("ops_query", "vks docs")]
     return None
 
 
-def _kubernetes_alert_cause(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _kubernetes_alert_cause(c: _Call) -> Optional[Route]:
     """"파드가 계속 재시작되는 원인" asked of ops_query ended in VKS's "not supported here" while
     "CrashLoopBackOff 원인 로그" went to the logs (QA M13): a Kubernetes cause is the
     Supervisor's logs, which logs_query reads when the sentence names Kubernetes. Not a cause
@@ -3939,16 +5020,20 @@ def _kubernetes_alert_cause(source, request, args, last_product, mounted_tools, 
     "Supervisor 심각 문제 원인": ops_query's VKS answers no cause and pointed at logs_incident
     (159, 2026-10-19) -- send it there: the worst alert among the Supervisor's own objects and its
     nodes' logs (logs_incident scopes a Kubernetes sentence itself, #495)."""
-    routed = source in QUERY_TOOLS
-    low = request.lower()
-    if (routed and logs_mounted(mounted_tools) and _kubernetes_said(request) and _CAUSE.search(request)
-            # The 심각 rung is main's, untouched: excluding undelivered alerts there also took "심각 알림 메일 받았는데 원인" and
-            # "심각 알림 후 파드가 안 뜨는 원인" away from logs_incident (R678r3-1, three rounds); "심각 알림 왜 안 와" going
-            # there is main's known limit (#657 L-04b).
+    routed = c.source in QUERY_TOOLS
+    low = c.request.lower()
+    if (routed and logs_mounted(c.mounted_tools) and _kubernetes_said(c.request) and _CAUSE.search(c.request)
+            # A question about the alerts themselves is Operations' at every severity; only the cause of the fault an alert
+            # points at is the logs' (admin decision 11-21, #850 L-04b). The 심각 rung takes only the allow-list reading
+            # (_asks_alerts_themselves): a looser one moved "심각 알림 메일 받았는데 원인" and "심각 알림 후 파드가 안 뜨는 원인"
+            # away from logs_incident (R678r3-1), and a 20-character window with a block list moved thirty fault causes
+            # ("심각 알림 메모리 많이 쓰는 원인", "… etcd 리더 자주 바뀌는 원인") the same way (R906-1). The other severities
+            # keep main's two patterns and add the same allow-list reading.
+            and not _asks_alerts_themselves(c.request)
             and (_SEVERITY.search(low)
-                 or (_K8S_ALERT.search(low) and not _K8S_ALERT_NOT.search(request) and not _ALERTS_THEMSELVES.search(request)
-                     and not _ALERTS_UNDELIVERED.search(request)))
-            and not is_how_to(request) and not args.get("name")):
+                 or (_K8S_ALERT.search(low) and not _K8S_ALERT_NOT.search(c.request) and not _ALERTS_THEMSELVES.search(c.request)
+                     and not _ALERTS_UNDELIVERED.search(c.request)))
+            and not is_how_to(c.request) and not c.args.get("name")):
         return [("logs_incident", "kubernetes alert cause")]
     return None
 
@@ -3990,6 +5075,69 @@ _ALERTS_THEMSELVES = re.compile(_ALERT_LEAD + r"(?:없(?:는|어|이)|사라|많
                                 r"|몇\s*(?:개|건)|개수|건수|count)", re.I)
 
 
+# _asks_alerts_themselves: the words after the first alert word must be a judgement said OF the alert plus known filler,
+# nothing else (KOREAN-PHRASING-CHECKLIST principle 1). One unknown word -- a subject (메모리, etcd, 파드), a fault
+# (초과, 그대로인데, 사라지지), a clause (받았는데, 와서 보니) -- and the sentence is read as main reads it.
+_ALERT_HEAD = re.compile(r"(?<![a-z])(?:알림|알람|경보|alerts?|alarms?)(?![a-z])|(?<![가-힣])경고(?![가-힣])", re.I)
+_ALERT_TOKEN = re.compile(r"(?:알림|알람|경보|경고)(?:이|가|은|는|을|를|의|도|만)?|(?:alerts?|alarms?)", re.I)
+_ITSELF_JUDGE = re.compile(
+    # Too many: "많이 와/떠/울려", "많아", "자주 와", "계속 와/울려" (not "계속 떠 있는" -- an alert not clearing is the fault).
+    r"많이\s*(?:와요|와|오는|오고|옴|옵니다|오네|떠요|떠|뜨는|울려|울리는|발생(?:해|하는|함)?|들어와|들어오는|쌓여|쌓이는)"
+    r"|(?<![가-힣])많(?:아요|아|음|네|은|다)(?![가-힣])"
+    r"|자주\s*(?:와요|와|오는|옴|떠|뜨는|울려|울리는|발생(?:해|하는|함)?)"
+    r"|계속\s*(?:와요|와|오는|옴|울려|울리는|들어와|들어오는)"
+    r"|폭주(?:해|하는|함)?|(?<![a-z])(?:flood(?:ing)?|too\s+(?:many|often)|frequent)(?![a-z])"
+    r"|중복(?:으로)?\s*(?:와|오는|돼|되는|됨|발생)|반복(?:돼|되는|됨|해서|적으로)|늘어(?:난|났어|나는)|급증(?:해|한|함)?"
+    # Missing or not delivered.
+    r"|안\s*(?:와요|와|오는|오네|오나|옴|옵니다|왔어|왔다|왔음|뜨는|떠요|떠|뜬다|뜸|뜨네|뜨나|떴어|들어와|들어오는|들어오나|울려|울리는|울리나|나와|나오는|생겨|생기는)"
+    r"|오지\s*않(?:아|는|음|습니다|아요)?|(?:받지|수신)\s*(?:못|안)\s*(?:한|해|하는|함|했어|됨|돼)?|못\s*받(?:은|아|는|음|았어)?"
+    r"|안\s*(?:감|가요|가|갔어)(?![가-힣])|전달\s*안\s*(?:돼|됨|되는)|누락(?:돼|된|됨|되는)?|(?<![a-z])stopped(?![a-z])"
+    r"|(?<![가-힣])없(?:어요|어|는|음|다)(?![가-힣])|사라졌(?:어|다|음)?|사라진(?=\s*(?:이유|원인|거|$))"
+    r"|발송\s*(?:실패|안\s*(?:돼|됨|되는))|전송\s*실패"
+    r"|(?<![a-z])(?:not|never)\s+(?:being\s+)?(?:firing|fired|sent|received|showing|coming|arriving|triggered|raised|generated)(?![a-z])"
+    # Their settings and how many there are.
+    r"|(?<![가-힣])(?:설정|정의|규칙|정책|기준|임계값|임계치|임계)(?:이|가|은|는|을|를|의)?(?![가-힣])"
+    r"|(?<![a-z])(?:threshold|definition|policy)s?(?![a-z])"
+    r"|몇\s*(?:개|건)|(?<![가-힣])(?:개수|건수)(?:가|는|이)?(?![가-힣])|(?<![a-z])(?:count|how\s+many)(?![a-z])", re.I)
+_ALERT_SCOPED = re.compile(r"(?:(?:vks|supervisor|kubernetes|k8s|tkg|쿠버네티스|심각|심각한|긴급|critical|immediate|warning)\s+)+"
+                           r"(?:알림|알람|경보|alerts?|alarms?)\S*", re.I)
+_ITSELF_FILLER = frozenset("""
+왜 이렇게 너무 갑자기 하나도 계속 요즘 최근 최근에 어제부터 오늘 오늘부터 지난주부터 며칠째 자꾸 또 아예 전혀 뜬금없이 그냥
+원인 이유 뭐야 뭐지 뭘까 원인이 이유가 알려줘 찾아줘 확인해줘 해줘 좀 거야 걸까 인지 일까 인가 때문 때문에
+변경 변경한 변경했는데 후 뒤로 바뀐 바꾼 바꿨는데 업그레이드 패치 등록 등록했는데 켜놨는데 켰는데 설정했는데 안 돼 되 됨 이래 하루에 수백 건
+메일 메일이 이메일 이메일이 notification 통지 웹훅 webhook smtp
+알려주세요 뭘까 뭔가 인가 왜죠
+why the are is so my i we do does don't did didn't any
+""".split())
+
+
+def _asks_alerts_themselves(request: str) -> bool:
+    """A question about the Kubernetes alerts themselves, read on an allow list (#850 L-04b, R906)."""
+    low = (request or "").lower()
+    head = _ALERT_HEAD.search(low)
+    if not head:
+        return False
+    rest = low[head.start():]
+    judged = bool(_ITSELF_JUDGE.search(rest))
+    if not judged:
+        return False
+    # "업그레이드 후 안 뜨는" reads both ways (the alert does not show up / something does not come up): main's reading
+    # (R906r2 P3). "안 와" after an upgrade is the alert's.
+    if re.search(r"업그레이드|패치|재부팅|upgrade|patch", rest) and re.search(r"안\s*(?:뜨|떠|뜸|뜬)", rest):
+        return False
+    # A second alert phrase with its scope ("알림 설정 변경 후 Supervisor 심각 알림 원인") is the alert again, not a subject.
+    left = _ALERT_SCOPED.sub(" ", _ITSELF_JUDGE.sub(" ", rest))
+    for tok in re.split(r"[\s,.!?~？()]+", left):
+        # A polite or topic ending on a known word ("뭘까요", "원인은", "이유는") or alone ("울려|요" after the judgement).
+        # Kubernetes and severity words are not filler here: after the alert word they are the subject of the judgement
+        # ("알림 tkg 안 떠" -- R906r2-1); before it they are outside `rest`.
+        bare = re.sub(r"(?:요|은|는)$", "", tok)
+        if not tok or not bare or _ALERT_TOKEN.fullmatch(tok) or tok in _ITSELF_FILLER or bare in _ITSELF_FILLER:
+            continue
+        return False
+    return True
+
+
 def _kubernetes_said(request: str) -> bool:
     """A Kubernetes word, or a pod state Logs knows (CrashLoopBackOff …: backends.logs_pod_states, one list in Logs).
     "CrashLoopBackOff 원인" names no other Kubernetes word and stayed with ops_query ("no data") or vcenter_query
@@ -4008,13 +5156,13 @@ def _asks_ops_state(request: str, low: str) -> bool:
     return not (backends.logs_pod_states(request) and not _K8S_STATE.search(_K8S_STATE_WORD.sub(" ", low)))
 
 
-def _kubernetes_cause(source, request, args, last_product, mounted_tools, last_kb, target_name, named) -> Optional[Route]:
+def _kubernetes_cause(c: _Call) -> Optional[Route]:
     """A Kubernetes cause with no severity word: the Supervisor's logs (see _kubernetes_alert_cause)."""
-    routed = source in QUERY_TOOLS
-    low = request.lower()
-    if (routed and "logs_query" in mounted_tools and _kubernetes_said(request) and _CAUSE.search(request)
-            and not is_how_to(request) and not args.get("name")
-            and not _CAUSE_ELSEWHERE.search(request) and not _asks_ops_state(request, low)
+    routed = c.source in QUERY_TOOLS
+    low = c.request.lower()
+    if (routed and "logs_query" in c.mounted_tools and _kubernetes_said(c.request) and _CAUSE.search(c.request)
+            and not is_how_to(c.request) and not c.args.get("name")
+            and not _CAUSE_ELSEWHERE.search(c.request) and not _asks_ops_state(c.request, low)
             # 경고 too, as logs' own ALERT_WORD: "VKS 경고 원인" keeps the alert path both ways (review Q4).
             # 심각 as a severity is an alert: "Supervisor 심각 문제 원인" is Operations' alert list (QA L9).
             # Not 심각한/심각하게/심각히, which only say how bad a fault is (QA on f139cf1).
@@ -4024,11 +5172,13 @@ def _kubernetes_cause(source, request, args, last_product, mounted_tools, last_k
 
 
 # The order the inline code had (f612990); see the note above _Call.
-_RUNGS = (
-    _paging, _vm_pair, _kb_followup, _solution, _vks_certs, _other_log_docs, _log_disk, _alert_detail, _alert_list, _logs_doc_ref, _logs_docs_chip, _kb_howto, _logs_docs,
-    _chart_followup, _chart_bare, _slowdown, _incident, _vcenter_colour, _health_colour, _infra, _issues, _packet_drop,
-    _capacity, _cluster_list, _nsx_fault, _nsx_backup, _nsx_only, _segment_vms, _login_events_stay,
-    _logs, _vsan_precheck, _vsan_rebuild, _datastore_space, _host_certs, _sweep_vcenter, _sweep_nsx,
+_RUNGS: Tuple[Rung, ...] = (
+    _paging, _vm_pair, _avi_service, _vm_lb, _ip_owner, _kb_followup, _solution, _vks_certs, _vcf_eos, _other_log_docs, _log_disk, _alert_detail, _alert_list, _logs_doc_ref, _logs_docs_chip, _kb_howto, _logs_docs,
+    _chart_followup, _chart_bare, _slowdown, _incident, _vcenter_colour, _health_colour, _infra, _vmotion_summary, _vmotion_failed, _issues,
+    _logs_password, _ops_own,
+    _packet_drop,
+    _capacity, _cluster_list, _host_list, _vm_allocated, _network_count, _nsx_fault, _nsx_backup, _nsx_only, _vm_host, _nsx_certs, _segment_vms, _login_events_stay,
+    _logs, _vsan_precheck, _vsan_rebuild, _datastore_space, _host_certs, _sts_certs, _evaluation, _sweep_vcenter, _host_uptime, _sweep_nsx,
     _datastore_usage, _space_users_after_vcenter, _space_users_named,
     _physical_topology, _network_topology, _topology,
     _vks_docs, _kubernetes_alert_cause, _kubernetes_cause,
@@ -4037,7 +5187,7 @@ _RUNGS = (
 
 def pre_route(source: str, request: str, args: Dict[str, Any], last_product: Optional[str],
               mounted_tools: Set[str], last_kb: Optional[List[Dict[str, Any]]] = None,
-              log_component: bool = False) -> List[Tuple[str, str]]:
+              log_component: bool = False) -> Route:
     """Where to send a call before the chosen tool runs: [(target, why), ...]
     in the order to try, empty to let the chosen tool answer.
 
@@ -4051,7 +5201,7 @@ def pre_route(source: str, request: str, args: Dict[str, Any], last_product: Opt
     answers alone) -> the KB a logs answer named -> Operations' alert detail and alert list (from
     logs_*) -> the documents for a fix/procedure question -> the sentence shapes that answer alone
     (chart follow-up, slowdown, incident, a named object's health colour to Operations, issues, capacity,
-    cluster list, NSX subjects, segment VMs)
+    cluster list, host list (from nsx_query, a state from ops_*), VMs by what they were given, NSX subjects, segment VMs)
     -> login events stay with vCenter -> logs (alert+logs, log lines, a config change, a cause) ->
     vcenter_query for vSAN's pre-check, Operations for the rebuild reserve, vCenter for the datastore
     space/usage lists, host certificates and the sweep fleet queries, NSX for its sweep routes, the
@@ -4069,7 +5219,8 @@ def pre_route(source: str, request: str, args: Dict[str, Any], last_product: Opt
         _log_component_named.reset(token)
 
 
-def _pre_route(source, request, args, last_product, mounted_tools, last_kb) -> List[Tuple[str, str]]:
+def _pre_route(source: str, request: Optional[str], args: Dict[str, Any], last_product: Optional[str],
+               mounted_tools: Set[str], last_kb: Optional[List[Dict[str, Any]]]) -> Route:
     target_name = _target_name(args)
     call = _Call(source, request or "", args, last_product, mounted_tools, last_kb, target_name, bool(target_name))
     # First (G-67): "vMotion 이후 상태 어때?" is asked back from whichever tool it reaches. At the end it depended on the
@@ -4078,7 +5229,7 @@ def _pre_route(source, request, args, last_product, mounted_tools, last_kb) -> L
     if asks_what_state(source, request or "", args, mounted_tools):
         return [(statefine.ROUTE, "the state of what")]
     for rung in _RUNGS:
-        found = rung(*call)
+        found = rung(call)
         if found is not None:
             return found
     return []
@@ -4179,9 +5330,10 @@ def post_route(payload: Optional[Dict[str, Any]], source: str, request: str,
 class Turn:
     """What the gateway remembers between questions: the product that answered last (paging) and
     the KBs the last logs answer named (fix follow-ups)."""
-    __slots__ = ("_last_product", "answers", "last_kb", "recent", "ops_next", "ops_cut", "ops_gantt", "rest_flight", "rest_done",
-                 "listed", "more", "dropped", "eos_rows", "discarded_page", "vc_called", "seen_doc", "nsx_side", "nsx_seen",
-                 "where_chips")
+    __slots__ = ("not_green", "_last_product", "answers", "last_kb", "recent", "ops_next", "ops_cut", "ops_gantt", "rest_flight", "rest_done",
+                 "listed", "more", "dropped", "eos_rows", "not_found", "copy_key", "last_ref", "last_ref_ended", "nsx_side", "nsx_seen",
+                 "where_chips", "follow", "follow_written", "seen_too", "shadow_said", "unread", "avi_after",
+                 "avi_kind", "avi_cut", "about_vm", "one_vm", "vc_log", "answer_of", "issues_seen", "rows", "drawn_at", "future_aside")
 
     def __init__(self) -> None:
         # How many times last_product was written: a call that wrote it ended with that product's answer (or, written
@@ -4199,27 +5351,79 @@ class Turn:
         # (monotonic seconds it came back, answer) of the last "나머지 보여줘", while no other question has come since (see REST_AGAIN_SECONDS).
         self.rest_done: Optional[Tuple[float, Any]] = None
         self.last_kb: Optional[List[Dict[str, Any]]] = None
-        # The product whose answer to the last question the hand-over asked for and dropped (_other_documents): its own
-        # "나머지" memory holds that answer, which the user never saw (review R771r3-2).
+        # The product whose document the other's was weighed against and dropped on the last question (_other_documents, and
+        # nowhere else since W-779 step 5): its own "나머지" memory holds that page, which the user never saw (review R771r3-2).
+        # NSX's is read only where NSX does not read its memory from the ledger (dropped_rest, nsx_reads_the_ledger).
         self.dropped: Optional[str] = None
+        # The product whose answer to this question was asked for and not shown, while the answer that was shown opens the
+        # very same page (same_page): the user saw that page, and that product's memory of it is written to the follow as
+        # seen (follow_pick). Of this answer only -- follow_box clears it. (#1025, the NSX part, step 3)
+        self.seen_too: Optional[str] = None
+        # The VM the gateway's own answer of this call is about, by vCenter's name for it (the VM's load balancer): what
+        # "이 VM" means after it (follow_commit, #953 C-09). Taken by the commit of the same call.
+        self.about_vm: str = ""
+        # (target, VM name) while the answer the user got last is vCenter's and about one VM: "스냅샷은?" right after it is that
+        # VM's (ContextBox.last_vm). None after any other answer -- another product's, an error, one of the gateway's own.
+        self.one_vm: Optional[Tuple[str, str]] = None
+        # The answers of this conversation, the latest VC_LOG_KEPT: (the vCenters -- targets -- that gave it, empty for any other
+        # answer and a failure; what it says about hosts, clusters ... -- pointing.digest). Each vCenter reads what came after
+        # its own last one: "이 호스트" is not a host the user has left (turn_memory.Boundary). With the follow off as well.
+        self.vc_log: List[Tuple[frozenset, Dict[str, Any]]] = []
+        # The vCenters (targets) the last vCenter answer the user got came from: "총 188대 맞지?" after "ks-vcs7 VM 몇 대야?"
+        # asks about ks-vcs7's (ContextBox.last_of, #1186 QA r1 P2-2), another product's answer between them or not (r2 P3).
+        self.answer_of: Optional[frozenset] = None
+        # (monotonic seconds, notgreen.Shown) of the not-GREEN list in the answer the user got last, None after any other answer: "red 는
+        # 왜 그런거야?" is about it for notgreen.SECONDS (#1144).
+        self.not_green: Optional[Tuple[float, "notgreen.Shown"]] = None
+        # group -> (the product's value, the ledger's) of the difference the shadow reported last in this conversation: the
+        # same difference at a later call is marked "again" (follow_shadow_report; QA r2 of #1082, P3).
+        self.shadow_said: Dict[str, Tuple[Any, Any]] = {}
         # (monotonic seconds, product, rows shown) when the answer the user got last was a lifecycle table (eos_rows_shown):
         # "다른 버전은?" then asks that product for every row (EOS_OTHERS), or says every row was shown (EOS_EVERY_SHOWN).
         self.eos_rows: Optional[Tuple[float, str, str]] = None
+        # (monotonic seconds, the question, its name, the place) of the last Avi members answer the user got: "나머지 보여줘"
+        # asks Avi that question again from the place; with no place (None: its last row shown) it is said there is no more
+        # (avi_members_rest, AVI_MEMBERS_END; #959 A-01), and with "" (rows cut by Avi's cap and no place to go on from) that
+        # it cannot go on (AVI_MEMBERS_STOPPED; #1107 QA r1 P2-1).
+        self.avi_after: Optional[Tuple[float, str, str, Optional[str]]] = None
+        # The kind of Avi's answer while it is the answer the user got last (avi_kind; None after any other answer): after
+        # any but the service list "나머지 보여줘" is told there is nothing to go on with (avi_no_rest, #959 A-03) instead of
+        # reaching Avi, which would answer its virtual-service list.
+        self.avi_kind: Optional[str] = None
+        # What that answer said it left out at Avi's cap ("3개"; avi_cut_said), for avi_no_rest's words (#1126 QA r1 P3-1).
+        self.avi_cut: str = ""
         # (monotonic seconds, request) of the latest calls, for name_from_recent.
         self.recent: List[Tuple[float, str]] = []
         # The user's last question that was not a continuation and was answered: the list "알림 나머지 보여줘" may continue.
         self.listed: Optional[str] = None
         # Whether the last answer offered more of that list ("나머지 보여줘" among its chips, "'다음 10줄 보여줘'" in its words).
         self.more = False
-        # The page a gateway search found and did not show (logdiskother.SetAside): vCenter keeps it as the document to continue
-        # and the answer to follow up, until vCenter is called again (vc_called). Which sentences vCenter reads as "the rest" is
-        # its own judgement, wider than asks_for_rest, so its answers are what is looked at (_discarded_page_kept, R772-2).
-        self.discarded_page: Optional[Any] = None
-        # Whether vCenter was called (unmarked) during the user's call being answered -- by the gateway or as the tool chosen:
-        # 0 no, 1 asked, 2 asked and answered (_note_vcenter_called).
-        self.vc_called = 0
-        # The document of the last vCenter document answer the user saw ("KB 440685"): set aside again, it is not unseen.
-        self.seen_doc = ""
+        # The last answer the user got was the second log-document chip's "찾지 못했습니다" (logdiskother.NotFound): right
+        # after it a "나머지" continues nothing and a "해결 방법" follows nothing up, said in the gateway's words. Gone with the
+        # next answer of anything else. What the user is shown after that is the ledger's to know -- the product reads its
+        # memory from what the user was last shown (BRCM_LEDGER_FOLLOW=read, the default), so the page the search made
+        # vCenter open is not what it continues (W-779 step 5: `vc_called`, `seen_doc`, the look at vCenter's answers for
+        # that page's rest and the record's `asked` and `since` made up for a memory that was not read from the ledger).
+        # The question back about an infrastructure's name is such an answer too (askback.Asked, #1025).
+        self.not_found: Optional[Any] = None
+        # The main-issues summary the user got, while no other answer has come since and it is younger than a question
+        # back is kept (issuesfirst.Seen, #1146): whose it was and the object it named first -- what "가장 먼저 볼 것
+        # 자세히" right after it is about, and what the summary's question back says was analysed.
+        self.issues_seen: Optional[Any] = None
+        # The names in the table the user got last (rowpick.Rows), and when a picture with numbers on it was: what "1번 VM 상세"
+        # right after them is about.
+        self.rows: Optional[Any] = None
+        # The registered copy that gave the last answer (its domain key), "" for the default vCenter's and the other products'.
+        self.copy_key = ""
+        # The last answer was the ask-again about a period to come (_future_period): a "나머지" right after it goes on with the list before.
+        self.future_aside = False
+        self.drawn_at: Optional[float] = None
+        # The "document · section" of the last vCenter document answer the user was shown ("KB 440685 · Cause"), "" once
+        # another product answer was (_note_reading): what the chip offered under a held rest is chosen by.
+        self.last_ref = ""
+        # Whether that answer was the document's last page (vCenter says `more: "no"`): its rest is "문서의 끝입니다", so the
+        # chip back to it under a held rest opens it again instead (logdiskother.NotFound.ended).
+        self.last_ref_ended = False
         # Monotonic seconds when a "괜찮아?" verdict read the mounted NSX's alarms with no fleet router to ask the user's NSX
         # list again (statefine.read_nsx_alarms): NSX's "나머지" memory is that table until NSX answers the user again.
         self.nsx_side: Optional[float] = None
@@ -4232,6 +5436,17 @@ class Turn:
         # manual page where main gave esx08's lines. Not restored from the ledger: after a restart vCenter's own memory
         # of that answer is gone too, and the chip is Logs' sentence again, as on main.
         self.where_chips: Tuple[str, ...] = ()
+        # W-779 step 2 (BRCM_LEDGER_FOLLOW): what vCenter's own memory held after the answers the user got, {target: {"ts":
+        # time, "slot": {field: value}}} -- written by follow_commit only for an answer that reached the user -- and the part
+        # of it the ledger has been given, {target: slot}: a row carries what changed since. Nothing reads them yet.
+        self.follow: Dict[str, Dict[str, Any]] = {}
+        self.follow_written: Dict[str, Dict[str, Any]] = {}
+        # A Turn made while the ledger's file was resting (ledger.BACKOFF_SECONDS after a failure) started with no follow
+        # though the file may hold this conversation's rows: None, or -- until the file is read (follow_late, at the next
+        # question it can be) -- what the answers since then were: {"by": the products that answered, "wrote": the
+        # question vCenter's memory was left with by an answer that was not its own (None: no such answer; SEVERAL: more
+        # than one)}. Enough to treat the file's slots as follow_commit would have, answer by answer.
+        self.unread: Optional[Dict[str, Any]] = None
 
     @property
     def last_product(self) -> Optional[str]:
@@ -4241,6 +5456,17 @@ class Turn:
     def last_product(self, product: Optional[str]) -> None:
         self._last_product = product
         self.answers += 1
+
+    def books(self) -> Tuple[Any, ...]:
+        """What an answer the hand-over asks for writes here as it comes back (_forward: the product that answered, the
+        count of answers, the KBs it named, what an Operations alert answer promised next). Taken before the question and
+        put back when the answer is dropped: an answer the user never got is not the one that was answered last -- a turn
+        left as vCenter's sent the next "나머지" there and wrote vCenter's memory of that answer into the ledger as the
+        user's (follow_pick; QA of #1034)."""
+        return (self._last_product, self.answers, self.last_kb, self.ops_next, self.ops_cut, self.ops_gantt)
+
+    def put_back(self, books: Tuple[Any, ...]) -> None:
+        self._last_product, self.answers, self.last_kb, self.ops_next, self.ops_cut, self.ops_gantt = books
 
 
 # Conversations whose Turn stays in memory (ledger on); an older one starts again from its ledger row.
@@ -4256,6 +5482,449 @@ def memory_key(context: Any) -> str:
     # ledger was off, and the one fact the run was for -- which header carries a chat id -- was never logged (#672).
     key = ledger.conversation_key()
     return key if ledger.get() is not None else "global"
+
+
+_follow_noted = False
+
+
+@contextlib.contextmanager
+def follow_box(turn: "Turn"):
+    """The context box (W-779 step 2) set around the product call of an answer the user gets, so vCenter's own memory
+    hands over what it wrote (vcenter_mcp.turn_memory.ContextBox). The box, or None -- BRCM_LEDGER_FOLLOW off, or no
+    vcenter_mcp: then nothing is set and the product behaves as before. The box and Turn.follow do not need the ledger: with
+    the ledger off (or its file not opening, or without the follow column) the follow of this process still works and only
+    the recovery after a restart is missing (admin QA of #983: the first aim, answers the user never got not soiling the
+    memory, is a matter of one process)."""
+    global _follow_noted
+    turn.seen_too = None
+    if not ledger.follow_enabled():
+        yield None
+        return
+    book = ledger.get()
+    if (book is None or not book.has_follow) and not _follow_noted:
+        _follow_noted = True
+        # With the ledger simply off this is the plain default (follow read from the process): said once, not a warning.
+        (log.warning if ledger.enabled() else log.info)(
+            "handover ledger: the follow is kept in this process only -- the ledger is not open (BRCM_LEDGER=on and a "
+            "file that opens) or has no follow column, so a restart forgets it")
+    var, cls = backends.turn_context()
+    if var is None:
+        yield None
+        return
+    # The seed carries the time of each row too. Rows read from the file are already cut at BRCM_LEDGER_FOLLOW_HOURS
+    # (ledger.last_follow); the ones this process wrote (Turn.follow) are not cut by time: what the product dropped is told
+    # by TurnMemory._dropped, and a row it still holds must go on being read as off reads it (admin QA of #1001, P2-1).
+    # A Turn made while the ledger's file rested (Turn.unread) has an empty follow that means "not read", not "no rows":
+    # read from it, the products had nothing to go on with and answered worse than with the follow off (QA r1 of #1093,
+    # F-3; CLAUDE.md's second exception, condition 2: no context, the product's memory as it is). Until the file is read
+    # (follow_late) the box reads nothing and compares nothing -- the products answer from their own memory, as off --
+    # and still holds what they write, so the answers in between are taken into the Turn as before.
+    unread = turn.unread is not None
+    box = cls(dict(turn.follow), shadow=ledger.follow_shadow() and not unread,
+              read=frozenset() if unread else ledger.follow_groups())
+    box.last_vm, box.last_of = turn.one_vm, turn.answer_of
+    token = var.set(box)
+    # The same box for NSX (#1025, the NSX part, step 1): its continuation memory writes its slot there under its own key
+    # (nsx_mcp.turn_context.TARGET). A variable of its own package -- no import crosses the two products.
+    nsx_var = backends.nsx_turn_context()[0]
+    nsx_token = nsx_var.set(box) if nsx_var is not None else None
+    try:
+        yield box
+    finally:
+        if nsx_token is not None:
+            nsx_var.reset(nsx_token)
+        var.reset(token)
+
+
+@contextlib.contextmanager
+def vcenter_boundary(turn: "Turn"):
+    """Around the product call: tells each vCenter what the user was answered since its own last answer, and takes which ones
+    were asked this time. None when there is no vcenter_mcp."""
+    cls = backends.turn_context()[1]
+    if getattr(cls, "Boundary", None) is None:              # no vcenter_mcp, or one from before it: the feature is off, the call goes on
+        yield None
+        return
+    boundary = cls.Boundary(turn.vc_log)
+    token = cls.BOUNDARY.set(boundary)
+    try:
+        yield boundary
+    finally:
+        cls.BOUNDARY.reset(token)
+
+
+VC_LOG_KEPT = 30
+
+
+def vcenter_logged(turn: "Turn", boundary, payload: Any, answered_by: Optional[str], args: Any, said: str) -> None:
+    """Add the answer the user got to Turn.vc_log. Never fails the answer."""
+    if boundary is None:
+        return
+    try:
+        # The gateway's own answer about one VM (Turn.about_vm) is the vCenter's it asked about that VM.
+        gave = frozenset(boundary.answered) if answered_by == "vcenter" or (answered_by is None and turn.about_vm) else frozenset()
+        if answered_by is None and isinstance(payload, dict) and (payload.get("used") or {}).get("source") == rowpick.SOURCE:
+            # "9번 VM 상세" of a table of four: nothing was answered, and "2개만" after it is of the list on screen still.
+            payload = {"ok": False, "error": "no_such_row"}
+        about = boundary.digest(payload, said, str((args or {}).get("name") or ""))
+        turn.vc_log = (turn.vc_log + [(gave, about)])[-VC_LOG_KEPT:]
+    except Exception:                       # noqa: BLE001
+        log.debug("the answer could not be read for vCenter's pointers", exc_info=True)
+
+
+@contextlib.contextmanager
+def follow_call(tool: str):
+    """Around a question the gateway asks a product itself (Handover._call): what the product writes goes to a box of its
+    own, kept with the tool in the outer box, so follow_pick can tell the answer the user got from the one thrown away."""
+    var, cls = backends.turn_context()
+    outer = var.get() if var is not None else None
+    if outer is None:
+        yield
+        return
+    # The inner box starts from what the outer one holds: the seed with this call's own writes over it (so a question of
+    # ours reads what the answer so far wrote, not the ledger's older row).
+    now = time.time()
+    seed = dict(outer.seed)
+    seed.update({t: {"ts": now, "slot": s} for t, s in outer.out.items()})
+    inner = cls(seed, shadow=outer.shadow, read=outer.read)
+    inner.last_of = outer.last_of
+    inner.last_vm = outer.last_vm                       # "스냅샷은?" asked of another tool and handed to vCenter
+    token = var.set(inner)
+    nsx_var = backends.nsx_turn_context()[0]            # NSX writes to the same inner box (follow_box)
+    nsx_token = nsx_var.set(inner) if nsx_var is not None else None
+    try:
+        yield
+    finally:
+        if nsx_token is not None:
+            nsx_var.reset(nsx_token)
+        var.reset(token)
+        outer.calls.append((tool, inner.out))
+        if tool == "vcenter_query" and inner.one_vm is not None:
+            outer.one_vm = inner.one_vm                 # the last of our questions, as follow_pick takes its slots
+            outer.answered = set(inner.answered)
+        outer.compared.extend(inner.compared)           # a question of ours is a read of the product's memory too
+        outer.epoch += 1                                # its writes may be dropped: the product reads its groups again
+
+
+def vm_shown(box, answered_by: Optional[str]) -> Optional[Tuple[str, str]]:
+    """(target, VM name) when the answer the user got is vCenter's and about one VM (Turn.one_vm), else None. What vCenter was
+    asked for and another product or the gateway itself answered is not what the user saw."""
+    said = box.one_vm if box is not None and answered_by == "vcenter" else None
+    return said if said and said[1] else None
+
+
+def follow_pick(box, answered_by: Optional[str], seen_too: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
+    """The slots the answer the user got left: {target: slot}. The mounted vCenter's ("") and a fleet copy's (any other
+    target) alike: when vCenter is the one that answered, the last question the gateway asked vcenter_query that wrote
+    anything -- all its targets -- else the call's own writes. An answer of another product, or one the gateway asked for
+    and dropped, leaves the mounted vCenter's memory out of the ledger (that was the "I answered last" of #669 R669-1). A
+    copy's writes in the call's own box are kept as they are whoever answered (the limit of #983 QA P2-2: a copy that
+    wrote inside a call another product answered is still written).
+
+    NSX's slot (its own key, nsx_mcp.turn_context.TARGET; #1025, the NSX part) by the same rule as the mounted vCenter's:
+    taken only when NSX is the one that answered -- the last question the gateway asked nsx_query that wrote it, else the
+    call's own write. An NSX answer the gateway asked for and dropped (the document comparison, _other_documents) is not
+    the user's, and its write stays out -- unless the answer that was shown opens the very same page (`seen_too`,
+    Turn.seen_too): the user saw that page, NSX's memory of it is what a "나머지" handed to NSX goes on from, and it is
+    written as seen (step 3; the same_page exception of the cover, kept by the ledger)."""
+    if box is None:
+        return {}
+    nsx = backends.nsx_turn_context()[1]                # "" without nsx_mcp: no slot has that key
+    picked = {t: s for t, s in box.out.items() if t not in ("", nsx)}
+    default = None
+    if answered_by == "vcenter":
+        for tool, out in reversed(box.calls):
+            if tool == "vcenter_query" and out:
+                # the answer the gateway asked for: the mounted one and the copies
+                picked.update({t: s for t, s in out.items() if t != nsx})
+                default = out.get("")
+                break
+        else:
+            default = box.out.get("")
+    if default is not None:
+        picked[""] = default
+    if nsx and (answered_by == "nsx" or seen_too == "nsx"):
+        for tool, out in reversed(box.calls):
+            if tool == "nsx_query" and nsx in out:
+                picked[nsx] = out[nsx]
+                break
+        else:
+            if nsx in box.out:
+                picked[nsx] = box.out[nsx]
+    return picked
+
+
+# The shadow period (W-779 step 3): every comparison counted per group, the differences logged -- at most
+# SHADOW_LINES_PER_MINUTE lines a minute, and a summary every SHADOW_SUMMARY_EVERY comparisons, so a log that is read once
+# a day still says how often the product's memory and the ledger disagreed.
+SHADOW_SUMMARY_EVERY = 200
+SHADOW_LINES_PER_MINUTE = 30
+SHADOW_VALUE_CHARS = 40
+_shadow_stats: Dict[str, List[int]] = {}               # group -> [compared, differ]
+_shadow_state: Dict[str, Any] = {"total": 0, "held": 0, "window": 0.0, "lines": 0, "again": 0}
+
+
+def shadow_reset() -> None:
+    """Forget the counts (tests)."""
+    _shadow_stats.clear()
+    _shadow_state.update(total=0, held=0, window=0.0, lines=0, again=0)
+
+
+def _shadow_text(value: Any) -> str:
+    """A value as the log shows it: masked like the request column, cut short."""
+    if isinstance(value, str):
+        text = value
+    else:
+        try:
+            text = json.dumps(value, ensure_ascii=False, default=str, separators=(",", ":"))
+        except (TypeError, ValueError):
+            text = str(value)
+    text = ledger.masked(text)
+    return text if len(text) <= SHADOW_VALUE_CHARS else text[:SHADOW_VALUE_CHARS] + "..."
+
+
+def _shadow_empty(value: Any) -> bool:
+    return value in ("", 0, None) or value == {} or value == ("", "", "")
+
+
+def follow_shadow_report(box, turn: Optional["Turn"] = None) -> None:
+    """After the product call: the comparisons its read methods left in the box (turn_memory.ContextBox.compared), counted,
+    and the differences logged. NSX's lines are in the same list under group names of their own ("nsx.doc", "nsx.rest";
+    nsx_mcp.turn_context.compare -- #1025, the NSX part, step 2). Never changes the answer and never raises.
+
+    `turn`: the conversation. A difference of a group whose two values are the ones this conversation's last line of that
+    group had is the same finding met again -- NSX looks at the document it holds on every question that reaches its
+    document path, so one stale document gave a line per question (QA r2 of #1082, P3). It is still counted and still
+    logged, marked ", again", and the summary says how many were; a group that compares equal in between starts over."""
+    if box is None or not getattr(box, "shadow", False) or not box.compared:
+        return
+    try:
+        said = getattr(turn, "shadow_said", None)
+        for target, group, method, same, mine, theirs, seed_age, slot_age in box.compared:
+            counts = _shadow_stats.setdefault(group, [0, 0])
+            counts[0] += 1
+            _shadow_state["total"] += 1
+            if same and said is not None:
+                said.pop(group, None)
+            if not same:
+                counts[1] += 1
+                again = said is not None and said.get(group) == (mine, theirs)
+                if said is not None:
+                    said[group] = (mine, theirs)
+                if again:
+                    _shadow_state["again"] += 1
+                now = time.monotonic()
+                if now - _shadow_state["window"] >= 60:
+                    _shadow_state["window"], _shadow_state["lines"] = now, 0
+                if _shadow_state["lines"] < SHADOW_LINES_PER_MINUTE:
+                    _shadow_state["lines"] += 1
+                    kind = ("the ledger has nothing" if _shadow_empty(theirs)
+                            else "the product has nothing" if _shadow_empty(mine) else "they differ")
+                    log.info("handover ledger shadow: %s.%s: %s%s (target %r, ledger row %s): product %s, ledger %s",
+                             group, method, kind, ", again" if again else "", target,
+                             "none" if seed_age is None else f"{seed_age:.0f} s old",
+                             _shadow_text(mine), _shadow_text(theirs))
+                else:
+                    _shadow_state["held"] += 1
+            if _shadow_state["total"] % SHADOW_SUMMARY_EVERY == 0:
+                parts = ", ".join(f"{g} {d}/{c}" for g, (c, d) in sorted(_shadow_stats.items()))
+                log.info("handover ledger shadow: %d comparisons, %d differ (%s), %d of them again; %d lines held back",
+                         _shadow_state["total"], sum(d for _, d in _shadow_stats.values()), parts, _shadow_state["again"],
+                         _shadow_state["held"])
+    except Exception:                       # noqa: BLE001 - the shadow is a log, not a part of the answer
+        log.debug("handover ledger shadow: report failed", exc_info=True)
+
+
+# More than one question (Turn.unread["wrote"]): no slot can equal them all.
+SEVERAL = object()
+
+
+def _blanked(held: Dict[str, Any], names) -> Dict[str, Any]:
+    """The fields of `names` that hold something, each as the empty value of its own type."""
+    return {name: type(held[name])() for name in names if held.get(name)}
+
+
+def _asked_of_vcenter(box) -> Optional[Dict[str, Any]]:
+    """What a call left the mounted vCenter's memory with: the last question the gateway asked vCenter that wrote anything,
+    else the call's own write. None: vCenter's memory was not written."""
+    wrote = None
+    for tool, out in reversed(box.calls if box is not None else []):
+        if tool == "vcenter_query" and out:
+            wrote = out.get("")                 # the last question the gateway asked vCenter that wrote anything
+            break
+    if wrote is None and box is not None:
+        wrote = box.out.get("")
+    return wrote
+
+
+def _vcenter_faded(held: Dict[str, Any], another_answered: bool, wrote, cls) -> Dict[str, Any]:
+    """The fields of the mounted vCenter's slot that answers which were not vCenter's empty (follow_commit; follow_late
+    for the answers of a Turn made while the file rested). `another_answered`: one of them was another product's;
+    `wrote`: what they left vCenter's memory with (_asked_of_vcenter; SEVERAL when they were not one question)."""
+    emptied: Dict[str, Any] = {}
+    if another_answered:
+        # The last answer the user saw is another product's: the document vCenter held before it (or the one a question
+        # of ours made it open and was dropped) is not what "더 자세히" is about any more -- the document group is emptied.
+        emptied = _blanked(held, cls.group_fields("doc"))
+    if wrote is not None:
+        # vCenter's own memory took a new question (or lost it: a failed answer) in this call, and the answer the user
+        # got was not vCenter's -- an error it gave, a page the gateway dropped, another product's answer (W-779 5,
+        # QA of #1021 P1, P2-1). What the user was last shown is then not the question the row before it holds, and
+        # a "해결 방법" is not to follow that one up: the group "question" is emptied, as the product emptied it.
+        fields = cls.group_fields("question")
+        if wrote is SEVERAL or any(wrote.get(name) != held.get(name) for name in fields):
+            emptied.update(_blanked(held, fields))
+    return emptied
+
+
+def _nsx_faded(held: Dict[str, Any], nsx_groups) -> Dict[str, Any]:
+    """The fields of NSX's slot that an answer of another product empties: the last answer the user saw is that product's,
+    so the document NSX held before it is not what the next "나머지" continues."""
+    emptied = _blanked(held, nsx_groups.get("doc", ()))
+    if held.get("last_was_kb"):
+        # The document was NSX's last answer and stood over the list before it: with the document gone that list
+        # would be "the last thing NSX showed" again, and a "나머지" read from the ledger went on with rows from
+        # two answers back (QA of #1080, P3-2: "세그먼트 목록" -> "NSX Edge 배포 방법" -> vCenter's "VM 목록" -> NSX
+        # "나머지" gave segments 16~19). The list goes with the document that covered it. A list that was NSX's
+        # last answer stays, as vCenter's rest group does.
+        emptied.update(_blanked(held, nsx_groups.get("rest", ())))
+    return emptied
+
+
+def _unread_note(notes: Dict[str, Any], box, answered_by: Optional[str]) -> None:
+    """One answer of a Turn whose follow has not been read from the file yet (Turn.unread), for follow_late."""
+    notes["by"].add(answered_by)
+    wrote = _asked_of_vcenter(box) if answered_by != "vcenter" else None
+    if wrote is not None:
+        mine = {name: wrote.get(name) for name in type(box).group_fields("question")}
+        notes["wrote"] = mine if notes["wrote"] in (None, mine) else SEVERAL
+
+
+def _nsx_page_read_on(entry: Dict[str, Any], row: Dict[str, Any]) -> None:
+    """NSX's slot written in the window by an answer that went on with a document (F-3 of #1093's QA): NSX hands over what
+    the ledger says the user saw with its call's writes over it (nsx_mcp.turn_context.hand_over), and in the window the
+    box had no row -- so the page it moved on to came with no document name ("kb_article") and no "the last answer was a
+    document" ("last_was_kb"), and the next "나머지" had nothing to go on with. When the page is of the document the file's
+    row was reading, those two are the row's: the window read on in it."""
+    slot = entry.get("slot") or {}
+    page = slot.get("kb_page") if isinstance(slot.get("kb_page"), dict) else {}
+    if slot.get("kb_article") or not page.get("kb_id") or page.get("kb_id") != row.get("kb_article"):
+        return
+    entry["slot"] = {**slot, "kb_article": row["kb_article"], "last_was_kb": bool(row.get("last_was_kb"))}
+
+
+def follow_late(turn: "Turn", found: Dict[str, Dict[str, Any]]) -> None:
+    """The follow of a Turn made while the ledger's file rested, read now (`found`: ledger.last_follow). A slot an answer
+    has written since is the newer one and stays -- it was written over an empty seed, and what it lacks of the file's
+    row is not put back: which of its empty fields the product emptied cannot be told. A slot only the file has is taken
+    with its row's time, less what the answers since would have emptied in it (Turn.unread), and counts as written."""
+    notes, turn.unread = turn.unread, None
+    if not notes:
+        return
+    try:
+        cls = backends.turn_context()[1]
+        _nsx_var, nsx, nsx_groups = backends.nsx_turn_context()
+        since = "" in turn.follow
+        for target, row in found.items():
+            if target in turn.follow:
+                if nsx and target == nsx:
+                    _nsx_page_read_on(turn.follow[nsx], row["slot"])
+                continue
+            held = row["slot"]
+            emptied: Dict[str, Any] = {}
+            if target == "" and cls is not None:
+                emptied = _vcenter_faded(held, any(by not in (None, "vcenter") for by in notes["by"]), notes["wrote"], cls)
+            elif nsx and target == nsx and any(by not in (None, "nsx") for by in notes["by"]):
+                emptied = _nsx_faded(held, nsx_groups)
+            turn.follow[target] = {"ts": row["ts"], "slot": {**held, **emptied} if emptied else held}
+            turn.follow_written[target] = held
+        if notes.get("object") and not since:
+            # The gateway's own answer about one VM since, and no answer of vCenter's: "이 VM" is that VM (#953 C-09).
+            # With the time it was shown, not this one: a file that rested longer than vCenter's memory lasts gave a VM the
+            # product had dropped ten minutes of life again (#1159 Codex P2, second). And not over a row written since.
+            shown, at = notes["object"]
+            row = turn.follow.get("") or {}
+            if float(row.get("ts") or 0) <= at:
+                turn.follow[""] = {"ts": at, "slot": _about(row.get("slot") or {}, float(row.get("ts") or 0), shown, at)}
+    except Exception:                       # noqa: BLE001
+        log.debug("handover ledger: the follow read late could not be taken", exc_info=True)
+
+
+def _vcenter_memory_ttl() -> float:
+    """How long vCenter keeps its memory without a write (VC_TURN_MEMORY_TTL, its own setting and default)."""
+    try:
+        return float(os.environ.get("VC_TURN_MEMORY_TTL") or 600)
+    except ValueError:
+        return 600.0
+
+
+def _object_shown(box, vm: str) -> Dict[str, Any]:
+    """The object group vCenter's memory took in this call when that object is `vm`, else {}: the gateway's answer names a
+    VM vCenter found, and the question it asked vCenter about that VM is the one that wrote it."""
+    wrote = _asked_of_vcenter(box) if vm else None
+    if not wrote or wrote.get("name") != vm:
+        return {}
+    # `seen` as it was written, or not at all; the other fields are strings.
+    return {name: wrote.get(name) or "" for name in type(box).group_fields("object") if name != "seen" or wrote.get(name)}
+
+
+def _about(held: Dict[str, Any], ts: float, shown: Dict[str, Any], at: Optional[float] = None) -> Dict[str, Any]:
+    """vCenter's slot after an answer of the gateway's own about one VM: "이 VM" is that VM, and what the user saw before
+    it goes on as before ("VM 목록" -> this answer -> "나머지 보여줘"). `at`: when it was given, now unless said. A slot older by then than vCenter's memory lasts gives only the
+    object: with a new time the list in it, which the product has dropped, would be continued again."""
+    if (time.time() if at is None else at) - ts > _vcenter_memory_ttl():
+        held = {**held, **_blanked(held, list(held))}
+    return {**held, **shown}
+
+
+def follow_commit(turn: "Turn", box, answered_by: Optional[str]) -> Dict[str, Dict[str, Any]]:
+    """Take the answer's slots into the turn (Turn.follow) and return the ones the ledger does not have yet, this answer's
+    or an earlier one's that could not be written -- the follow of this answer's row ({} writes NULL: nothing changed). An answer of another product (not vCenter) also empties the
+    document group of the mounted vCenter's slot, once -- and an answer of a product that is not NSX the document group
+    of NSX's slot, by the same reasoning. Never fails the answer: it is the gateway's record."""
+    try:
+        picked = follow_pick(box, answered_by, getattr(turn, "seen_too", None))
+        keep_ts: Dict[str, float] = {}
+        about, turn.about_vm = getattr(turn, "about_vm", ""), ""
+        shown = _object_shown(box, about) if answered_by is None else {}
+        if turn.unread is not None:
+            _unread_note(turn.unread, box, answered_by)
+            if shown and "" not in turn.follow:
+                turn.unread["object"] = (shown, time.time())        # put over the file's row when it is read (follow_late)
+                shown = {}
+        if answered_by != "vcenter" and "" not in picked and "" in turn.follow:
+            held = turn.follow[""].get("slot") or {}
+            emptied = _vcenter_faded(held, answered_by is not None, _asked_of_vcenter(box), type(box))
+            if emptied:
+                picked[""] = {**held, **emptied}
+                # Only the document and question groups are changed: the slot keeps the time of the row it came from, so a list
+                # the product has dropped since stays dropped (admin QA of #1001, P2-2). The ledger row of this answer is a new row.
+                keep_ts[""] = turn.follow[""].get("ts") or 0
+        if shown:
+            row = turn.follow.get("") or {}
+            picked[""] = _about(picked.get("") or row.get("slot") or {}, float(row.get("ts") or 0), shown)
+            keep_ts.pop("", None)                   # written now, as vCenter's own slot is
+        _nsx_var, nsx, nsx_groups = backends.nsx_turn_context()
+        if nsx and answered_by not in (None, "nsx") and nsx not in picked and nsx in turn.follow:
+            # The same for NSX's slot. Its list fields stay (as vCenter's rest group does), and so does the time of the row
+            # the slot came from.
+            held = turn.follow[nsx].get("slot") or {}
+            emptied = _nsx_faded(held, nsx_groups)
+            if emptied:
+                picked[nsx] = {**held, **emptied}
+                keep_ts[nsx] = turn.follow[nsx].get("ts") or 0
+        now = time.time()
+        for target, slot in picked.items():
+            turn.follow[target] = {"ts": keep_ts.get(target) or now, "slot": slot}
+        # And what the file still lacks of the answers before (#1159 Codex P2): a slot taken while the file rested, or laid
+        # over its row by follow_late, was never a write of a later answer -- the file kept the VM of two answers back,
+        # and after a restart "이 VM" was that one. Not while the row is unread, and not one older than the products keep
+        # their memory: with this row's time it would be continued again.
+        late = {} if turn.unread is not None else {
+            t: e["slot"] for t, e in turn.follow.items() if now - float(e.get("ts") or 0) <= _vcenter_memory_ttl()}
+        return {t: s for t, s in {**late, **picked}.items() if turn.follow_written.get(t) != s}
+    except Exception:                       # noqa: BLE001
+        log.debug("handover ledger: the follow column of this answer could not be made", exc_info=True)
+        return {}
 
 
 def make_middleware(mounted_tools: Set[str]):
@@ -4285,6 +5954,21 @@ def make_middleware(mounted_tools: Set[str]):
                     # last, when recent (#672). Only the product: its page memory is the product's, in-process and one
                     # for all chats -- after a restart "나머지" reaches the right product, which may have nothing left.
                     turn.last_product = book.resume(key)
+                    if ledger.follow_enabled() and book.has_follow:
+                        turn.follow = book.last_follow(key)
+                        turn.follow_written = {t: v["slot"] for t, v in turn.follow.items()}
+                        if book.paused():
+                            # The file is resting, or this read failed: {} is "not read", not "no rows". The Turn would
+                            # keep it for as long as it lives, and the first answer after the rest would write its slot
+                            # over the row the file still has (admin decision on #1083, 4). Read at a later question.
+                            turn.unread = {"by": set(), "wrote": None}
+            elif turn.unread is not None:
+                book = ledger.get()
+                found = book.last_follow(key) if book is not None else {}
+                if book is None or not book.paused():
+                    # Read (or the ledger has been closed since, and there is nothing to wait for). While the file
+                    # rests {} is still "not read" -- a read that fails rests it again -- and the next question tries.
+                    follow_late(turn, found)
             self._turns[key] = turn                     # most recently used last
             return turn
 
@@ -4302,24 +5986,106 @@ def make_middleware(mounted_tools: Set[str]):
             # "알림 나머지 보여줘": asked as the bare continuation from here on -- the routing, the repeat guard below and the
             # product all read only that (#659 G-07). Before the rest of the call, so every reader sees one sentence.
             said = request
+            # A rest that is turned down or ordered about is not asked to be shown (restaside.py, QA of #1173): answered here,
+            # no product asked, the list left where it was. "나머지는 됐고, 호스트 목록 보여줘" is asked as what is behind it.
+            aside = restaside.read(strip_question_label(fold_blank_runs(request)))
+            if aside:
+                log.info("handover: %r does not ask for the rest (%s); answered here", request, aside)
+                note_route(f"the rest {aside}: not continued")
+                # An answer the user gets, though it returns before the rest of the call: the summary's record ends
+                # with it as with any other (QA of #1193 F5).
+                issuesfirst.expire(turn)
+                issuesfirst.after(turn, turn.issues_seen, None)
+                return as_result(restaside.answer(aside, turn.more))
+            # A greeting, or a question about the assistant itself: no product has an answer to it (helpask.py). The turn is left as it was, as above.
+            about_us = helpask.asked(strip_question_label(fold_blank_runs(request)), dict(context.message.arguments or {}))
+            if about_us:
+                log.info("handover: %r is about the assistant (%s); answered here", request, about_us)
+                note_route(f"{about_us}: answered by the gateway")
+                turn.rest_done = None
+                issuesfirst.expire(turn)
+                issuesfirst.after(turn, turn.issues_seen, None)
+                return as_result(helpask.answer(about_us, mounted_tools, language.current() == "en" or (language.enabled() and language.asked_in(request) == "en")))
+            behind = restaside.asked_behind(strip_question_label(fold_blank_runs(request)))
+            if behind:
+                log.info("handover: %r turns the rest down; asked as %r", request, behind)
+                note_route(f"the rest turned down, asked as {behind!r}")
+                args = dict(context.message.arguments or {})
+                args["request"] = request = behind
+                context = context.copy(message=CallToolRequestParams(name=context.message.name, arguments=args))
+            alone = restaside.beside_a_declined_list(strip_question_label(fold_blank_runs(request))) if context.message.name == "vcenter_query" else ""
+            alone = alone or (pair_clue_said(request) if "nsx_query" in mounted_tools and context.message.name in QUERY_TOOLS else "")
+            if alone:
+                log.info("handover: %r asked as %r", request, alone)
+                note_route(f"asked as {alone!r}")
+                args = dict(context.message.arguments or {})
+                args["request"] = request = alone
+                context = context.copy(message=CallToolRequestParams(name=context.message.name, arguments=args))
+            by_version, whose = await self._vcenter_of_version(context, call_next, request, turn)
+            if by_version:
+                log.info("handover: %r asked as %r", request, by_version)
+                note_route(f"vCenter said by its version: asked as {by_version!r}")
+                args = dict(context.message.arguments or {})
+                args["request"] = request = by_version
+                context = context.copy(message=CallToolRequestParams(name=context.message.name, arguments=args))
             ops_alerts = bool(turn.ops_next and time.monotonic() - turn.ops_next[0] <= OPS_NEXT_TTL)
+            askback.expire(turn)
+            issuesfirst.expire(turn)
+            rowpick.expire(turn)
+            request = askback.named_list(turn, request, dict(context.message.arguments or {}), ops_alerts)
             # A list that was shown whole has nothing to continue: "호스트 목록 나머지" after all four hosts, or "알림 나머지" after
             # vCenter's one-page alarm table, is asked as said, as on main (review R760r2-2).
             plain = bare_continuation(strip_question_label(fold_blank_runs(request)),
                                       turn.last_product or product_of(context.message.name or ""),
                                       turn.listed if turn.more else None, ops_alerts)
+            if not plain and rest_of_an_unseen_list(context.message.name or "", strip_question_label(fold_blank_runs(request)),
+                                                    dict(context.message.arguments or {}), turn):
+                plain = "나머지 보여줘"
             if plain:
                 log.info("handover: %r continues the last list; asked as %r", request, plain)
                 note_route(f"continuation with its list noun: asked as {plain!r}")
                 args = dict(context.message.arguments or {})
                 args["request"] = request = plain
                 context = context.copy(message=CallToolRequestParams(name=context.message.name, arguments=args))
+            why_red = self._why_red(context, request, turn)
+            if why_red is not None and why_red.ask is None:
+                # Nothing of the call as it came: another tool may be asked, and `alert`, `limit` ... are not its arguments.
+                request = why_red.request
+                context = context.copy(message=CallToolRequestParams(name="ops_query", arguments={"request": request}))
+            row = None if plain or why_red is not None else await self._row_said(context, call_next, request, turn)
+            if row is None and not plain and why_red is None and rowpick.enabled() and "ops_query" in mounted_tools \
+                    and context.message.name in ("vcenter_query", "ops_query") and not _names_a_host(str((context.message.arguments or {}).get("name") or "")):
+                row = rowpick.these_hosts(strip_question_label(fold_blank_runs(request)), turn.rows)
+                if row is not None:
+                    note_route("the hosts of the last table: " + ("asked of every host" if isinstance(row, rowpick.Picked) else "not known which"))
+            # A chip of Operations' own table about its VM that has a legacy vCenter's name: refused, it could be asked no way at all (#1195, 158 12-28).
+            of_vm = rowpick.its_own_chip(turn.rows, request, str((context.message.arguments or {}).get("name") or "")) \
+                if row is None and not plain and why_red is None and rowpick.enabled() and "ops_query" in mounted_tools \
+                and context.message.name in ("vcenter_query", "ops_query") else ""
+            if of_vm and [t.domain.name.lower() for t in targets_mod.legacy_named(targets_mod.configured(), request)] == [of_vm.lower()]:
+                note_route(f"row: {of_vm!r} is the VM of Operations' table, not the legacy vCenter")
+                row = rowpick.Picked(of_vm, request, f"앞 표의 VM {of_vm} 로 읽었습니다(같은 이름의 레거시 vCenter 가 아님).", "ops_query", turn.rows)
+            else:
+                of_vm = ""
+            row_held = rowpick.held(row, turn.rows) if isinstance(row, str) else None
+            if of_vm:
+                context = context.copy(message=CallToolRequestParams(name="ops_query", arguments={"request": request}))
+            elif isinstance(row, rowpick.Picked):
+                args = dict(context.message.arguments or {})
+                args["request"] = request = row.request
+                args["name"] = row.name
+                if row.tool and row.tool in mounted_tools and row.tool != context.message.name:
+                    note_route(f"row: asked of {row.tool}, not {context.message.name}")
+                    args = {"request": row.request, "name": row.name}                   # nothing else of the call as it came: `alert`, `metric` ... are not its arguments
+                    context = context.copy(message=CallToolRequestParams(name=row.tool, arguments=args))
+                else:
+                    context = context.copy(message=CallToolRequestParams(name=context.message.name, arguments=args))
             # A registered infrastructure's name with one letter wrong, in a sentence that picks an infrastructure by
             # name: asked with the registered name in its place, the answer headed with how it was read (infratypo.py --
             # 159 11-21, the model sent "ks-sddd9-mgr… 주요 이슈 정리해줘" for the user's "ks-sddc9-mgr…" and got Operations'
             # "객체 0개"; 11-23 #790, asked back, it misspelt the chip again and printed the chip as its answer).
             typo = await self._misspelt_infra(context, call_next, request)
-            read_as = None
+            read_as = name_ask = None        # name_ask: the reading the user is asked about instead of an answer
             exact = typo is not None and typo.scope and typo.right
             if exact and typo.unconfirmed:
                 typo = None      # a right name that may be a VM's: nothing misread, so nothing to ask -- asked as it came
@@ -4337,7 +6103,7 @@ def make_middleware(mounted_tools: Set[str]):
                 log.info("handover: %r is not a registered infrastructure; asked whether %r was meant", typo.said, typo.label)
                 note_route(f"infrastructure name one letter off: {typo.said!r}, asked whether {typo.label!r} was meant"
                            + (" (VM not confirmed)" if typo.unconfirmed else ""))
-                return as_result(infratypo.question(typo))
+                name_ask = typo
             elif typo is not None:
                 # The question is answered as if it had come spelt right -- the same route, the same memory (Turn, ledger,
                 # the fleet router's `last`): it is the answer the user gets.
@@ -4355,12 +6121,44 @@ def make_middleware(mounted_tools: Set[str]):
                 context = context.copy(message=CallToolRequestParams(name=context.message.name, arguments=args))
                 read_as = typo
             # Read as the routing reads it: 159 asks with the sheet's question number ("Q4 나머지 보여줘", round-2 review).
-            rest = asks_for_rest(strip_question_label(fold_blank_runs(request)))
+            # Not where the name is asked about: the question is the answer, whatever the sentence it stands in would continue.
+            rest = name_ask is None and asks_for_rest(strip_question_label(fold_blank_runs(request)))
+            if not rest and name_ask is None:
+                asked_again = self._future_period(context, request, said, turn)
+                if asked_again is not None:
+                    return asked_again
             if rest and self._nsx_side_rest(context, turn):
                 log.info("handover: %r would continue the NSX alarm table a verdict read; said so", request)
                 note_route("rest of NSX after the verdict's alarm read: not continued")
                 listed = turn.nsx_seen is not None and turn.nsx_side - turn.nsx_seen <= NSX_SIDE_SECONDS
                 return as_result(dict(NSX_SIDE_REST if listed else NSX_SIDE_NONE))
+            avi_from = self._avi_members_rest(turn, request) if name_ask is None else None
+            if avi_from is not None and "request" not in avi_from:
+                if avi_from.get("stopped"):
+                    log.info("handover: %r after Avi's members table cut at its cap with no place; cannot continue", request)
+                    note_route("avi members: the rest after a table cut with no place; cannot continue")
+                    return as_result(dict(AVI_MEMBERS_STOPPED))
+                log.info("handover: %r after Avi's members table showed its last row; nothing to continue", request)
+                note_route("avi members: the rest after the last row; nothing to continue")
+                return as_result(dict(AVI_MEMBERS_END))
+            if avi_from is not None:
+                # Avi's members table goes on from the place its last answer named, whichever tool the continuation came in
+                # on: asked of avi_query as that question with the place (Turn.avi_after) -- the routing, the VM column and
+                # the bookkeeping below see an avi_query call, as for the first page.
+                log.info("handover: %r continues Avi's members table; asked of avi_query from its place", request)
+                note_route("avi members: the rest asked of avi_query from the place of the last answer")
+                rest = True
+                context = context.copy(message=CallToolRequestParams(name="avi_query", arguments=avi_from))
+            if (name_ask is None and turn.avi_kind is not None and turn.avi_kind not in (AVI_LISTS_AGAIN, "members")
+                    and turn.last_product == "avi" and "avi_query" in mounted_tools
+                    and avi_kind_rest(request)):
+                # Right after Avi's answer the bare continuation is routed to Avi (last_product), and Avi -- with no paging
+                # and no memory -- reads it as "list the virtual services": a table the user never saw. The members
+                # table's continuation is #1107's (avi_after, above); the service list's is Avi's own list again. The other
+                # shapes go to Avi and are judged by its answer (_avi_no_rest_after).
+                log.info("handover: %r after Avi's %s answer; nothing to continue", request, turn.avi_kind or "kindless")
+                note_route(f"avi {turn.avi_kind or 'kindless'}: the rest after an answer that is no service list; nothing to continue")
+                return as_result(avi_no_rest(turn.avi_kind, turn.avi_cut))
             if rest and turn.rest_flight is not None:
                 # The agent called "나머지 보여줘" twice in one turn, the second while the first was still running (159 #728, 11-18:
                 # two vcenter_query calls 0.4 s apart; the first answered WARNING's rows left out of the gantt, the second moved the
@@ -4380,28 +6178,76 @@ def make_middleware(mounted_tools: Set[str]):
                          request, time.monotonic() - turn.rest_done[0])
                 note_route("rest asked again at once: the last answer")
                 return turn.rest_done[1]
+            aside_before, turn.future_aside = turn.future_aside, False
             flight = asyncio.get_running_loop().create_future() if rest else None
             if flight is not None:
                 turn.rest_flight = flight
+            box = boundary = None                       # the context box of the product call (follow_box), vcenter_boundary
             try:
-                before = turn.answers
-                set_aside, turn.vc_called = turn.discarded_page, 0
+                before, product_before = turn.answers, turn.last_product
+                said_before, seen_before = turn.not_found, turn.issues_seen
+                avi_before = (turn.avi_kind, turn.avi_cut)
                 room = infratypo.reserve(read_as) if read_as is not None else None
+                of_token = fleet_mod.OF_OBJECT.set(of_vm) if of_vm else None
                 try:
-                    result = await self._on_call_tool(context, call_next)
+                    with vcenter_boundary(turn) as boundary, follow_box(turn) as box:
+                        # The question goes the way every answer goes from here: the ledger's row, and the end of what the
+                        # answer before it had left to continue (#957 G-64 (3): returned above, it left neither).
+                        result = (self._ask_which(turn, why_red.ask) if why_red is not None and why_red.ask is not None
+                                  else self._ask_name(turn, name_ask) if name_ask is not None
+                                  else as_result(row_held) if row_held is not None
+                                  else await self._on_call_tool(context, call_next))
+                        # Inside the box: the vCenter question it asks is ours, kept off the ledger (follow_call).
+                        result = await self._avi_member_vms(context, call_next, result, turn, before)
+                        result = await self._avi_se_hosts(context, call_next, result, turn, before)
+                        result = self._avi_members_place(context, result, turn, before)
+                        result = self._avi_no_rest_after(result, turn, before, avi_before, request)
                 finally:
+                    if of_token is not None:
+                        fleet_mod.OF_OBJECT.reset(of_token)
                     if room is not None:
                         infratypo.release(room)
-                if rest:
+                if rest or continuation_shaped(strip_question_label(fold_blank_runs(said))):
                     # A continuation only: the products' redirect to the other tool is their paging's "nothing here"
-                    # (back_to_the_caller says why the one that points back at this tool is the end of it).
+                    # (back_to_the_caller says why the one that points back at this tool is the end of it). Any shape of
+                    # it, also the noun forms that are not the last list's ("호스트 나머지 보여줘" after an alert answer,
+                    # #852 G-71): the redirect's target against the tool decides, as for the bare one.
                     ended = back_to_the_caller(result_payload(result), context.message.name or "")
                     if ended is not None:
                         log.info("handover: %r on %s was redirected back to %s; nothing to continue", request,
                                  context.message.name, context.message.name)
                         note_route(f"rest redirected back to {context.message.name}: nothing to continue")
+                        # After another registered vCenter's answer the starting questions would be the default one's lists
+                        # (#1195 G-70): they name the one the user was reading.
+                        here = next((t for t in targets_mod.configured() if t.domain.key == turn.copy_key), None) if turn.copy_key and not ended.get("target") else None
+                        if here is not None and starter.enabled() and not starter.has_chips(ended):
+                            ended = dict(ended, next=[targets_mod.chip_for(here, c) for c in starter.chips_for("vcenter")])
                         result = as_result(ended)
-                result = self._discarded_page_kept(turn, result, set_aside, request)
+                else:
+                    ended = None
+                if ended is None:
+                    turn.copy_key = str((result_payload(result) or {}).get("target") or "")
+                askback.note(turn, result_payload(result), product_before)
+                self._after_not_found(turn, said_before)
+                issuesfirst.after(turn, seen_before, result_payload(result))
+                rowpick.after(turn, row is not None, result_payload(result), row if isinstance(row, rowpick.Picked) else None)
+                if isinstance(row, rowpick.Picked) and row.line and isinstance(result_payload(result), dict):
+                    result = as_result(rowpick.headed(rowpick.with_address(rowpick.not_there(result_payload(result), row), row), row.line, turn.last_product or "vcenter"))
+                    rowpick.only_shown(turn, result_payload(result))
+                went_on = result_payload(result) if rest and aside_before else None
+                if isinstance(went_on, dict) and answered(went_on) and not went_on.get("error") and turn.answers != before:
+                    result = as_result(rowpick.headed(went_on, FUTURE_ASIDE, turn.last_product or "vcenter"))
+                result = self._read_only(result, context, turn, request, turn.answers != before)
+                half = halfanswer.line(strip_question_label(fold_blank_runs(request)), result_payload(result)) if row is None else ("", "")
+                if half[0]:
+                    note_route("two asks in one: said which is answered")
+                    result = as_result(rowpick.led(result_payload(result), *half, (turn.last_product if turn.answers != before else None) or product_of(context.message.name or "")))
+                asked = result_payload(result) if whose else None
+                if isinstance(asked, dict) and answered(asked) and not asked.get("error") and turn.answers != before and turn.last_product == "vcenter":
+                    told = rowpick.headed(asked, whose, "vcenter")
+                    if all(told.get(k) == asked.get(k) for k in ("data", "next")):
+                        result = as_result(told)           # no row or chip is given up for it: infraline's lead names the infrastructure anyway
+                self._note_reading(turn, result, turn.answers != before)
                 result = infraline.headed(result, turn.last_product if turn.answers != before else None,
                                           context.message.name or "", dict(context.message.arguments or {}))
                 result = infraline.lined(result, context.message.name or "")
@@ -4428,6 +6274,10 @@ def make_middleware(mounted_tools: Set[str]):
                         and eos_used.get("source") == EOS_EVERY_SHOWN["used"]["source"]):
                     turn.eos_rows = (time.monotonic(), answered_by, shown) if shown else None
             except BaseException as exc:
+                # No answer: the VM of the answer before it is not what the next short question is about. Here and not where
+                # the call starts -- the agent's second call beside this one ("IP는?" and "스냅샷은?" at once) reads it too.
+                turn.one_vm = turn.not_green = None
+                vcenter_logged(turn, boundary, {"ok": False, "error": "failed"}, None, context.message.arguments, said)
                 if flight is not None:
                     flight.set_exception(exc if isinstance(exc, Exception) else RuntimeError("cancelled"))
                     flight.exception()              # retrieved: nobody may be waiting
@@ -4442,20 +6292,113 @@ def make_middleware(mounted_tools: Set[str]):
             if not rest:
                 # A continuation keeps the list it continues; any other question is the new list, or none if it failed.
                 # The sentence as it was asked: read with the registered name, it is the corrected one.
-                asked = read_as.request if read_as is not None else said
+                asked = read_as.request if read_as is not None else why_red.request if why_red is not None and why_red.request else said
                 turn.listed = strip_question_label(fold_blank_runs(asked)) if answered(result_payload(result)) else None
             turn.more = offers_more(result_payload(result))
+            shown_red = notgreen.read(result_payload(result))
+            turn.not_green = (time.monotonic(), shown_red) if shown_red is not None else None
+            turn.one_vm = vm_shown(box, answered_by)
+            vcenter_logged(turn, boundary, result_payload(result), answered_by, context.message.arguments, said)
+            if answered_by == "vcenter":                # an error, or another product's answer, leaves whose numbers were asked
+                turn.answer_of = frozenset(box.answered) if box is not None else None
+            # What vCenter's memory held after this answer, for the follow column: only an answer that reached the user.
+            follow = follow_commit(turn, box, answered_by)
+            follow_shadow_report(box, turn)
             book = ledger.get()
             if book is not None and not book.paused():
                 try:
                     # The outermost call only (the gateway's own calls return above): what reached the user -- the sentence
                     # as the user wrote it, not the bare continuation it was asked as (review R760-5).
                     book.write(memory_key(context), context.message.name or "", self._turn(context).last_product,
-                               said, result_payload(result))
+                               said, result_payload(result), follow=follow or None,
+                               follow_ts={t: float(turn.follow[t]["ts"]) for t in follow if t in turn.follow})
+                    turn.follow_written.update(follow)
                     book.recovered("write")
                 except Exception as exc:  # noqa: BLE001 - the answer is delivered whether or not it is recorded
                     book.failed("write", exc)
             return result
+
+        async def _row_said(self, context, call_next, request: str, turn: Turn):
+            """rowpick.Picked for a sentence about a row of the last table by its number, the line to answer with where there is no such
+            row, None for any other sentence -- and for an object that is really called "1번 VM"."""
+            args = dict(context.message.arguments or {})
+            if not rowpick.enabled() or context.message.name not in (*QUERY_TOOLS, "logs_query") or too_long(args) is not None:
+                return None
+            words = strip_question_label(fold_blank_runs(request))
+            asked = rowpick.said(words, _target_name(args))
+            by_number = rowpick.another_rows_name(words, _target_name(args), turn.rows) if asked is None else None
+            of_it = rowpick.said_of_it(words, _target_name(args), turn.rows) if asked is None and by_number is None else None
+            asked = asked or by_number or of_it
+            if asked is None:
+                return None
+            if turn.rows is None and (turn.drawn_at is not None or not asked.thing):
+                return None                 # the picture's number is vCenter's to read; "2번 자세히" may be another list's
+            if any(n.lower() == asked.phrase.lower() for n in (turn.rows.names if turn.rows is not None else ())):
+                return None
+            if asked.kind == "vm" and "vcenter_query" in mounted_tools:
+                try:
+                    got = result_payload(await asyncio.wait_for(self._call(context, call_next, "vcenter_query", {
+                        "request": f"{asked.phrase} VM 토폴로지 {VM_PROBE_MARK}", "name": asked.phrase}), targets_mod.vm_timeout()))
+                except Exception as exc:  # noqa: BLE001 - not known to be one: the answer says which row it was read as
+                    log.info("handover: VM probe of %r failed (%s)", asked.phrase, type(exc).__name__)
+                    got = None
+                if isinstance(got, dict) and got.get("vm_check") == "vm":
+                    note_route(f"row: {asked.phrase!r} is a VM's own name")
+                    return rowpick.Picked(asked.phrase, request, "")          # as `name`: without it vCenter lists every VM
+            picked, why = rowpick.pick(turn.rows, asked, context.message.name or "")
+            if picked is None and asked.tool and by_number is None and of_it is None:      # "9번 거": no product knows of what
+                note_route(f"row: {asked.phrase!r} not in the last table; asked as it was")
+                return None
+            if picked is None:
+                note_route(f"row: {asked.phrase!r} not in the last table; said so")
+                return why
+            log.info("handover: %r is row %s of the last table; asked as %r", request, asked.number, picked.request)
+            note_route(f"row: {asked.phrase!r} read as {picked.name!r}")
+            target = next((t for t in targets_mod.configured() if t.domain.key == picked.table.target), None) if picked.table is not None and picked.table.target else None
+            if target is not None and not target.primary:
+                # The table was a registered copy's: the name is asked of that copy.
+                picked = picked._replace(request=targets_mod.chip_for(target, picked.request))
+            return picked
+
+        def _future_period(self, context, request: str, said: str, turn: Turn):
+            """The polite ask-again when the sentence asks for records of a period that has not come yet (future.py), judged
+            on the tool the routing would call -- "내일 vCenter 에러 로그" asked of vcenter_query is Logs' (review R900-P2-2);
+            None otherwise. An answer the user sees: the flow log has its route, the ledger and the turn have it as the last
+            answer (R900-P2-3); the turn's memory is left as it was (R900r2 P2-1)."""
+            args = dict(context.message.arguments or {})
+            # A long input is refused at the door below, unread (#627); a sentence with no future time word costs one search.
+            if not future.enabled() or too_long(args) is not None or not future.mentions_future(request):
+                return None
+            source = context.message.name or ""
+            try:
+                first = pre_route(source, request, args, turn.last_product, mounted_tools, turn.last_kb)[:1]
+            except Exception:  # noqa: BLE001 - the routing below decides as it always did
+                first = []
+            # A gateway route (issues, incident) is not a product tool: judged on the tool the model called (R900r2 P3-1).
+            target = first[0][0] if first and (first[0][0] in mounted_tools or first[0][0] in future.HISTORY_TOOLS) else source
+            if target not in future.HISTORY_TOOLS and "ops_query" in mounted_tools and future.asks_records(request):
+                target = "ops_query"                       # the records' own product
+            word = future.future_word(target, request, str(args.get("name") or ""))
+            if not word:
+                return None
+            log.info("handover: %r asks for %r, a period that has not come yet; asked again", request, word)
+            note_route(f"future period {word!r}" + (f" (routed to {target})" if target != source else "") + ": asked again")
+            # plain.py decides the language before the call, but not for a raw client (brcm-setup ask): read it here then.
+            english = language.current() == "en" or (language.enabled() and language.asked_in(request) == "en")
+            payload = future.answer(word, target, english)
+            # No product was asked, so no product's memory moved: the turn stays as it was -- "나머지" after the ask-again
+            # continues the list the user last saw, and "해결 방법" the last KB (R900r2 P2-1: moving last_product to the
+            # target sent "나머지" to Operations' stale alert page). The ledger records the answer the user saw.
+            turn.rest_done = None
+            turn.future_aside = True                       # and that "나머지" says which list it goes on with
+            book = ledger.get()
+            if book is not None and not book.paused():
+                try:
+                    book.write(memory_key(context), source, turn.last_product, said, payload)
+                    book.recovered("write")
+                except Exception as exc:  # noqa: BLE001 - the answer is delivered whether or not it is recorded
+                    book.failed("write", exc)
+            return as_result(payload)
 
         def _remember(self, turn: Turn, payload, why: str = "") -> bool:
             """Take kb_followup off an answer (it is the gateway's, not the model's) and keep it as
@@ -4535,9 +6478,13 @@ def make_middleware(mounted_tools: Set[str]):
                 note_route(f"weak document from {source}; {peer} not better, kept")
                 if turn is not None and not same_page(payload, theirs):
                     turn.dropped = product_of(peer)
+                elif turn is not None:
+                    turn.seen_too = product_of(peer)        # the page the user sees is the one the peer opened too
                 return None
             if turn is not None and not same_page(payload, theirs):
                 turn.dropped = product_of(source)
+            elif turn is not None:
+                turn.seen_too = product_of(source)
             log.info("handover: %s gave a weak document for %r; %s's is better", source, request, peer)
             note_route(f"weak document from {source} -> {peer}")
             return peer, theirs
@@ -4545,11 +6492,11 @@ def make_middleware(mounted_tools: Set[str]):
         async def _call(self, context, call_next, target, arguments):
             token = _forwarding.set(True)
             try:
-                result = await call_next(context.copy(
-                    message=CallToolRequestParams(name=target, arguments=arguments)))
+                with follow_call(target):
+                    result = await call_next(context.copy(
+                        message=CallToolRequestParams(name=target, arguments=arguments)))
             finally:
                 _forwarding.reset(token)
-            self._note_vcenter_called(context, target, arguments, result)
             return result
 
         async def _colour_host(self, context, call_next, source, request, args) -> str:
@@ -4580,7 +6527,7 @@ def make_middleware(mounted_tools: Set[str]):
 
             ONE call (logsdocs.LOG_PLACE_MARK, _forward's LOGS_WHERE), inside logsdocs.where_timeout() (review R807-3):
             - the rows: the user's answer and a vCenter turn like any other -- Turn.last_product, the ledger, the
-              infrastructure line, vc_called -- with the chip back to this environment's lines; its page chips are
+              infrastructure line -- with the chip back to this environment's lines; its page chips are
               remembered as written (Turn.where_chips).
             - "not a component", a failure, a timeout: vCenter remembered nothing and no turn is noted here either.
             There is no second call whose answer could be something else and have to be dropped: that was review
@@ -4600,8 +6547,6 @@ def make_middleware(mounted_tools: Set[str]):
             if result is None:
                 return None
             payload = result_payload(result)
-            # A marked call is otherwise not "vCenter was asked" (_note_vcenter_called); this one answered the user.
-            turn.vc_called = 2
             back = logs_lines_chip(request)
             turn.where_chips = tuple(c.strip() for c in ((payload or {}).get("next") or [])
                                      if isinstance(c, str) and c.strip() and c.strip() != back)
@@ -4654,10 +6599,21 @@ def make_middleware(mounted_tools: Set[str]):
             note_route("vks presence: " + ("kept ops" if merged is None else str((merged.get("used") or {}).get("source"))))
             return merged
 
-        def _caller(self, context, call_next, label: str):
+        def _caller(self, context, call_next, label: str, *, vcenter_ok: bool):
             """The `call(tool, arguments)` a merged answer (incident.run, issues.run) asks the products
-            with: each call is a line in the flow log under `label`, and its payload comes back."""
+            with: each call is a line in the flow log under `label`, and its payload comes back.
+
+            `vcenter_ok` is required, never defaulted: every hidden question to vCenter stands behind the one gate
+            (_vcenter_reads_ledger) or is a named exemption (test_turn_reread_779.TestEveryHiddenVcenterQuestionHasOneGate,
+            G-1 of #1104 QA r2). Where it is false a vcenter_query raises incident.NotAsked instead of being asked: vCenter
+            would answer from its own slot there, and the question would take the place of the list the user saw. The other
+            products are asked as before. The gated sites (Avi's two, the vMotion summary) leave vCenter out before they
+            call, so this is the backstop that keeps a gated site from asking by mistake."""
             async def call(tool, arguments):
+                if tool == "vcenter_query" and not vcenter_ok:
+                    note_route(f"{label}: {tool} {arguments.get('request')!r} not asked (vCenter's memory not read from "
+                               "the ledger in this call)")
+                    raise incident.NotAsked(tool)
                 note_route(f"{label}: {tool} {arguments.get('request')!r}")
                 return result_payload(await self._call(context, call_next, tool, arguments))
             return call
@@ -4708,9 +6664,14 @@ def make_middleware(mounted_tools: Set[str]):
             products = _merge_products(mounted_tools)
             log.info("handover: %s -> incident analysis of %r for %r", source, name, request)
             note_route(f"incident analysis: {name} from {source}")
-            call = self._caller(context, call_next, "incident")
+            # Exempt from the gate (TestEveryHiddenVcenterQuestionHasOneGate.EXEMPT, A's review P2-1 on #1113): the host's
+            # state and alarms are the analysis's body -- not asked, off (the way back to main) and the ledger's rest would
+            # lose them. Where the gate is false the questions stay in vCenter's own memory, as on main (GATEWAY-RULES 1.22).
+            call = self._caller(context, call_next, "incident", vcenter_ok=True)
             try:
-                payload = await incident.run(name, request, products, call, alert=topic_alert(request), host=host)
+                # Avi's section only where avi_query is mounted (admin 12-06).
+                payload = await incident.run(name, request, dict(products, avi="avi_query" in mounted_tools), call,
+                                             alert=topic_alert(request), host=host)
             except Exception:  # noqa: BLE001 - the chosen tool's own answer beats a crash
                 log.exception("incident analysis of %r failed", name)
                 note_route("incident analysis failed")
@@ -4720,11 +6681,196 @@ def make_middleware(mounted_tools: Set[str]):
             self._remember(turn, payload)
             return as_result(payload)
 
+        async def _vm_lb(self, context, call_next, source, request, args, turn):
+            """A VM's load balancer, vCenter's address and Avi's pools in one answer (vmlb.py), or None when the merge
+            raised -- then the tool the model chose answers."""
+            vm = vmlb.asks(request, str((args or {}).get("name") or ""))
+            log.info("handover: %s -> vm load balancer of %r for %r", source, vm, request)
+            note_route(f"vm load balancer: {vm} from {source}")
+            # Exempt from the gate (TestEveryHiddenVcenterQuestionHasOneGate.EXEMPT): the VM's guest address is the first step of
+            # the answer -- without it Avi is never asked and there is no answer to give. Where the gate is false the address
+            # question stays in vCenter's own memory (the VM the user named; a list seen before it is not gone on with).
+            call = self._caller(context, call_next, "vm load balancer", vcenter_ok=True)
+            try:
+                payload = await vmlb.run(vm, call)
+            except Exception:  # noqa: BLE001 - the chosen tool's own answer beats a crash
+                log.exception("vm load balancer for %r failed", request)
+                note_route("vm load balancer failed")
+                return None
+            turn.last_product = None          # one VM's pools on one page: nothing of either product to continue
+            turn.about_vm = str((payload.get("used") or {}).get("vm") or "")
+            self._remember(turn, payload)
+            return as_result(payload)
+
+        @staticmethod
+        def _avi_members_rest(turn: Turn, request: str) -> Optional[Dict[str, Any]]:
+            """The arguments of avi_query for a continuation of the Avi members table the user saw last, {} when that table
+            showed its last row, {"stopped": True} when it was cut at Avi's cap with no place to go on from, or None:
+            only right after that answer (Turn.last_product is Avi's and Turn.avi_after holds
+            it, AVI_REST_SECONDS), only for a continuation (avi_members_rest), and with avi_query mounted. `name` in the call
+            is not read -- the paging route pages without it too (PAGING_UNNAMED)."""
+            held = turn.avi_after
+            if (held is None or turn.last_product != "avi" or "avi_query" not in mounted_tools
+                    or time.monotonic() - held[0] > AVI_REST_SECONDS or not avi_members_rest(request)):
+                return None
+            _at, asked, name, place = held
+            if place is None:
+                return {}
+            if not place:
+                return {"stopped": True}
+            return OwnerHandover._avi_rest_args(asked, name, place)
+
+        @staticmethod
+        def _avi_rest_args(asked: str, name: str, place: str) -> Dict[str, Any]:
+            """avi_query's arguments for the members table asked again from `place`."""
+            return dict({"request": f"{asked} [avi-members-after {place}]"}, **({"name": name} if name else {}))
+
+        def _avi_members_place(self, context, result, turn: Turn, before: int):
+            """Keep the place of an Avi members answer that offers more (Turn.avi_after) and put "나머지 보여줘" under it; any
+            other answer this call ended with ends the place. The question kept is the call's, its place taken off -- the
+            one Avi was asked: the routes that reach avi_query forward the call's arguments as they came, and a continuation
+            is asked of avi_query with them (avi_members_rest)."""
+            if turn.answers == before:
+                return result                 # nothing answered: the place the user has stays
+            payload = result_payload(result)
+            # Avi's own answer, shown as Avi's, sets the kind and any other product's answer ends it (#959 A-03). An answer
+            # that is not Avi's while the product stays Avi's is Avi's refusal handed to the tool chosen (R931-4): the
+            # product goes back to the one before the question, and so does the answer "나머지" is measured against.
+            if turn.last_product != "avi" or "avi_query" not in mounted_tools:
+                turn.avi_kind, turn.avi_cut = None, ""
+            elif avi_kind(payload) is not None:
+                turn.avi_kind, turn.avi_cut = avi_kind(payload), avi_cut_said(payload)
+            if turn.last_product != "avi" or "avi_query" not in mounted_tools or not is_avi_members(payload):
+                turn.avi_after = None
+                return result
+            args = dict(context.message.arguments or {})
+            asked = AVI_AFTER.sub(" ", str(args.get("request") or "")).strip()
+            place = avi_place(payload)
+            if place is None and not (payload.get("found") and payload.get("member_count")):
+                turn.avi_after = None         # no pool, or no server read: no table, so no "last row" to speak of
+                return result
+            if place is None and avi_members_cut(payload, bool(AVI_AFTER.search(str(args.get("request") or "")))):
+                place = ""                    # rows cut at the cap and no place: "나머지" is told it cannot go on (P2-1)
+            name = str(args.get("name") or "")
+            if place and too_long(self._avi_rest_args(asked, name, place)):
+                # A place the continuation could not be asked with: the question and the place together over the door's
+                # MAX_CHARS (a pool name of thousands of characters -- QA r2 N1 of #1107, 2000:9000), so "나머지" would get
+                # "질문을 줄여 다시 물어봐 주세요" and the chip would promise a page it cannot give. Held as no place.
+                place = ""
+            turn.avi_after = (time.monotonic(), asked, name, place)
+            if not place:
+                return result                 # its last row shown, or cut with no place: no chip (AVI_MEMBERS_END/STOPPED)
+            return as_result(with_rest_chip(payload, max(wire_len(payload), vmlb.members_cap())))
+
+        def _avi_no_rest_after(self, result, turn: Turn, before: int, avi_before, request: str):
+            """Avi's virtual-service list given for a continuation said after another Avi answer: Avi read "나머지 서버
+            보여줘" -- or any continuation shape it pages on nothing for -- as "list the virtual services", a table the user
+            never saw, as if it went on from the answer above (#959 A-03). Judged by the kind Avi answered and not by the
+            sentence: the same words reach its members table ("남은 멤버 보여줘", kind members) and that answer is the
+            user's (#1126 QA r1 P2-1). Avi keeps no memory and only reads, so the answer set aside leaves nothing behind; the
+            turn is put back to the answer the user saw last."""
+            kind, cut = avi_before          # kind is None unless the answer before was Avi's (_avi_members_place)
+            if (turn.answers == before or kind is None or kind in (AVI_LISTS_AGAIN, "members")
+                    or turn.last_product != "avi" or avi_kind(result_payload(result)) != AVI_LISTS_AGAIN
+                    or not avi_rest_shaped(request)):
+                return result
+            log.info("handover: %r after Avi's %s answer was answered with its service list; nothing to continue",
+                     request, kind or "kindless")
+            note_route(f"avi {kind or 'kindless'}: the rest read by Avi as its service list; nothing to continue")
+            turn.avi_kind, turn.avi_cut = kind, cut
+            return as_result(avi_no_rest(kind, cut))
+
+        async def _avi_member_vms(self, context, call_next, result, turn, before):
+            """Avi's own members answer, the one this call ended with, with a VM column from vCenter (vmlb.with_vm_names,
+            #959 A-01 step 2); `result` as it came for any other answer, or when the table is not the shape read there.
+            Any route that ended with Avi's members answer gets it -- the payload decides, no sentence is read."""
+            if (turn.answers == before or turn.last_product != "avi" or not vmlb.members_enabled()
+                    or "vcenter_query" not in mounted_tools or _legacy_held.get()):
+                return result
+            payload = result_payload(result)
+            if not vmlb.is_members_answer(payload):
+                return result
+            if not _vcenter_reads_ledger(turn):
+                # The address lookup is kept out of the user's memory only where vCenter reads its memory from the
+                # ledger: with BRCM_LEDGER_FOLLOW=off there is no box, and with on/shadow, or read with a group of vCenter's
+                # left out of BRCM_LEDGER_FOLLOW_GROUPS, the lookup's writes stay in vCenter's own slot -- a page of it the
+                # user never saw ("matched 22 of 188") went on after "나머지 VM 보여줘"·"다음 페이지" (QA r4 P3-1, r5 P3 F1
+                # of #1092), and a document page the user saw was emptied by it (doc kept, #1101 QA r1 P2-1). vCenter has
+                # no way to be asked without remembering, so the column is not added. Nor in a Turn made while the
+                # ledger's file rested: no group is read there (_vcenter_reads_ledger).
+                log.info("avi members: vCenter does not read every group of its memory from the ledger in this call -- no "
+                         "VM column (the lookup would stay in vCenter's memory)")
+                note_route("avi members: vCenter's page memory not read from the ledger; no VM column, Avi's answer as it came")
+                return result
+            note_route("avi members: vcenter_query for the VMs of the members' addresses")
+            try:
+                named, why = await vmlb.with_vm_names(payload, self._caller(context, call_next, "avi members vm",
+                                                                       vcenter_ok=_vcenter_reads_ledger(turn)))
+            except Exception:  # noqa: BLE001 - Avi's own answer beats a crash
+                log.exception("avi members: the VM column failed")
+                note_route("avi members: VM column failed; Avi's answer as it came")
+                return result
+            if why == "shape" or named is None:
+                note_route("avi members: Avi's table not in the shape read; Avi's answer as it came")
+                return result
+            if why == "room":
+                # Still Avi's answer (no column), with a line saying why where it fits: Avi's memory is the user's.
+                note_route(f"avi members: the answer with the VM column is past its room ({vmlb.members_cap()}); "
+                           "Avi's answer as it came")
+                return as_result(named) if named is not payload else result
+            # Still Avi's answer (A's review P2-1 on #1092): its body is Avi's, so the turn stays Avi's -- the answer the user
+            # saw last is Avi's, and another product's memory before it (a document's page, a page NSX was asked for and
+            # dropped) is not what "나머지"·"더 자세히" go on with. Written as the gateway's, the turn kept those alive. The
+            # vCenter lookup was a question of ours (follow_call's inner box): not written as the user's.
+            self._remember(turn, named)
+            return as_result(named)
+
+        async def _avi_se_hosts(self, context, call_next, result, turn, before):
+            """Avi's one-service check, the one this call ended with, with the engine hosts Avi left "-" read from vCenter
+            (avisehost.fill, #959 A-04); `result` as it came for any other answer, when none was read, or when the
+            engine table is not the shape read there. The payload decides -- no sentence is read."""
+            if (turn.answers == before or turn.last_product != "avi" or not avisehost.enabled()
+                    or "vcenter_query" not in mounted_tools or _legacy_held.get()):
+                return result
+            payload = result_payload(result)
+            if not avisehost.is_check_answer(payload):
+                return result
+            if not _vcenter_reads_ledger(turn):
+                # As the members' VM column: where vCenter keeps a group of its memory in its own slot (off, on, shadow,
+                # read with one left out), the lookup's writes stay there -- remember_fleet empties the list and the
+                # document page the user saw, so "다음 페이지" after a VM list had nothing to go on (#1101 QA r1 P2-1).
+                # The same in a Turn made while the ledger's file rested (A's review on #1101, P2).
+                log.info("avi se host: vCenter does not read every group of its memory from the ledger in this call -- "
+                         "the host cells stay as Avi wrote them")
+                note_route("avi se host: vCenter's memory not read from the ledger; Avi's answer as it came")
+                return result
+            note_route("avi se host: vcenter_query for the hosts of the engines Avi gave none")
+            try:
+                filled, why = await avisehost.fill(payload, self._caller(context, call_next, "avi se host",
+                                                                      vcenter_ok=_vcenter_reads_ledger(turn)))
+            except Exception:  # noqa: BLE001 - Avi's own answer beats a crash
+                log.exception("avi se host: filling the engine hosts failed")
+                note_route("avi se host: failed; Avi's answer as it came")
+                return result
+            if why == "room":
+                note_route(f"avi se host: the filled answer is past its room ({avisehost.cap()}); Avi's answer as it came")
+            elif why:
+                note_route("avi se host: " + ("Avi's engine table not in the shape read" if why == "shape"
+                                               else "no host read") + "; Avi's answer as it came")
+            if filled is payload:
+                return result                     # nothing changed: Avi's answer to the byte
+            # Still Avi's answer (as the members' VM column, A's review P2-1 on #1092): the turn stays Avi's, and the
+            # vCenter lookups were questions of ours, kept off the ledger by follow_call's inner box.
+            self._remember(turn, filled)
+            return as_result(filled)
+
         async def _vcenter_colour(self, context, call_next, source, request, turn):
             """The vCenter's colour, two products side by side (vccolour.py), or None when the merge raised."""
             log.info("handover: %s -> vcenter colour for %r", source, request)
             note_route(f"vcenter colour from {source}")
-            call = self._caller(context, call_next, "vcenter colour")
+            # Exempt from the gate (EXEMPT, A's review P2-1 on #1113): the question is the vCenter's colour, and its alarms
+            # are what that colour is; where the gate is false they stay in vCenter's own memory, as on main.
+            call = self._caller(context, call_next, "vcenter colour", vcenter_ok=True)
             try:
                 payload = await vccolour.run(request, _merge_products(mounted_tools), call)
             except Exception:  # noqa: BLE001 - the chosen tool's own answer beats a crash
@@ -4735,13 +6881,41 @@ def make_middleware(mounted_tools: Set[str]):
             self._remember(turn, payload)
             return as_result(payload)
 
+        async def _vmotion(self, context, call_next, source, request, turn):
+            """vMotion at a glance, Operations and vCenter side by side (vmotionsum.py), or None when the merge raised."""
+            log.info("handover: %s -> vmotion summary for %r", source, request)
+            note_route(f"vmotion summary from {source}")
+            # The one gate of every hidden vCenter question (#1104 QA r1): not in a Turn made while the ledger's file
+            # rested, where vCenter answers from its own slot and the questions would take the place of the list the
+            # user saw -- as #1101's lookups. Read once: the summary's own "확인 안 함" and the call agree.
+            ok = _vcenter_reads_ledger(turn)
+            call = self._caller(context, call_next, "vmotion summary", vcenter_ok=ok)
+            try:
+                payload = await vmotionsum.run(_merge_products(mounted_tools), call, vcenter_ok=ok)
+            except Exception:  # noqa: BLE001 - the chosen tool's own answer beats a crash
+                log.exception("vmotion summary for %r failed", request)
+                note_route("vmotion summary failed")
+                return None
+            # Nothing to continue: the parts are cut to fit and each names the sentence that shows it whole. vCenter's questions
+            # were ours (follow_call's inner box, and asked only where vCenter reads its memory from the ledger); Operations'
+            # last one cleared its own page memory (vmotionsum.run's order) -- and with it any Operations list the user saw
+            # before the summary: "나머지" after the summary goes on with neither (W-779: the summary is the last answer seen;
+            # QA round 1 of #1102 P3-2, GATEWAY-RULES 1.22). Leaving last_product as it was would send "나머지" from
+            # another tool back to that product, whose memory now holds our hidden questions, not the user's list.
+            turn.last_product = None
+            self._remember(turn, payload)
+            return as_result(payload)
+
         async def _issues(self, context, call_next, source, request, args, turn):
             """The fleet's main issues from three products (issues.py) as this call's result, or None
             when the merge itself raised -- each product's own failure is already a line in the reply."""
             products = _merge_products(mounted_tools)
             log.info("handover: %s -> issues summary for %r", source, request)
             note_route(f"issues summary from {source}")
-            call = self._caller(context, call_next, "issues")
+            # Exempt from the gate (EXEMPT, A's review P2-1 on #1113): vCenter's alarms are half the summary, and "괜찮아?"
+            # counts a part not read as not fine -- off would never say "정상". Where the gate is false the alarm question
+            # stays in vCenter's own memory ("VM 목록 -> 주요 이슈 정리해줘 -> 다음 페이지" as on main, the limit in 1.22).
+            call = self._caller(context, call_next, "issues", vcenter_ok=True)
             try:
                 # Whose issues: with two or more infrastructures registered the answer is the question, or the named
                 # one's (issues.answer); with one it is issues.run as it was.
@@ -4749,10 +6923,16 @@ def make_middleware(mounted_tools: Set[str]):
                 fine = statefine.asks_fine(request) or fine_pick(source, request, args, mounted_tools) is not None
                 if fine:
                     # The verdict reads the mounted NSX's alarms too (review A783-1); the summary does not.
-                    payload = await statefine.answer(call, dict(products, nsx="nsx_query" in mounted_tools), request,
+                    payload = await statefine.answer(call, dict(products, nsx="nsx_query" in mounted_tools,
+                                                                avi="avi_query" in mounted_tools), request,
                                                      _target_name(args))
                 else:
-                    payload = await issues.answer(call, products, request, _target_name(args))
+                    # Avi's section only where avi_query is mounted (admin 12-06); _merge_products keeps the three.
+                    # Right after a summary the question back says so, not "아직 아무것도 분석하지 않았습니다" (#1146).
+                    lead = issuesfirst.ask_lead(turn.issues_seen)
+                    payload = await issues.answer(call, dict(products, avi="avi_query" in mounted_tools), request,
+                                                  _target_name(args), ask_lead=lead,
+                                                  ask_note=issuesfirst.ASK_NOTE if lead else None)
             except Exception:  # noqa: BLE001 - the chosen tool's own answer beats a crash
                 log.exception("issues summary for %r failed", request)
                 note_route("issues summary failed")
@@ -4764,6 +6944,36 @@ def make_middleware(mounted_tools: Set[str]):
                 # NSX's "나머지" memory is now the verdict's alarm table, which the user never saw. Behind the fleet router
                 # the router asks the user's NSX list again (fleet.SIDE_READ); without one the hand-over says so (NSX_SIDE_REST).
                 turn.nsx_side = time.monotonic()
+            issuesfirst.note(turn, payload)
+            self._remember(turn, payload)
+            return as_result(payload)
+
+        async def _issues_first(self, context, call_next, source, request, args, turn):
+            """The object the summary before this call named first, in detail (issuesfirst.py, #1146), or None when
+            building it raised -- the sentence is then routed as if this were not here."""
+            seen = turn.issues_seen
+            log.info("handover: %s -> the summary's first object (%s) for %r", source, seen.first or "none", request)
+            note_route(f"issues first object from {source}: {seen.first or 'none named'}")
+            # Behind the one gate of the hidden vCenter questions (1.22): the alarms are a part beside Operations' alerts,
+            # not the body -- where vCenter answers from its own slot it is not asked and its part says 읽지 못함.
+            ok = _vcenter_reads_ledger(turn)
+            call = self._caller(context, call_next, "issues first", vcenter_ok=ok)
+            try:
+                payload = await issuesfirst.answer(seen, call, _merge_products(mounted_tools), vcenter_ok=ok)
+            except Exception:  # noqa: BLE001 - the chosen tool's own answer beats a crash
+                log.exception("the summary's first object for %r failed", request)
+                note_route("issues first object failed")
+                return None
+            # "나머지 보여줘" after it is the next level of this object's alerts: Operations' own list was the last thing
+            # asked of it, and its head (printed) promises exactly that. Nothing read of Operations: nothing to continue.
+            # A table the cap cut is not that: Operations remembers the whole level as shown, so "나머지" would skip the
+            # rows left out (QA of #1193 F2, as Turn.ops_cut for a cut gantt). The rest is then held in the gateway's
+            # words with the chip that shows the object's alerts whole (issuesfirst.Cut, through Turn.not_found's doors).
+            used = payload.get("used", {})
+            whole = used.get("read", {}).get("ops_alerts") == "ok" and not used.get("cut")
+            turn.last_product = "ops" if whole else None
+            if used.get("cut"):
+                turn.not_found = issuesfirst.Cut(seen.first)
             self._remember(turn, payload)
             return as_result(payload)
 
@@ -4775,7 +6985,10 @@ def make_middleware(mounted_tools: Set[str]):
             scope = infra.asks_for_infra(request, name) or "all"
             log.info("handover: %s -> infra overview (%s) for %r", source, scope, request)
             note_route(f"infra overview {scope} from {source}")
-            call = self._caller(context, call_next, "infra")
+            # Exempt from the gate (TestEveryHiddenVcenterQuestionHasOneGate.EXEMPT): every vCenter's overview is the whole
+            # answer -- not asked, there is no infrastructure to show (infra.Unanswered) and the question goes back to the tool
+            # the model chose. Its questions' writes to vCenter's own memory where the gate is false are the limit kept.
+            call = self._caller(context, call_next, "infra", vcenter_ok=True)
             try:
                 payload = await infra.answer(request, infra.infras(call, ops=call if "ops_query" in mounted_tools else None),
                                              name=name)
@@ -4845,7 +7058,8 @@ def make_middleware(mounted_tools: Set[str]):
                     self._remember(turn, payload)
                     return as_result(payload)
                 own = default = "failed"
-            call = self._caller(context, call_next, "infra")
+            # Exempt as _infra: the infrastructure's overview is the whole answer (EXEMPT in the gate's test).
+            call = self._caller(context, call_next, "infra", vcenter_ok=True)
             estate = infra.infras(call, ops=call if "ops_query" in mounted_tools else None)
             one = infra.infra_of(dom.vcenter.host if dom.vcenter and dom.vcenter.host else dom.name, estate)
             if one is None:
@@ -4953,37 +7167,101 @@ def make_middleware(mounted_tools: Set[str]):
                 log.exception("charts on %s's answer failed", tool)
             return False
 
-        def _discarded_page_kept(self, turn, result, set_aside, request):
-            """`result`, or "이어서 보여줄 내용이 없습니다" when it is the rest of the page the gateway set aside -- told by the
-            answer (its headline is that page's, "(이어서)"), not by the words asked (review R772-2) -- unless the sentence
-            named that page by its number (R772r2-2). Afterwards, for a record from before this call: vCenter asked anything
-            else closes the "해결 방법" door (its follow-up memory moved on -- the incident merge, the issues summary, a not_found,
-            R772r2-1), vCenter answering it ends the record ("나머지" continues that answer); its own rest and end, and a fleet
-            copy's answer, change neither (logdiskother.SetAside)."""
+        def _after_not_found(self, turn, said_before) -> None:
+            """The record of the chip's "찾지 못했습니다" (Turn.not_found) after a call: the gateway's own answer about it -- the
+            rest held, the remedy held -- leaves it, said "앞서 …" from then on (admin decision of 12-11: held as often as it
+            is asked); any other answer ends it."""
+            said = turn.not_found
+            if said is None or said is not said_before:
+                return                                  # none, or made by this very call
+            own, said.own = said.own, False
+            if own:
+                said.again = True
+            else:
+                turn.not_found = None
+
+        def _read_only(self, result, context, turn, request: str, product_answered: bool):
+            """`result` with the line that nothing was changed in front, where the sentence orders something changed and another product than vCenter
+            answered: vCenter says it itself (readonlyask.py)."""
             payload = result_payload(result)
-            page = turn.discarded_page
-            if page is not None and page is set_aside:
-                if logdiskother.continues(payload, page.headline) and not page.named_in(request):
-                    note_route("the rest of a page the gateway did not show: nothing to continue")
-                    turn.last_product = None
-                    out = logdiskother.nothing_to_continue(page)
-                    page.since += 1
-                    return as_result(out)
-                # vCenter's end of that page ("문서의 끝입니다", an empty document answer) is about the page: nothing moved.
-                ended = isinstance(payload, dict) and payload.get("source") == "kb" and not payload.get("data") and answered(payload)
-                # A fleet copy's answer is another vCenter's memory: the mounted one still keeps the page.
-                copy_answer = isinstance(payload, dict) and bool(payload.get("target"))
-                if turn.vc_called and not ended and not copy_answer:
-                    page.asked = True                   # its "해결 방법" is that question's now (review R772r2-1)
-                if turn.vc_called == 2 and not ended and not copy_answer:
-                    turn.discarded_page = None          # and "나머지" continues what it answered
-                else:
-                    page.since += 1
+            product = (turn.last_product if product_answered else None) or starter.FROM.get() or product_of(context.message.name or "")
+            if product == "vcenter" or not isinstance(payload, dict) or payload.get("redirect") or readonlyask.says_so(payload):
+                return result
+            line = readonlyask.line(strip_question_label(fold_blank_runs(request)), _target_name(dict(context.message.arguments or {})), product)
+            if not line:
+                return result
+            note_route("an order: said that nothing is changed")
+            return as_result(rowpick.led(payload, line, readonlyask.SHORT, product))
+
+        def _note_reading(self, turn, result, product_answered: bool) -> None:
+            """Turn.last_ref: the document and section of a vCenter document answer the user was shown ("KB 440685 · Cause"),
+            "" once another product answer was -- what the user is reading when the chip is pressed. The words come from
+            the answer's headline: the ledger's document group holds the article and where its reading stopped, not which
+            section that was."""
+            payload = result_payload(result)
             if isinstance(payload, dict) and payload.get("source") == "kb" and payload.get("data") and answered(payload) \
                     and turn.last_product == "vcenter" and not payload.get("target"):
-                # A vCenter document the user saw: found again by the second chip's search, it is not an unseen page.
-                turn.seen_doc = str(payload.get("headline") or "").split(" · ")[0].strip()
-            return result
+                turn.last_ref = logdiskother.page_head(payload.get("headline"))
+                turn.last_ref_ended = payload.get("more") == "no"
+            elif product_answered and turn.last_product is not None and answered(payload):
+                turn.last_ref, turn.last_ref_ended = "", False
+
+        def _why_red(self, context, request: str, turn: Turn):
+            """notgreen.Again when the sentence asks why the last answer's RED object is RED without naming it, else None."""
+            source = context.message.name or ""
+            if turn.not_green is None or time.monotonic() - turn.not_green[0] > notgreen.SECONDS or "ops_query" not in mounted_tools \
+                    or not (source.endswith("_query") or source == "logs_incident"):
+                return None
+            try:
+                again = notgreen.follow(strip_question_label(fold_blank_runs(request)),
+                                        _target_name(dict(context.message.arguments or {})), turn.not_green[1])
+            except Exception:  # noqa: BLE001 - a broken check must not take the answer with it (rule 3)
+                log.exception("handover: which object %r is about was not read", request)
+                return None
+            if again is not None:
+                log.info("handover: %r is about the last answer (%s); asked as %r", request, again.said, again.request)
+                note_route(f"colour of the last answer, {again.said}" + (f": ops_query {again.request!r}" if again.request else ""))
+            return again
+
+        def _ask_which(self, turn, payload):
+            """The question back about which object of the last answer is meant: nothing was read, no product's answer."""
+            turn.last_product = None
+            self._remember(turn, payload)
+            return as_result(payload)
+
+        def _ask_name(self, turn, reading):
+            """Whether the registered infrastructure was meant (infratypo.question), kept as the last answer the user got: no
+            product's, as the issues summary's question back, with the record that holds a rest or a remedy after it."""
+            payload = infratypo.question(reading)
+            turn.not_found = infratypo.NameAsked(reading, payload["next"][0], **askback.before(turn, turn.last_product))
+            turn.last_product = None
+            self._remember(turn, payload)
+            return as_result(payload)
+
+        async def _vcenter_of_version(self, context, call_next, request, turn):
+            """(the sentence with the vCenter's name in place of its version, "") for "8.0 vCenter 에 VM 몇 대 있어" where one registered legacy
+            vCenter alone is of that version; ("", a line saying whose values the answer holds) where which one is meant is not certain; else ("", "")."""
+            asked = infra.vcenter_by_version(strip_question_label(fold_blank_runs(request))) \
+                if context.message.name == "vcenter_query" and infra.enabled() and not _target_name(dict(context.message.arguments or {})) else None
+            others = [t for t in targets_mod.configured() if t.domain.legacy and not t.primary] if asked is not None else []
+            if not others:
+                return "", ""
+            try:
+                call = self._caller(context, call_next, "version", vcenter_ok=_vcenter_reads_ledger(turn))      # vcenter_server_info alone is asked
+                hits, sure = await infra.of_version(asked, infra.infras(call))
+            except Exception:  # noqa: BLE001 - the versions are a help: without them the sentence is asked as it came
+                log.exception("handover: the vCenters' versions for %r failed", request)
+                return "", ""
+            hosts = {s.host.strip().lower() for one in hits for s in one.sites}
+            meant = [t for t in others if t.domain.vcenter and t.domain.vcenter.host.strip().lower() in hosts]
+            if not meant or len(meant) != len(hits):
+                return "", ""                              # none is, or the mounted vCenter or a VCF domain is one of them: as before
+            names = [targets_mod.chip_name(t) for t in meant]
+            if len(meant) == 1 and sure and asked.vcenter:
+                return f"{names[0]} 의 {asked.ask}", ""
+            mine = infra.kind_label(os.getenv("VC_HOST", "").strip().split("://")[-1].strip("/"))
+            return "", (f"{mine + ' 인프라' if mine else '기본 vCenter'}의 값입니다. {asked.said + ('' if '.' in asked.said else '.x') if asked.said else '레거시'} vCenter 는 {', '.join(names[:3])}"
+                        f"{' 등' if len(names) > 3 else ''} 이니 \"{names[0]} 의 {asked.ask}\" 처럼 이름을 붙여 물어보세요.")
 
         async def _misspelt_infra(self, context, call_next, request):
             """The misspelt infrastructure name of the sentence (infratypo.Reading) when the sentence, with the registered
@@ -5079,6 +7357,16 @@ def make_middleware(mounted_tools: Set[str]):
                 reading.unconfirmed = any(check != "no" for check in checks)
             return reading
 
+        def _reaches_vcenter(self, source, request, args, turn) -> bool:
+            """Whether this sentence would be vCenter's to answer: the first route says where it goes, with none the tool
+            asked answers."""
+            try:
+                first = pre_route(source, request, args, turn.last_product, mounted_tools, turn.last_kb)[:1]
+            except Exception:  # noqa: BLE001 - a broken check keeps the sentence as it was (rule 3)
+                log.exception("handover: the route of %r was not read", request)
+                return False
+            return product_of(first[0][0] if first else source) == "vcenter"
+
         def _solution_reaches_vcenter(self, source, request, args, turn) -> bool:
             """Whether this "해결 방법" is one vCenter's follow-up memory answers: the first route says where it goes; with none
             the tool asked answers, and Operations hands a remedy to vCenter's documents. NSX and Logs keep their own."""
@@ -5090,24 +7378,6 @@ def make_middleware(mounted_tools: Set[str]):
             if first:
                 return product_of(first[0][0]) == "vcenter"
             return product_of(source) in ("vcenter", "ops")
-
-        def _note_vcenter_called(self, context, target, arguments, result=None) -> None:
-            """vCenter was asked (an unmarked call -- the marked ones change nothing there): its follow-up memory ("해결 방법") is
-            that question's now (1); when it answered, its page memory ("나머지") moved on too (2) -- a not_found leaves the
-            page to continue where it was (review flow B3)."""
-            if target != "vcenter_query":
-                return
-            asked = str((arguments or {}).get("request") or "")
-            from .fleet import DEFAULT_MARK
-            if any(mark in asked for mark in (VM_PROBE_MARK, VM_DRAW_MARK, vkspresence.PRESENCE_MARK, DEFAULT_MARK)):
-                return
-            if asked.startswith(logsdocs.LOG_PLACE_MARK):
-                return      # its "not a component" changes nothing there; its rows are noted where they are taken (_log_place)
-            try:
-                turn = self._turn(context)
-                turn.vc_called = max(turn.vc_called, 2 if answered(result_payload(result)) else 1)
-            except Exception:  # noqa: BLE001 - a note about memory must not cost the call
-                log.exception("vcenter call not noted")
 
         def _other_log_line(self, request, target, result):
             """A full log partition's answer, with one line and two chips when the sentence names another product
@@ -5166,13 +7436,20 @@ def make_middleware(mounted_tools: Set[str]):
             returned = str((payload or {}).get("error") or (payload or {}).get("redirect") or "not the product's page")
             note_route(f"other product log docs: {returned}; said not found")
             head = str((payload or {}).get("headline") or "") if isinstance(payload, dict) else ""
-            if who and answered(payload) and isinstance(payload, dict) and payload.get("source") == "kb" \
-                    and head.split(" · ")[0].strip() != turn.seen_doc:
-                # vCenter now continues that page on "나머지 보여줘" -- a page the user never saw (R669-1's shape). Not a page the
-                # user already saw from vCenter (R772r2-2): its rest is the rest of what they read.
-                turn.discarded_page = logdiskother.SetAside(who[0], head)
+            reading = turn.last_ref
+            if who and answered(payload) and isinstance(payload, dict) and payload.get("source") == "kb":
+                # The page the search found was not shown. What the user had read of that document decides the chip the
+                # held rest offers (logdiskother.NotFound: the very section, another section, another document).
+                seen, read = logdiskother.read_of(head, reading)
+                turn.not_found = logdiskother.NotFound(who[0], head, seen=seen, read=read,
+                                                       before=logdiskother.before_of(head, reading),
+                                                       ended=turn.last_ref_ended)
+            elif who:
+                # No page found: still the gateway's "찾지 못했습니다", after which a "나머지" continues nothing.
+                turn.not_found = logdiskother.NotFound(who[0], "", before=logdiskother.page_head(reading),
+                                                       ended=turn.last_ref_ended)
             else:
-                turn.discarded_page = None
+                turn.not_found = None
             # The gateway's own answer: no product's answer to follow up ("해결 방법") or continue. (last_kb needs nothing: _forward's
             # _remember already kept the page's own, none.)
             turn.last_product = None
@@ -5191,12 +7468,16 @@ def make_middleware(mounted_tools: Set[str]):
             # tools only take `name`, so it travels as that.
             name = args.get("name") or args.get("object_name")
             if isinstance(name, str) and name and why not in _DROP_NAME and not why.startswith(KB_FOLLOWUP):
-                if why.startswith("sweep ") and name.strip().lower() in _PRODUCT_WORDS:
+                if not _sends_name(why, name):
                     # A product word the model put in `name` ("vSAN CMMDS 마스터 누구야" + name="vSAN", 159 11-19) is no object:
                     # forwarded, vCenter looked for a cluster called "vSAN" and answered "'vSAN' 이라는 이름의 객체가 없습니다".
                     note_route(f"handover {why}: name {name!r} is a product word, not sent")
+                    if why == HOST_UPTIME:
+                        forwarded["request"] = _uptime_request(forwarded["request"])
                 else:
                     forwarded["name"] = name
+                    if why == HOST_UPTIME:
+                        forwarded["request"] = _said_as_host(forwarded["request"], name)
             if why == "alert list" and "name" not in forwarded and not _EXCLUDING.search(args["request"]):
                 # "esx08 알림 현황" without `name` became Operations' whole list, the host silently dropped (QA 11-07 F-2):
                 # the sentence's one name travels as the object. Not for "esx08 말고 알림 현황" -- that name is excluded,
@@ -5211,6 +7492,10 @@ def make_middleware(mounted_tools: Set[str]):
             if why == EOS_OTHERS:
                 # The chip the product put under the cut table, in the language of the sentence (the products pick theirs so).
                 forwarded["request"] = EOS_ALL if re.search(r"[가-힣]", args["request"]) else EOS_ALL_EN
+            if why == HOST_LIST:
+                forwarded["request"] = host_list_question(args["request"])
+            if why == VM_ALLOCATED:
+                forwarded["request"] = vm_allocation_question(args["request"])
             if why == LOG_DISK:
                 forwarded["request"] = log_disk_question(args["request"], target)
                 if forwarded["request"] != args["request"]:
@@ -5233,7 +7518,7 @@ def make_middleware(mounted_tools: Set[str]):
                 # (QA on #43). The user's words stay, so the fleet router
                 # still sees the domain they named.
                 vm_name = vm_topology_name(args["request"], args, exclude=source != "vcenter_query")
-                forwarded = {"request": f"{args['request']} {VM_PROBE_MARK}", "name": vm_name}
+                forwarded = {"request": f"{vm_picture_sentence(args['request'], vm_name)} {VM_PROBE_MARK}", "name": vm_name}
             if why == LOGS_WHERE:
                 # The sentence under vCenter's mark, once and inside a time limit (_log_place says why it is one call).
                 # Anything but the rows is None before a word of bookkeeping: vCenter remembered nothing, so nothing
@@ -5256,7 +7541,7 @@ def make_middleware(mounted_tools: Set[str]):
                 turn = self._turn(context)
                 turn.last_product = product_of(target)
                 self._remember(turn, payload, why)
-                steer_next_turn(payload)
+                steer_next_turn(payload, document_cap(target))
                 return as_result(payload)
             log.info("handover: %s -> %s (%s) for %r", source, target, why, args["request"])
             note_route(f"handover {source} -> {target} ({why})")
@@ -5272,8 +7557,17 @@ def make_middleware(mounted_tools: Set[str]):
                 if not (isinstance(checked, dict) and checked.get("vm_check") == "vm"):
                     note_route(f"vm topology: {forwarded['name']} is not a VM")
                     return None
-                forwarded = {"request": f"{args['request']} {VM_DRAW_MARK}", "name": forwarded["name"]}
+                forwarded = {"request": f"{vm_picture_sentence(args['request'], forwarded['name'])} {VM_DRAW_MARK}", "name": forwarded["name"]}
                 result = await self._call(context, call_next, target, forwarded)
+            elif why in (LOGS_PASSWORD, opsown.TOPIC, opsown.PRECHECK):
+                # The sentence was asked of another tool, which answers it without Operations: a hung Operations must not
+                # hold it (rule 3; #1118 QA F3 -- 32 s against main's 3). Past the issues summary's own per-call limit it
+                # is None before any bookkeeping, and Logs answers as on main.
+                try:
+                    result = await asyncio.wait_for(self._call(context, call_next, target, forwarded), issues.CALL_TIMEOUT)
+                except asyncio.TimeoutError:
+                    note_route(f"{why}: {target} timed out after {issues.CALL_TIMEOUT:g}s; {'Logs' if why == LOGS_PASSWORD else 'the route without it'} answers")
+                    return None
             else:
                 result = await self._call(context, call_next, target, forwarded)
             payload = result_payload(result)
@@ -5294,7 +7588,7 @@ def make_middleware(mounted_tools: Set[str]):
             if answered(payload):
                 turn.last_product = product_of(target)
             self._remember(turn, payload, why)
-            steer_next_turn(payload)
+            steer_next_turn(payload, document_cap(target))
             merged = await self._with_nsx(context, call_next, target, result, payload)
             if merged is not None:
                 return merged
@@ -5332,18 +7626,46 @@ def make_middleware(mounted_tools: Set[str]):
                 context = context.copy(message=CallToolRequestParams(name=source, arguments=args))
 
             turn = self._turn(context)
-            page = turn.discarded_page
-            if page is not None and not page.asked and not args.get("name") and backends.asks_for_solution(bare) \
-                    and self._solution_reaches_vcenter(source, bare, args, turn):
-                # "해결 방법" follows up the answer before -- and vCenter's memory of it is the page the gateway asked for and set
-                # aside: it answered "… (앞서 본 KB 440685 외)", a page the user never saw (review R772-3). Only while vCenter has not
-                # been asked anything since: after the incident merge, the issues summary or a vCenter not_found its memory is that
-                # question's (R772r2-1). An Operations or Logs answer in between leaves vCenter's memory -- and this door -- as it was.
-                # Only a remedy that vCenter would answer: after an NSX answer, or one Logs answers itself, the door stood before
-                # the route was known and "NSX 알람 보여줘" -> "해결 방법" got "이어 볼 해결 방법이 없습니다", NSX never asked (R772r3-1).
-                note_route("solution after a page the gateway did not show: nothing to follow up")
+            said = turn.not_found
+            # A number set aside ("440685 말고 나머지") leaves a bare "나머지": vCenter reads it so since #1044, and with the ledger
+            # read it went on with the list from before the chip (#1044 QA P2-1). Such a number names no document either
+            # (NotFound.named_in, names_before).
+            if said is not None and not args.get("name") and not said.names_before(bare) \
+                    and not said.chosen_in(bare, "doc" in ledger.follow_groups()) \
+                    and (asks_for_rest(logdiskother.without_set_aside(bare))
+                         or (backends.vcenter_reads_rest(bare) and self._reaches_vcenter(source, bare, args, turn))):
+                # "나머지 보여줘" right after "찾지 못했습니다" -- the gateway's own answers about it alone in between: nothing to
+                # continue, whichever tool it is asked of and whatever the products or the ledger hold -- the page the search
+                # found (never shown), the one the user read before the chip, a list from before it, another product's
+                # (admin decisions of 12-10 and 12-11, G-61 (나)). The sentences vCenter itself reads as a rest ("VM 나머지
+                # 보여줘", "1번 나머지 보여줘") are held where they would reach it -- by its own rule, before it is asked;
+                # they used to be told from its answer. Each product's own paging away from the chip is as it was, and a
+                # sentence that names the document the search found (NotFound.chosen_in), or the one read before the chip,
+                # is not held.
+                note_route("the rest right after a not-found answer: nothing to continue")
                 turn.last_product = None
-                return as_result(logdiskother.no_solution(page))
+                said.own = True                 # the record stays (_after_not_found)
+                return as_result(said.rest_held(bare))
+            remedy = said.solution_held() if said is not None else None
+            if remedy is not None and not args.get("name") and backends.asks_for_solution(bare) \
+                    and self._solution_reaches_vcenter(source, bare, args, turn):
+                # "해결 방법" right after "찾지 못했습니다": there is no answer to follow up (review R772-3 -- vCenter's memory
+                # was the page not shown; read from the ledger it is none, and vCenter would ask which problem is meant).
+                # Only a remedy that vCenter would answer: after an NSX answer, or one Logs answers itself, the door stood
+                # before the route was known (R772r3-1) -- by now any such answer has ended the record anyway.
+                note_route("solution right after a not-found answer: nothing to follow up")
+                turn.last_product = None
+                said.own = True
+                return as_result(remedy)
+            if said is not None and not args.get("name") and logdiskother.asks_only_for_detail(bare):
+                # "더 자세히 알려줘" right after "찾지 못했습니다" (QA of #1015 P3-3, of #1033 P3): there is nothing to say
+                # more of. vCenter read it as "more of the document I answered last" -- the page not shown with the follow
+                # off, and with it read a sentence with no subject ("대상 하나 단위로 조회합니다", "클러스터 2개를 표시합니다").
+                # Only the bare sentence, of whichever tool: one with a subject of its own goes where it went.
+                note_route("more detail right after a not-found answer: nothing to say more of")
+                turn.last_product = None
+                said.own = True
+                return as_result(said.rest_held(bare, detail=True))
             if source in NAMED_TOOLS:
                 # The name in the question first (NAMED_TOOLS says why); only when it changed nothing, a longer
                 # name from a call made moments ago.
@@ -5370,7 +7692,7 @@ def make_middleware(mounted_tools: Set[str]):
                 # asked about a legacy vCenter (review R718-1). So the route is fixed to the summary alone, and any
                 # other first route goes through the gate as it always did.
                 fixed = self._issues_only(source, request, args, turn)
-                held = None if fixed else targets_mod.gate(
+                held = None if fixed or source == "ops_query" and fleet_mod.OF_OBJECT.get() else targets_mod.gate(
                     source, request, _target_name(args), cause=lambda target: asks_legacy_cause(request, args, target))
             except Exception:  # noqa: BLE001 - a broken check must not take the answer with it (rule 3)
                 log.exception("handover: the target check of %r failed", request)
@@ -5448,6 +7770,12 @@ def make_middleware(mounted_tools: Set[str]):
             return None
 
         async def _answer(self, context, call_next, source, request, args, turn, held, fixed=None):
+            if fixed is None and held is None and issuesfirst.takes(turn.issues_seen, source, request, _target_name(args)):
+                # Before every route, so each tool gives the same answer (as the state's question back, R783-4). Only
+                # with a summary remembered: without one nothing here reads the sentence.
+                first = await self._issues_first(context, call_next, source, request, args, turn)
+                if first is not None:
+                    return first
             others = None if fixed else self._eos_others(source, request, args, turn)
             if others is EOS_EVERY_SHOWN:
                 # A deep copy: what later steps add to the answer's `used` must not reach the module's constant (A781-2).
@@ -5475,8 +7803,12 @@ def make_middleware(mounted_tools: Set[str]):
                     note_route(f"legacy {held.target.domain.key}: routes {[t for t, w in routes if (t, w) not in kept]}"
                                " dropped, vCenter only")
                 routes = kept
-            fell_back = None
-            set_aside = None            # (Turn.dropped before it, the answer) of a PNIC_LONGER answer not taken
+            fell_back = False               # LOGS_DOCS found no document: Logs answers as on main, with no document chip
+            # (the answer, the turn as that answer left it) of a PNIC_LONGER answer not taken
+            set_aside = None
+            unread_vcenter = None           # (route reason, vCenter's failure, the turn as it left it): given back if Operations does not know either
+            routes = list(routes)       # AVI_SERVICE's decline appends main's own routes (R931-3 P1-1)
+            product_before = turn.last_product if turn is not None else None
             for target, why in routes:
                 if target == incident.ROUTE:
                     merged = await self._incident(context, call_next, source, request, args, turn)
@@ -5485,6 +7817,16 @@ def make_middleware(mounted_tools: Set[str]):
                     continue                # the merge itself failed: the tool the model chose answers
                 if target == vccolour.ROUTE:
                     merged = await self._vcenter_colour(context, call_next, source, request, turn)
+                    if merged is not None:
+                        return merged
+                    continue
+                if target == vmotionsum.ROUTE:
+                    merged = await self._vmotion(context, call_next, source, request, turn)
+                    if merged is not None:
+                        return merged
+                    continue
+                if target == vmlb.ROUTE:
+                    merged = await self._vm_lb(context, call_next, source, request, args, turn)
                     if merged is not None:
                         return merged
                     continue
@@ -5525,8 +7867,9 @@ def make_middleware(mounted_tools: Set[str]):
                     # statistics query, 60 days of hourly sums for "지난 60일"): the answer set aside is main's answer
                     # (R786r2-7). It is the user's answer after all, so nothing of it is dropped.
                     note_route(f"handover {source} -> {target} ({why}): asked above ({PNIC_LONGER}), not again")
-                    turn.dropped = set_aside[0]
-                    return set_aside[1]
+                    turn.put_back(set_aside[1])
+                    return set_aside[0]
+                asked_with = turn.books()       # the turn before this answer: put back when the answer is dropped
                 try:
                     result = await self._forward(context, call_next, source, target, args, why)
                 except Exception as exc:  # noqa: BLE001 - try the next route, then the tool the model chose
@@ -5551,17 +7894,45 @@ def make_middleware(mounted_tools: Set[str]):
                 if why == PNIC_NOW and not pnic_table(bounced):
                     # vCenter did not answer it with its physical NIC table (no such host, a refusal, a document -- KB
                     # 317923 for "호스트별 NIC 드롭 많은 순서" with the KB loaded, R786-4): main's route, as if this one were
-                    # not there. The answer is dropped, so a "나머지" does not go on with it (Turn.dropped).
+                    # not there. The answer is dropped: the turn is put back as it was, so no "나머지" is sent to vCenter for
+                    # it, and one that reaches vCenter reads the ledger's follow, where this answer was never written.
                     note_route(f"handover {source} -> {target} ({why}) returned "
                                f"{(bounced or {}).get('error') or (bounced or {}).get('redirect') or 'no NIC table'}; main's route")
-                    turn.dropped = product_of(target)
+                    turn.put_back(asked_with)
                     continue
+                if why == LOGS_PASSWORD and "error" in issues.read_passwords(bounced):
+                    # Not Operations' password table (an Operations without the password API answers the sentence some
+                    # other way, or refuses it): main's answer, Logs', as if this route were not here. The answer is
+                    # dropped, so the turn is put back and nothing of it is continued.
+                    note_route(f"handover {source} -> {target} ({why}) returned "
+                               f"{(bounced or {}).get('error') or (bounced or {}).get('redirect') or 'no password table'}; "
+                               "main's route")
+                    turn.put_back(asked_with)
+                    starter.FROM.set(None)
+                    continue
+                if why in (opsown.TOPIC, opsown.PRECHECK) and opsown.unreachable(bounced):
+                    # Operations could not be asked (no connection, a refused account): what answered before this route.
+                    note_route(f"handover {source} -> {target} ({why}): {opsown.unreachable(bounced)}; the route without it")
+                    turn.put_back(asked_with)
+                    starter.FROM.set(None)
+                    continue
+                unread = vcenter_unread(why, source, request, bounced)
+                if unread:
+                    note_route(f"handover {source} -> {target} ({why}): {unread}; back to {source}")
+                    unread_vcenter = (why, result, turn.books())
+                    turn.put_back(asked_with)
+                    starter.FROM.set(None)
+                    continue
+                if why == opsown.TOPIC and "logs_query" in mounted_tools and opsown.logs_chip(bounced):
+                    # No disconnect alarm: the logs of that host and period are one tap away instead of a place to go and look.
+                    # In place of Operations' last general chip, so the answer stays about its size.
+                    result = as_result(dict(bounced, next=[opsown.logs_chip(bounced)] + list(bounced.get("next") or [])[:2]))
                 if why == PNIC_LONGER and not ops_whole_period(bounced):
                     # Not Operations' answer to the period asked (a refusal, or a total of part of it): main's route.
                     note_route(f"handover {source} -> {target} ({why}) returned "
                                f"{(bounced or {}).get('error') or 'part of the period'}; main's route")
-                    set_aside = (turn.dropped, result)
-                    turn.dropped = product_of(target)
+                    set_aside = (result, turn.books())
+                    turn.put_back(asked_with)
                     continue
                 if why == PNIC_LONGER:
                     from .incident import _chars
@@ -5590,11 +7961,12 @@ def make_middleware(mounted_tools: Set[str]):
                     return self._other_log_line(request, target, result)
                 if why == LOGS_DOCS and document_rank(bounced) is None:
                     # Not a document answer (vCenter's roadmap refusal, its "어떤 문제의 해결 방법인지" follow-up question): the
-                    # documents had nothing to give, and Logs answers the sentence as on main. That answer was asked and dropped,
-                    # so the next "나머지" must not continue it (Turn.dropped, set after the chosen tool answers).
+                    # documents had nothing to give, and Logs answers the sentence as on main. That answer was asked and dropped:
+                    # the turn is put back, Logs' answer books it, and the next bare "나머지" is Logs'.
                     reason = (bounced or {}).get("error") or (bounced or {}).get("redirect") or (bounced or {}).get("source") or "no document"
                     note_route(f"handover {source} -> {target} ({why}) returned {reason}; back to {source}")
-                    fell_back = product_of(target)
+                    fell_back = True
+                    turn.put_back(asked_with)
                     starter.FROM.set(None)      # the answer taken from `target` is dropped: its product names nothing now
                     break
                 if why == LOGS_DOCS_CHIP and document_rank(bounced) is None:
@@ -5604,15 +7976,34 @@ def make_middleware(mounted_tools: Set[str]):
                     # and not Logs' summary again: that was the answer the user already had (logsdocs.not_searched).
                     declined = str((bounced or {}).get("error") or (bounced or {}).get("redirect") or "")
                     note_route(f"handover {source} -> {target} ({why}) returned {declined or 'a value answer'}; said not searched")
+                    # The value answer is not what the user gets: the turn is not that product's (QA of #1034 -- the next
+                    # "나머지" went on with rows of a list the user was never shown, from every tool).
+                    turn.put_back(asked_with)
                     return as_result(logsdocs.not_searched(logs_chip_core(request), target, declined,
                                                            logs_lines_chip(request)))
                 if why == LOGS_DOCS:
                     return self._logs_lines_chip(request, target, result)
-                if why in FALL_BACK_ON_REFUSAL and bounced is not None and not answered(bounced):
+                if why in FALL_BACK_ON_REFUSAL and bounced is not None and (
+                        not answered(bounced) or (why == AVI_SERVICE and not avi_checked(bounced))):
                     # The target declined (no_match, not_available_yet, a redirect, unverified_name):
                     # the tool the model chose answers with its own arguments, and post_route below
                     # sees that answer, not the target's refusal -- no back and forth (QA H2).
                     reason = bounced.get("error") or bounced.get("redirect") or "declined"
+                    if why == AVI_SERVICE:
+                        # Avi's refusal is no answer the user sees: "나머지 보여줘" after it must not go on with Avi's
+                        # list but go where it went before the question (review R931-4 P2-1). No Turn.dropped: post_route
+                        # never sends a rest to avi_query (R935-1 P3-1).
+                        if turn is not None:
+                            turn.last_product = product_before
+                        # Not the tool the model chose but the route main took for the sentence (an incident analysis, a
+                        # cause to logs_incident ...): asked again as if Avi were not here (review R931-3 P1-1).
+                        rest = pre_route(source, request, args, turn.last_product, set(mounted_tools) - {"avi_query"},
+                                         turn.last_kb)
+                        note_route(f"handover {source} -> avi_query ({why}) returned {reason or 'no such service'}; "
+                                   f"main's routes {[t for t, _w in rest] or 'none'}")
+                        if rest:
+                            routes.extend(rest)
+                            continue
                     log.info("handover: %s -> %s (%s) returned %s; back to %s", source, target, why, reason, source)
                     note_route(f"handover {source} -> {target} ({why}) returned {reason}; back to {source}")
                     starter.FROM.set(None)      # the target declined: the tool the model chose answers, and it names its own
@@ -5625,9 +8016,19 @@ def make_middleware(mounted_tools: Set[str]):
                 note_route(f"alert topic {alert!r}")
                 context = context.copy(message=CallToolRequestParams(
                     name=source, arguments={**args, "alert": alert}))
-            result = await call_next(context)
-            self._note_vcenter_called(context, source, context.message.arguments, result)
-            payload = result_payload(result)
+            try:
+                result = await call_next(context)
+            except Exception:  # noqa: BLE001 - with vCenter's failure in hand, that is the answer
+                if unread_vcenter is None:
+                    raise
+                log.exception("%s failed too, after vCenter", source)
+                result = None
+            payload = result_payload(result) if result is not None else None
+            if unread_vcenter is not None and not operations_knows(unread_vcenter[0], payload):
+                note_route(f"{source} does not know it ({unread_vcenter[0]}): vCenter's failure stands")
+                turn.put_back(unread_vcenter[2])
+                starter.FROM.set("vcenter")
+                return unread_vcenter[1]
             resumed = await self._resume_ops(context, call_next, source, request, payload, turn)
             if resumed is not None:
                 payload = resumed
@@ -5639,11 +8040,47 @@ def make_middleware(mounted_tools: Set[str]):
                 payload = present
                 result = as_result(payload)
             route = post_route(payload, source, request, mounted_tools)
-            if route and dropped_rest(request, route[0], turn.dropped):
+            said = turn.not_found
+            if route and product_of(route[0]) == "vcenter" and said is not None and not args.get("name") \
+                    and not said.names_before(request) and not said.chosen_in(request, "doc" in ledger.follow_groups()) \
+                    and backends.vcenter_reads_rest(request):
+                # The door above knows where a sentence goes before anyone is asked (_reaches_vcenter). "나머지만 보여줘" asked
+                # of nsx_query goes to NSX first, and NSX, with nothing of its own to continue, names vcenter_query: vCenter
+                # then went on with the list from before the chip (read) or the page not shown (off) -- the answer (나)
+                # holds back, by the one road the door does not see (#1044 review). Held here, before vCenter is asked.
+                note_route(f"the rest right after a not-found answer, handed on by {source}: nothing to continue")
+                turn.last_product = None
+                said.own = True                 # the record stays (_after_not_found)
+                return as_result(said.rest_held(request))
+            if route and dropped_rest(request, route[0], turn.dropped, nsx_reads_the_ledger(turn)):
                 # Review R771r3-2: the product the rest would be sent to holds an answer the hand-over dropped on the last
                 # question -- "VCF 9.1 문서 p.2974 · vSAN Support for Oracle RAC (이어서)" under the reason the user saw.
                 note_route(f"rest of a dropped {turn.dropped} answer: not continued")
                 return as_result(dict(DROPPED_REST))
+            if (route and route[1] == "redirect" and source == "nsx_query" and paging_nothing(payload)
+                    and any(group in ledger.follow_groups() for group in ledger.READ_GROUPS_NAMED)
+                    and not doc_number_rest(request, turn.last_ref)):
+                # QA of #1083 (r1 P2-1) and of #1091 (r2). "세그먼트 나머지 보여줘" asked of nsx_query, where NSX reads its
+                # memory from the ledger and the ledger says this user has nothing of NSX's to go on with: NSX names
+                # vcenter_query, and vCenter, which pages on any sentence with "나머지" in it, went on with its VM list --
+                # "전체 188대 중 16~30번째" for a question about segments. Where NSX reads the ledger its "nothing" is what
+                # this conversation saw, and it is the answer: no continuation NSX has nothing for is handed to vCenter.
+                # Telling the ones that name something from the bare ones by their words (rest_names, #1083 r2 to #1091
+                # r1) was read wrong four ways in turn -- a shape, a glued noun, a noun that begins as an asking verb
+                # does, a name with a number on it ("print01") -- each a name read as "go on", each the VM list again; the
+                # admin's call on #1091 r2: none is handed on. What that costs: the bare "나머지 보여줘" the model sends to
+                # nsx_query right after vCenter's list (the 159 shape of #768 G-66) is "nothing" here too -- asked again of
+                # vcenter_query it goes on. Only where NSX reads the ledger: without the read NSX's memory is the
+                # process's and the hand-over is as on main. And only NSX's paging answer (paging_nothing): a question NSX
+                # hands on whole ("라이선스 서버가 다운되면 vCenter 에 무슨 영향이 있어?") is a redirect too, and goes on.
+                # A document named by its number and nothing else ("KB 440685 나머지만 보여줘", doc_number_rest) is
+                # handed on: the product it goes to knows which of its documents the user saw (vCenter's names_before).
+                # After the cover (dropped_rest) since NSX's groups became the default (the admin's decision 3 on #1083):
+                # where the cover still stands -- vCenter's dropped answer, or NSX's where NSX does not read the ledger --
+                # its own sentence says why there is nothing to go on with; the guard answers the rest, the rest after
+                # an NSX answer the gateway dropped too (#982 decision (나), nsx_reads_the_ledger).
+                note_route(f"a continuation handed on by {source} to {route[0]} where NSX reads the ledger: nothing to continue")
+                return as_result(nothing_here(payload))
             if route and held is not None and product_of(route[0]) != "vcenter":
                 # "ks-vcs7 vSAN 상태": ks-vcs7's own vCenter said Operations answers it -- and Operations would answer
                 # with VCF's vSAN (159, 2026-11-17). The refusal is the answer, said for the product vCenter named.
@@ -5656,12 +8093,10 @@ def make_middleware(mounted_tools: Set[str]):
                 if peer is not None:
                     source, payload = peer
                     result = as_result(payload)
-                if fell_back and turn is not None:
-                    turn.dropped = fell_back
                 if answered(payload):
                     turn.last_product = product_of(source)
                 changed = self._remember(turn, payload)
-                steered = steer_next_turn(payload)
+                steered = steer_next_turn(payload, document_cap(source))
                 merged = await self._with_nsx(context, call_next, source, result, payload)
                 if merged is not None:
                     return merged

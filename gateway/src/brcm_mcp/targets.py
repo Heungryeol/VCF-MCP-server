@@ -29,7 +29,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import infra
+from . import envswitch, infra
 from .fleet import (Target, mentioned_targets, named_targets, names_an_object, names_target, note_side_call, scrubbed,
                     without_target_name)
 
@@ -220,7 +220,7 @@ _DOC_CHIP = re.compile(r"(?:(KB\s*\d{5,7})\b.*|(.+?\s*\(p\.\d+\)))\s+(?:보여�
 
 def upgrade_enabled() -> bool:
     """BRCM_LEGACY_UPGRADE=off: a legacy cause analysis gets main's refusal (legacy_reply) or vCenter copy answer."""
-    return os.getenv("BRCM_LEGACY_UPGRADE", "on").strip().lower() not in ("off", "0", "false", "no")
+    return envswitch.on("BRCM_LEGACY_UPGRADE")
 
 
 def upgrade_timeout() -> float:
@@ -597,7 +597,7 @@ NOT_SUMMED = "대상끼리 합산하지 않음(not summed)."
 
 
 def enabled() -> bool:
-    return os.getenv("BRCM_TARGETS", "on").strip().lower() not in ("off", "0", "false", "no")
+    return envswitch.on("BRCM_TARGETS")
 
 
 def vm_timeout() -> float:

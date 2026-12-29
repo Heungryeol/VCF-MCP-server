@@ -17,13 +17,15 @@ from __future__ import annotations
 import os
 from typing import Any, Dict, Optional
 
+from . import envswitch
+
 # A copy of product_mcp.tools.KIND_MARK; gateway/tests/test_colour_kind.py checks the two are the same.
 KIND_MARK = "[object-kind-only]"
 HOST = "HostSystem"
 
 
 def enabled() -> bool:
-    return os.getenv("BRCM_COLOUR_KIND", "on").strip().lower() not in ("0", "off", "false", "no")
+    return envswitch.on("BRCM_COLOUR_KIND")
 
 
 def timeout() -> float:

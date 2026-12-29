@@ -9,6 +9,8 @@ their routing really answers. Tests may import product code; gateway src does no
 """
 from __future__ import annotations
 
+import gc
+import time
 import json
 import os
 import re
@@ -16,6 +18,7 @@ import sys
 
 sys.path.insert(0, __import__("os").path.dirname(__import__("os").path.abspath(__file__)))
 import _checkout  # noqa: E402,F401 - this checkout's sources first (#659 G-33, R677-2)
+from _clock import still  # noqa: E402 - the clock out of two answers compared
 import unittest
 from unittest import mock
 
@@ -121,7 +124,10 @@ class TestTheAdminsSentence(unittest.TestCase):
         self.assertLessEqual(len(calls), issues.MAX_CALLS)
         self.assertEqual(calls[:0], [])
         ops = [c for c in calls if c[0] == "ops_query"]
-        self.assertEqual(ops, [("ops_query", "진행 중 알림 대상별로 보여줘", ""), ("ops_query", "현재 인프라 주요 이슈", "")])
+        # The password question (12-16) beside the by-object read, the tiered list last (its "나머지 보여줘").
+        self.assertEqual(ops[-1], ("ops_query", "현재 인프라 주요 이슈", ""))
+        self.assertEqual(sorted(ops[:-1]), sorted([("ops_query", "진행 중 알림 대상별로 보여줘", ""),
+                                                   ("ops_query", issues.PASSWORD_REQUEST, "")]))
         self.assertIn(("vcenter_query", "vCenter 트리거된 알람 보여줘", ""), calls)
         logs = [c[1] for c in calls if c[0] == "logs_query"]
         self.assertEqual(logs[0], "지난 7일 오류 로그 보여줘")
@@ -183,7 +189,10 @@ class TestTheAdminsSentence(unittest.TestCase):
         # "어젯밤 2시~3시" is the latest 2~3 window that has started: today's from 02:00 KST on, else
         # yesterday's (CI at 00:5x KST on 10-31 expected today's; at 02:2x Logs rightly gave today's).
         night = today if _dt.datetime.now(_KST).hour >= 2 else today - _dt.timedelta(days=1)
-        self.assertIn(f"{night:%m-%d} 02:00 ~ {night:%m-%d} 03:00", out["reply"])
+        # While that hour runs its end is now (the same assertion failed at 02:01 on 12-27).
+        now = _dt.datetime.now(_KST)
+        ends = [f"{now - _dt.timedelta(minutes=n):%H:%M}" for n in (0, 1, 2)] if now.hour == 2 else ["03:00"]
+        self.assertTrue(any(f"{night:%m-%d} 02:00 ~ {night:%m-%d} {end}" in out["reply"] for end in ends), out["reply"][:600])
 
     def test_the_rest_after_the_answer_opens_operations_next_level(self):
         lab = Lab()
@@ -255,9 +264,20 @@ class TestOneProductFails(unittest.TestCase):
         self.assertTrue(str(out.get("reply", "")).startswith("알림(Alerts) 진행 중(ACTIVE) 10건"), out)
 
     def test_the_budget_runs_out_and_the_answer_is_partial(self):
+        # vCenter must answer inside the 0.5 s budget, and one gen2 collection after a heavy module (test_gateway leaves
+        # ~5M objects) held the interpreter 0.4-3.4 s, so vCenter timed out with Operations and the section said nothing
+        # was read (#1096 QA). The collector is off only while the answer is built; what is tested -- a product past
+        # the budget is a line, the others still answer -- does not depend on it.
+        if gc.isenabled():
+            gc.disable()
+            self.addCleanup(gc.enable)
         issues.CALL_TIMEOUT = 5.0
         issues.TOTAL_BUDGET = 0.5
+        started = time.monotonic()
         out = ask(ops="hang")
+        # The budget, not CALL_TIMEOUT, must end the wait: with the budget ignored, the 5 s call timeout still turned
+        # Operations into "timeout" and every assertion below held (#1099 QA F1: 5-10.9 s vs 1.3 s with the budget).
+        self.assertLess(time.monotonic() - started, 4.0)
         self.assertEqual(out["used"]["read"]["ops_objects"], "timeout")
         self.assertIn("읽지 못함", out["reply"])
         self.assertIn("vCenter 에 트리거된 알람 2개", out["reply"])
@@ -267,6 +287,14 @@ class TestOneProductFails(unittest.TestCase):
         with mock.patch.object(issues, "run", side_effect=RuntimeError("boom")):
             out = lab.ask("ops_query", THE_SENTENCE)
         self.assertTrue(str(out.get("reply", "")).startswith("알림(Alerts) 진행 중(ACTIVE) 10건"), out)
+
+
+class TestNothingRead(unittest.TestCase):
+    def test_the_first_line_does_not_say_it_was_read(self):
+        lab = Lab(vc="down", ops="down", logs="down")
+        first = lab.ask("ops_query", "현재 인프라 주요 이슈 정리해줘")["reply"].split("\n")[0]
+        self.assertEqual(first, "VCF 인프라 주요 이슈 -- Operations·Logs·vCenter 를 모두 읽지 못해, 지금 이슈가 있는지 알 수 없습니다.")
+        self.assertIn("한 번에 읽은 답입니다", Lab(vc="down", logs="down").ask("ops_query", "현재 인프라 주요 이슈 정리해줘")["reply"].split("\n")[0])
 
 
 class TestTheTopicCounts(unittest.TestCase):
@@ -304,6 +332,106 @@ class TestTheTopicCounts(unittest.TestCase):
         alarms = {"rows": [{"alarm": "X", "entity": "a.lab", "status": "red"}]}
         found = issues.overlaps(ops_objects, logs, alarms, {"crit"})
         self.assertEqual([e["name"] for e in found], ["c.lab", "a.lab", "b.lab"])
+
+
+class TestThePeriodSaid(unittest.TestCase):
+    """The words of time the summary was not cut by are said (#1195): "월요일 9시" was the last seven days without a word."""
+
+    def test_what_is_not_applied(self):
+        for q, period, words in (("월요일 9시 주요 이슈 정리해줘", "지난 7일", "월요일 9시"), ("월요일 18시까지 주요 이슈 정리해줘", "지난 7일", "월요일 18시까지"),
+                                 ("평일 9시부터 18시까지 주요 이슈", "지난 7일", "평일 9시부터 18시까지"), ("Monday 9 to 18 주요 이슈", "지난 7일", "Monday 9 to 18"),
+                                 ("어제 9시~10시 EST 주요 이슈", "어제 9시~10시", "EST"), ("12월 20일 주요 이슈", "지난 7일", "12월 20일"), ("이번 주 주요 이슈", "지난 7일", "이번 주"),
+                                 ("어제 새벽 빼고 어제 주요 이슈", "어제", "새벽 빼고"), ("어제 9시~18시 빼고 어제 주요 이슈", "어제", "9시~18시 빼고"),
+                                 ("어제 말고 주요 이슈", "지난 7일", "어제 말고"), ("어제 빼고 지난 3일 주요 이슈", "지난 3일", "어제 빼고")):
+            with self.subTest(sentence=q):
+                self.assertEqual(issues.not_applied(q, period), f" 문장의 '{words}' 은(는) 기간으로 적용하지 않았습니다.")
+
+    def test_the_part_of_a_day_is_said_not_to_be_read(self):
+        for q, words in (("어제 업무 시간 주요 이슈 정리해줘", "업무 시간"), ("어제 야간 주요 이슈 정리해줘", "야간")):
+            lab = Lab()
+            out = lab.ask("ops_query", q)
+            self.assertIn(("logs_query", "어제 오류 로그 보여줘", ""), lab.calls)
+            self.assertIn(f"문장의 '{words}' 은(는) 기간으로 적용하지 않았습니다", out["reply"].split("\n")[0])
+        for q in ("야간 배치 관련 주요 이슈", "야간 점검 주요 이슈", "어제 업무 시간 대비 오늘 주요 이슈"):
+            self.assertNotRegex(issues.not_applied(q, issues.period_of(q)), "야간|업무")
+
+    def test_what_is(self):
+        for q in ("주요 이슈 정리해줘", "현재 인프라 주요 이슈 정리해줘", "어제 주요 이슈", "지난 3일 주요 이슈", "어제 9시~10시 주요 이슈", "월요일 9시부터 18시까지 주요 이슈", "어제 주요 이슈 9시부터 18시까지", "9시부터 18시까지 주요 이슈", "매일 9시~18시 주요 이슈", "주요 이슈 5개 정리해줘",
+                  "금요일까지 보고할 어제 주요 이슈 정리해줘", "오후 3시 회의인데 주요 이슈 정리해줘", "last 3 days main issues", "ks-m01 주요 이슈", "어제 말고 오늘 주요 이슈"):
+            with self.subTest(sentence=q):
+                self.assertEqual(issues.not_applied(q, issues.period_of(q)), "")
+
+    def test_minutes_of_something_else(self):
+        """"배포 시간 30분 전 주요 이슈" was told that its "30분" was not applied as a period."""
+        for q in ("배포 시간 30분 전 주요 이슈", "응답 시간 30분 넘는 이슈 주요 이슈", "재부팅 시간 5분 걸린 호스트 주요 이슈", "재부팅한 시간 5분 전 주요 이슈"):
+            self.assertEqual(issues.not_applied(q, issues.period_of(q)), "", q)
+        for said in ("어제 9시부터 1시간 30분", "어제 9시부터 1 시간 30분"):
+            self.assertEqual(issues.not_applied(f"{said} 말고 주요 이슈", "지난 7일"), f" 문장의 '{said} 말고' 은(는) 기간으로 적용하지 않았습니다.")
+
+    def test_a_length_with_a_word_that_moves_it(self):
+        """What follows that length is not in it: taken alone, "어제 9시부터 2시간 이후" was answered with the two hours themselves."""
+        self.assertEqual(issues.period_of("어제 9시부터 2시간 주요 이슈"), "어제 9시부터 2시간")
+        for behind in ("이후", "빼고", "말고"):
+            self.assertNotEqual(issues.period_of(f"어제 9시부터 2시간 {behind} 주요 이슈"), "어제 9시부터 2시간", behind)
+
+    def test_the_second_of_two(self):
+        for q, period in (("3일 전 9시~18시 말고 어제 주요 이슈 정리해줘", "어제"), ("어제 말고 오늘 주요 이슈", "오늘"), ("어제가 아니라 지난 3일 주요 이슈", "지난 3일"), ("어제 빼고 지난 3일 주요 이슈", "지난 3일"),
+                          ("어제 로그 말고 주요 이슈", "어제"), ("지난주 주말 빼고 주요 이슈", "지난주"), ("9시~18시 말고 주요 이슈", "9시~18시 말고"), ("어제 업무 시간 말고 주요 이슈", "어제")):
+            with self.subTest(sentence=q):
+                self.assertEqual(issues.period_of(q), period)
+
+    def test_a_day_set_aside_is_not_the_one_read(self):
+        for q in ("어제 말고 주요 이슈", "어제는 말고 주요 이슈 정리해줘", "어제 빼고 주요 이슈", "월요일 말고 주요 이슈", "지난주 말고 주요 이슈", "어제 9시~18시 말고 주요 이슈", "주요 이슈 정리해줘 어제 말고"):
+            with self.subTest(sentence=q):
+                self.assertEqual(issues.period_of(q), issues.DEFAULT_PERIOD)
+        lab = Lab()
+        first = lab.ask("ops_query", "어제 말고 주요 이슈 정리해줘")["reply"].split("\n")[0]
+        self.assertIn(("logs_query", "지난 7일 오류 로그 보여줘", ""), lab.calls)
+        self.assertIn("문장의 '어제 말고' 은(는) 기간으로 적용하지 않았습니다", first)
+
+    def test_a_stretch_set_aside_is_set_aside_whole(self):
+        """#1226 sets a period aside by its words, #1227 reads longer ones ("다음 날 9시까지", "1시간 30분 동안"): of those the first half alone was set aside,
+        and "어제 18시부터 다음 날 9시까지 말고 주요 이슈" read from yesterday's 18:00 on, the very hours not asked for."""
+        for said in ("어제 18시부터 다음 날 9시까지", "18시부터 다음 날 9시까지", "그제 9시부터 익일 18시까지", "월요일 9시부터 다음 날 오후 6시까지", "어제 9시부터 2시간", "어제 9시부터 1시간 30분 동안", "어제 14:30부터 30분간", "어제 9시부터 지금까지"):
+            for aside in ("말고", "빼고", "제외하고"):
+                q = f"{said} {aside} 주요 이슈 정리해줘"
+                self.assertEqual(issues.period_of(q), issues.DEFAULT_PERIOD, q)
+                self.assertEqual(issues.not_applied(q, issues.DEFAULT_PERIOD), f" 문장의 '{said} {aside}' 은(는) 기간으로 적용하지 않았습니다.")
+                for other in ("오늘", "지난 3일", "어제 18시부터 다음 날 9시까지", "어제 9시부터 2시간", "월요일 9시부터 18시까지"):
+                    if other != said:
+                        self.assertEqual(issues.period_of(f"{said} {aside} {other} 주요 이슈 정리해줘"), other, (said, aside, other))
+        for aside in ("월요일", "3일 전 9시~18시", "지난주", "오늘"):
+            for said in ("어제 18시부터 다음 날 9시까지", "그제 9시부터 다음 날 18시까지", "어제 9시부터 2시간", "어제 14:30부터 30분간", "12월 21일 9시부터 2시간"):
+                for q in (f"{aside} 말고 {said} 주요 이슈 정리해줘", f"{said} 주요 이슈 정리해줘 {aside} 말고"):
+                    self.assertEqual(issues.period_of(q), said, q)
+
+    def test_what_is_read_now_is_not_said_to_be_left_out(self):
+        for said in ("어제 18시부터 다음 날 9시까지", "18시부터 다음 날 9시까지", "월요일 9시부터 다음 날 18시까지", "월요일 9시부터 18시까지", "어제 9시부터 2시간", "어제 9시부터 1시간 30분 동안", "어제 14:30부터 30분간", "어제 9시부터 지금까지"):
+            q = f"{said} 주요 이슈 정리해줘"
+            self.assertEqual((issues.period_of(q), issues.not_applied(q, issues.period_of(q))), (said, ""), q)
+        for q, period, left in (("어제 9시부터 2시간 EST 주요 이슈", "어제 9시부터 2시간", "EST"), ("매일 9시부터 지금까지 주요 이슈", "지난 7일", "매일 9시부터 지금까지"), ("12/21 18시부터 다음 날 9시까지 주요 이슈", "지난 7일", "12/21 18시부터 다음 날 9시까지"),
+                                ("월요일 9시부터 2시간 주요 이슈", "지난 7일", "월요일 9시부터 2시간")):
+            self.assertEqual((issues.period_of(q), issues.not_applied(q, period)), (period, f" 문장의 '{left}' 은(는) 기간으로 적용하지 않았습니다."), q)
+        for q in ("다음 날 배포 준비용 주요 이슈", "30분 안에 볼 주요 이슈", "지금까지 주요 이슈 정리해줘"):          # words of a stretch, with no stretch
+            self.assertEqual(issues.not_applied(q, issues.period_of(q)), "", q)
+
+    def test_the_line_under_the_first_one_stands_under_it(self):
+        logs = {"window": "12-25 18:00 ~ 12-25 18:17", "how": "그 시간대", "night_begun": "NIGHT"}
+        lines = issues.compose("q", "18시부터 9시까지", {"ops": True, "logs": True, "vcenter": True}, {}, {}, logs, {}, {}, [], aside=" ASIDE").split("\n")
+        self.assertTrue(lines[0].endswith(" ASIDE"), lines[:3])
+        self.assertIn("NIGHT", lines[1:4])
+
+    def test_spaces_cost_nothing(self):
+        for q in ("어제" + " " * 2000 + "업무" + " " * 2000 + "시간 주요 이슈", " " * 2000):
+            start = time.monotonic()
+            for read in (issues.without_turned_down, issues.period_of, lambda q: issues.not_applied(q, "어제")):
+                read(q)
+            self.assertLess(time.monotonic() - start, 0.3)
+
+    def test_in_the_first_line(self):
+        out = Lab().ask("vcenter_query", "월요일 9시 주요 이슈 정리해줘")
+        self.assertIn("한 번에 읽은 답입니다. 문장의 '월요일 9시' 은(는) 기간으로 적용하지 않았습니다.", out["reply"].split("\n")[0])
+        self.assertNotIn("적용하지", Lab().ask("vcenter_query", "주요 이슈 정리해줘")["reply"].split("\n")[0])
 
 
 class TestTheCap(unittest.TestCase):
@@ -531,7 +659,7 @@ class TestTheSampleStaysInTheConclusion(unittest.TestCase):
     def test_the_zero_line_case_is_left_as_it_was(self):
         # Not this issue: no lines were received, said once in the head line (QA F6).
         out = self.section(self.logs("받은 로그 0줄 = 판단할 로그 없음, no logs received", candidates=0))
-        self.assertIn("- 알려진 오류 패턴 없음.", out)
+        self.assertIn("- 받은 로그가 없어 오류 패턴을 판단하지 못함.", out)        # was "- 알려진 오류 패턴 없음.", a verdict on nothing (#1195)
         self.assertNotIn(self.HEADER, out)
 
     def test_the_whole_reply_carries_the_row(self):
@@ -672,7 +800,7 @@ class TestEveryCountNamesItsScope(unittest.TestCase):
         none = self.fleet("받은 로그 0줄 = 판단할 로그 없음, no logs received", 0)
         self.assertEqual(issues._logs_section("지난 7일", self.MOUNTED, none, {}, 8, False)[2:], [
             "- 오류 후보 4219593줄(전체 108270896줄), 알려진 패턴 0종 (받은 로그 0줄 = 판단할 로그 없음, no logs received); "
-            "직전 기간 대비 평소 수준(직전 4396981건) (11-07 15:16 ~ 11-14 15:16 KST).", "- 알려진 오류 패턴 없음."])
+            "직전 기간 대비 평소 수준(직전 4396981건) (11-07 15:16 ~ 11-14 15:16 KST).", "- 받은 로그가 없어 오류 패턴을 판단하지 못함."])
 
     def test_at_every_cap_a_count_goes_with_its_scope_or_not_at_all(self):
         # The cap picks a smaller shape; it never cuts one. So at each limit the logs section either gives a count
@@ -953,10 +1081,10 @@ class TestASampleInWordsNotKnown(unittest.TestCase):
         for first in ("전체 1줄 중 오류 후보 1줄 (" + "(a" * 20000, "전체 1줄 중 오류 후보 1줄" + "(a" * 20000 + ", 알려진 패턴 3종",
                       "전체 1줄 중 오류 후보 1줄" + "(a)" * 13000 + ", 알려진 패턴 3종", "앞 " + "1," * 20000 + "줄과 뒤 1줄",
                       "first " * 7000, "전체 1" * 9000 + ", 알려진 패턴 3종"):
-            began = time.perf_counter()
+            began = time.process_time()
             issues.read_logs_fleet({"ok": True, "reply": self.HEAD + first})
             TI.incident.scoped_coverage(self.HEAD + first)
-            self.assertLess(time.perf_counter() - began, 0.2, first[:30])
+            self.assertLess(time.process_time() - began, 0.2, first[:30])
 
 
 class TestTheChipsFollowTheMostSevereAlert(unittest.TestCase):
@@ -1038,7 +1166,7 @@ class TestTheChipsFollowTheMostSevereAlert(unittest.TestCase):
         found = [{"name": "esx09-datastore-bay8"}]
         chips = issues.followups({"head": "알림 30건", "rows": self.TABLE_1436}, {"rows": []}, logs, topics, found, "지난 7일")
         self.assertEqual(chips, ["ks-mgmt-cl01 vMotion VMkernel MTU 보여줘", "esx09-datastore-bay8 용량 많이 쓰는 VM 보여줘",
-                                 "Supervisor 서비스·컨트롤러 조정 실패 로그 보여줘", "esx09-datastore-bay8 왜 문제야?"])
+                                 "Supervisor 서비스·컨트롤러 조정 실패 로그 보여줘", "esx09-datastore-bay8 알림 보여줘"])      # "… 왜 문제야?" was no_match (#1224)
 
     def test_the_space_chip_only_goes_to_a_datastore(self):
         """Review of #422: "disk space"/"capacity" alerts on a VM or a cluster must not offer the datastore question."""
@@ -1094,12 +1222,6 @@ def product_first(reply: str) -> str:
 ESTATE_ENV = {"VC_HOST": "ks-vcs9-mgmt.rainbow.lab", "OPS_HOST": "ks-ops.rainbow.lab", "BRCM_PRIMARY_PLATFORM": "vcf",
               "LOGS_MAX_RESPONSE_CHARS": "2800", "BRCM_INFRA_CHARS": "2800", "API_HOST": ""}
 ESTATE_UNSET = ("BRCM_ISSUES", "BRCM_ISSUES_ASK", "BRCM_ISSUES_CHARS", "BRCM_INFRA", "BRCM_TARGETS", "BRCM_CHARTS")
-# The log window's clock ("11-10 14:43 ~ 11-17 14:43 KST") moves between two runs a minute apart.
-_CLOCK = re.compile(r"\d{2}-\d{2} \d{2}:\d{2}|\d{2}:\d{2}")
-
-
-def still(text):
-    return _CLOCK.sub("T", text)
 
 
 class Estate(Lab):
@@ -1268,6 +1390,18 @@ class TestWhichInfrastructureFirst(EstateCase):
         self.assertLessEqual(issues.wire_len(out), 2800)
 
 
+class TestTheOwnNameOnTheNextPage(EstateCase):
+    def test_only_another_name_is_said_again(self):
+        # vCenter says on each page what the list was not cut by; ks-m01 is its own domain, which only the gateway knows.
+        lab = Estate()
+        for q, said in (("ks-m01 의 VM 목록", False), ("no-such 의 VM 목록", True)):
+            for text in (q, "나머지 보여줘"):
+                with self.subTest(sentence=q, page=text):
+                    out = lab.ask("vcenter_query", text)
+                    self.assertEqual("조건으로 적용하지 않았습니다" in str(out.get("headline")), said, out.get("headline"))
+            self.assertIn("16~30번째", out["headline"])
+
+
 class TestTheInfrastructureChosen(EstateCase):
     """The chip of the question, or the same question with an infrastructure's name: that infrastructure's answer."""
 
@@ -1282,8 +1416,10 @@ class TestTheInfrastructureChosen(EstateCase):
         for head in ("1. 진행 중 알림(Operations)", "2. 지난 7일 로그(Logs)", "3. vCenter 알람(트리거됨)", "4. 겹치는 대상"):
             self.assertIn(head, out["reply"])
         # The products got the summary's own sentences: the name chose the infrastructure and went no further.
-        self.assertEqual([c for c in lab.calls if c[0] == "ops_query"],
-                         [("ops_query", "진행 중 알림 대상별로 보여줘", ""), ("ops_query", "현재 인프라 주요 이슈", "")])
+        ops = [c for c in lab.calls if c[0] == "ops_query"]
+        self.assertEqual(ops[-1], ("ops_query", "현재 인프라 주요 이슈", ""))
+        self.assertEqual(sorted(ops[:-1]), sorted([("ops_query", "진행 중 알림 대상별로 보여줘", ""),
+                                                   ("ops_query", issues.PASSWORD_REQUEST, "")]))
         self.assertIn(("vcenter_query", "vCenter 트리거된 알람 보여줘", ""), lab.calls)
         self.assertFalse([c for c in lab.calls if "ks-sddc9" in c[1] or c[2]])
         self.assertEqual(lab.vc7.calls + lab.vc8.calls, [])
@@ -1385,6 +1521,18 @@ class TestTheInfrastructureChosen(EstateCase):
         out = lab.ask("ops_query", PLAIN, name="ks-sddc9-mgr")
         self.assertTrue(out["reply"].startswith(f"{SDDC} 인프라 주요 이슈 -- "))
         self.assertFalse([c for c in lab.calls if c[2]])                  # the name went to no product
+
+    def test_a_feature_said_beside_the_issues(self):
+        # "ks-vcs8 vSphere HA 문제 정리해줘" (#1195) was the whole summary with no word of HA.
+        said = "'vSphere HA' 만 골라내지는 못해 전체 이슈입니다."
+        for q in ("ks-vcs8 vSphere HA 문제 정리해줘", "ks-sddc9-mgr vSphere HA 문제 정리해줘"):
+            self.assertIn(said, Estate().ask("ops_query", q)["reply"].split("\n")[0], q)
+        self.assertNotIn("골라내지", Estate().ask("ops_query", "ks-vcs8 주요 이슈 정리해줘")["reply"])
+        self.assertNotIn("골라내지", Estate(broken=RuntimeError("down")).ask("ops_query", "ks-vcs7 HA 문제 정리해줘")["reply"])
+        for q, what in (("HA 문제 정리해줘", "HA"), ("DRS 관련 이슈 요약해줘", "DRS"), ("NTP 문제 있어?", "NTP"), ("스냅샷 주요 이슈 정리해줘", "스냅샷"), ("고가용성 문제 정리", "고가용성")):
+            self.assertEqual(issues.feature_not_applied(q), f" '{what}' 만 골라내지는 못해 전체 이슈입니다.", q)
+        for q in ("주요 이슈 정리해줘", "문제 있어?", "vMotion 이후 인프라 문제 정리해줘", "HA 켠 뒤로 주요 이슈", "HA 문제 말고 다른 이슈 정리해줘", "HA 구성된 인프라 주요 이슈", "Alpha 문제 정리", "ks-ha 문제 정리해줘", "하드웨어 교체 뒤 문제 있어?"):
+            self.assertEqual(issues.feature_not_applied(q), "", q)
 
     def test_a_legacy_vcenter_that_could_not_be_read_is_never_no_issues(self):
         for kw, why in (({"broken": RuntimeError("vCenter unreachable")}, "알람 표를 돌려주지 않음"),
@@ -1996,6 +2144,227 @@ class TestANameSetAsideIsNoChoice(EstateCase):
         self.assertEqual(issues.set_aside("dc-not-01 말고 주요 이슈", "", estate), "말고 주요 이슈")
         # Nothing named: not this rule's (the family shape and the two-clause rule have their own).
         self.assertIsNone(issues.set_aside("VCF 환경 말고 다른 인프라 주요 이슈", "", estate))
+
+
+class TestTheFamilyPickIsStricterThanTheKindAnswer(unittest.TestCase):
+    """BACKLOG #115: family_pick picks a version as the infrastructure overview's kind answer does (infra._by_version),
+    and is stricter after it -- the overview may list what matched and say what it left out, the summary must know the
+    one infrastructure or ask. Held here against the rows themselves (no lab), so the difference outlives the day the
+    two share the picking."""
+
+    Q8, Q9 = "vSphere 8 환경 주요 이슈 정리해줘", "VCF 9 환경 주요 이슈 정리해줘"
+
+    @staticmethod
+    def one(name, platform):
+        from brcm_mcp import infra
+        return infra.Infra(f"{name}.lab", platform, [infra.Site(name, platform, call=1)])
+
+    def pick(self, q, *read):
+        """family_pick's answer (the name chosen, or None) for the estate `read` -- (name, platform, version or None) --
+        the read it made (the mock), and what infra._by_version chose of the same rows."""
+        import asyncio
+        from brcm_mcp import infra
+        estate = [self.one(name, platform) for name, platform, _ in read]
+        rows = [infra.list_row(i, [{"release": v, "connected": True} if v else {"error": "TimeoutError"}])
+                for i, (_, _, v) in zip(estate, read)]
+        with mock.patch.object(infra, "read_rows", mock.AsyncMock(return_value=(rows, {}))) as reader:
+            found = asyncio.run(issues.family_pick(q, estate))
+            # The whole estate is read, not the family's part of it: the answer that follows reads the same rows,
+            # and a narrower read here would be a second set of calls (review of #1047, P3-2).
+            for read_call in reader.await_args_list:
+                self.assertIs(read_call.args[0], estate)
+            # What the overview's kind answer picks from the same rows, for the same kind ("vSphere 8 환경 보여줘").
+            kind = infra.pick_of(q.split(" 주요")[0] + " 보여줘", estate)
+            chosen = asyncio.run(infra._by_version(kind, estate)) if kind and kind.major is not None else None
+        if found is not None:
+            self.assertEqual(found[1], q)
+        return (found[0].name if found else None), reader, chosen
+
+    def lab(self, vcf="9.1.1.0", vc7="7.0.3.01800", vc8="8.0.3.00400"):
+        from brcm_mcp import infra
+        return (("sddc9", infra.VCF, vcf), ("vcs7", infra.LEGACY, vc7), ("vcs8", infra.LEGACY, vc8))
+
+    def test_one_of_the_version_is_chosen_with_one_read(self):
+        name, reader, _ = self.pick(self.Q8, *self.lab())
+        self.assertEqual(name, "vcs8.lab")
+        self.assertEqual(reader.await_count, 2)      # family_pick's one read, and this test's own _by_version
+        self.assertEqual(self.pick(self.Q9, *self.lab())[0], "sddc9.lab")
+        self.assertEqual(self.pick("vSphere 8.0 인프라 주요 이슈", *self.lab())[0], "vcs8.lab")
+        self.assertIsNone(self.pick("vSphere 8.5 인프라 주요 이슈", *self.lab())[0])
+
+    def test_an_unread_one_of_the_family_is_a_question_where_the_overview_lists(self):
+        # ks-vcs7 said nothing: the overview shows ks-vcs8 and says it left one out; the summary does not know that
+        # ks-vcs8 is "the vSphere 8 one".
+        name, _, chosen = self.pick(self.Q8, *self.lab(vc7=None))
+        self.assertIsNone(name)
+        self.assertEqual([r.infra.name for r in chosen.match], ["vcs8.lab"])
+        self.assertEqual([r.infra.name for r in chosen.unread], ["vcs7.lab"])
+        # ... also when the unread one is the only one of the family, and when the one asked for is the unread one.
+        self.assertIsNone(self.pick("vSphere 7 환경 주요 이슈", *self.lab(vc7=None))[0])
+        self.assertIsNone(self.pick(self.Q9, *self.lab(vcf=None))[0])
+
+    def test_an_unread_one_of_the_other_family_is_not_a_doubt(self):
+        self.assertEqual(self.pick(self.Q8, *self.lab(vcf=None))[0], "vcs8.lab")
+        self.assertEqual(self.pick(self.Q9, *self.lab(vc7=None, vc8=None))[0], "sddc9.lab")
+
+    def test_two_or_none_of_the_version_is_a_question(self):
+        from brcm_mcp import infra
+        two = self.lab() + (("vcs8b", infra.LEGACY, "8.0.2.00100"),)
+        name, _, chosen = self.pick(self.Q8, *two)
+        self.assertIsNone(name)
+        self.assertEqual(len(chosen.match), 2)
+        self.assertIsNone(self.pick("vSphere 9 환경 주요 이슈", *self.lab())[0])     # the only 9 is VCF
+        self.assertIsNone(self.pick("vSphere 6 환경 주요 이슈", *self.lab())[0])
+
+    def test_one_of_no_known_family_is_a_question_before_anything_is_read(self):
+        from brcm_mcp import infra
+        # The overview answers for ks-vcs8 and names the doubt (it may be of the family, at that version or unread);
+        # the summary asks, whatever the 미확인 one's version -- and without asking a vCenter its version.
+        for version in ("8.0.3.00400", "7.0.3.01800", None):
+            with self.subTest(version=version):
+                read = (("mounted", infra.UNSURE, version), ("vcs7", infra.LEGACY, "7.0.3.01800"), ("vcs8", infra.LEGACY, "8.0.3.00400"))
+                name, reader, chosen = self.pick(self.Q8, *read)
+                self.assertIsNone(name)
+                self.assertEqual(reader.await_count, 1)      # this test's own _by_version alone
+                self.assertEqual([r.infra.name for r in chosen.match], ["vcs8.lab"])
+                self.assertEqual(bool(chosen.unsure), version != "7.0.3.01800")
+        self.assertIsNone(self.pick("레거시 환경 주요 이슈", ("mounted", infra.UNSURE, "9.1.1.0"), ("vcs7", infra.LEGACY, "7.0.3.01800"))[0])
+
+    def test_a_family_alone_reads_nothing(self):
+        from brcm_mcp import infra
+        name, reader, _ = self.pick("VCF 인프라 주요 이슈 정리해줘", *self.lab(vcf=None))
+        self.assertEqual((name, reader.await_count), ("sddc9.lab", 0))
+        self.assertIsNone(self.pick("레거시 환경 주요 이슈", *self.lab())[0])
+        self.assertEqual(self.pick("레거시 환경 주요 이슈", ("sddc9", infra.VCF, None), ("vcs7", infra.LEGACY, None))[0], "vcs7.lab")
+        # A number that is no version is not read for either.
+        name, reader, _ = self.pick("VCF 99 환경 주요 이슈 정리해줘", *self.lab())
+        self.assertEqual((name, reader.await_count), (None, 0))
+
+    def test_the_number_beside_vcf_is_its_generation(self):
+        from brcm_mcp import infra
+        read = (("sddc9", infra.VCF, "9.1.1.0"), ("sddc5", infra.VCF, "8.0.3.00400"), ("vcs8", infra.LEGACY, "8.0.3.00400"))
+        self.assertEqual(self.pick("VCF 5 환경 주요 이슈", *read)[0], "sddc5.lab")
+        self.assertEqual(self.pick("VCF 5.2 환경 주요 이슈", *read)[0], "sddc5.lab")     # the minor of a generation before 9 is not told apart
+        self.assertIsNone(self.pick("VCF 8 환경 주요 이슈", *read)[0])                    # no such generation
+        self.assertEqual(self.pick("vSphere 8 환경 주요 이슈", *read)[0], "vcs8.lab")    # the VCF on vCenter 8 is no vSphere 8
+        self.assertEqual(self.pick("VCF 9.1 환경 주요 이슈", *read)[0], "sddc9.lab")
+        self.assertIsNone(self.pick("VCF 9.0 환경 주요 이슈", *read)[0])
+
+# ---- an infrastructure only its vCenter is asked about (158, 2026-12-28): "ks-vcs8 주요 이슈 정리해줘" said "트리거된 알람 0개" while the
+# same vCenter's cluster list said "상태 주의: dev-cl01"; "레거시 환경 주요 이슈 정리해줘" offered the VCF too.
+VCS8_ASK = "ks-vcs8 주요 이슈 정리해줘"
+
+
+def silent_vcs8(clusters, silent=True):
+    """The estate with ks-vcs8 holding `clusters` and, when `silent`, no triggered alarm."""
+    import test_legacy_targets as LT
+    made = LT.vcenter
+
+    def vcenter(tag, given, version, **kw):
+        if tag != "vc8":
+            return made(tag, given, version, **kw)
+
+        async def none(self):
+            return []
+        with mock.patch.object(LT.VC_DEMO.Vim, "collect_triggered_alarms", none) if silent else mock.MagicMock():
+            return made(tag, clusters, version, **kw)
+    with mock.patch.object(LT, "vcenter", vcenter):
+        return Estate()
+
+
+class TestAClusterThatIsRedWithoutAnAlarm(EstateCase):
+    def test_it_is_named_beside_the_zero_alarms(self):
+        made = silent_vcs8([("dev-cl01", 2, "red"), ("dev-cl02", 2, "green")])
+        out = made.ask("ops_query", VCS8_ASK)
+        first = out["reply"].split("\n")[0]
+        self.assertEqual(first, f"{VCS8} 인프라의 주요 이슈 — vCenter 트리거된 알람 0개, 클러스터 상태 주의 1개: "
+                                "dev-cl01(red); 이 인프라에서 읽을 수 있는 것은 vCenter 알람과 클러스터 상태뿐입니다.")
+        self.assertIn("- 클러스터 상태(overallStatus) 주의: dev-cl01(red) — ", out["reply"])
+        self.assertEqual(out["next"][:2], ["ks-vcs8 클러스터 목록 보여줘", "ks-vcs8 트리거된 알람 보여줘"])
+        self.assertEqual(made.vc8.calls, [("vCenter 트리거된 알람 보여줘", ""), ("클러스터 목록 보여줘", "")])   # one more read
+        self.assertEqual(made.calls + made.vc7.calls, [])
+
+    def test_green_clusters_leave_the_answer_as_it_was(self):
+        out = silent_vcs8([("dev-cl01", 2, "green")]).ask("ops_query", VCS8_ASK)
+        self.assertTrue(out["reply"].split("\n")[0].endswith("vCenter 트리거된 알람 0개; 이 인프라에서 읽을 수 있는 것은 vCenter 알람뿐입니다."))
+        self.assertNotIn("클러스터", out["reply"])
+        self.assertEqual(out["next"][:2], ["ks-vcs8 트리거된 알람 보여줘", "ks-vcs8 호스트 목록 보여줘"])
+
+    def test_with_alarms_nothing_more_is_read(self):
+        made = silent_vcs8([("dev-cl01", 2, "red")], silent=False)
+        made.ask("ops_query", VCS8_ASK)
+        self.assertEqual(made.vc8.calls, [("vCenter 트리거된 알람 보여줘", "")])
+
+    def test_clusters_that_were_not_read_are_not_called_fine(self):
+        with mock.patch.object(issues, "CLUSTER_REQUEST", "데이터스토어 목록 보여줘"):
+            reply = silent_vcs8([("dev-cl01", 2, "red")]).ask("ops_query", VCS8_ASK)["reply"]
+        self.assertIn("- 클러스터 상태는 읽지 못함(정상이라는 뜻이 아님).", reply)
+        self.assertIn("알람 0개; 이 인프라에서", reply)
+
+    def test_the_verdict_over_it_is_not_fine(self):
+        out = silent_vcs8([("dev-cl01", 2, "yellow")]).ask("ops_query", "ks-vcs8 인프라 상태 괜찮아?")
+        from brcm_mcp import statefine
+        self.assertEqual(out["used"]["verdict"], statefine.NOT_FINE)
+        self.assertIn("클러스터 상태 주의 dev-cl01(yellow)", out["reply"].split("\n")[0])
+
+    def test_the_users_list_of_that_vcenter_is_still_the_one_continued(self):
+        # QA 12-28: the cluster read took the place of ks-vcs8's own VM list and "나머지" had nothing to continue.
+        for clusters in ([("dev-cl01", 2, "red")], [("dev-cl01", 2, "green")], []):
+            for ask in (VCS8_ASK, "ks-vcs8 인프라 상태 괜찮아?"):
+                with self.subTest(clusters=clusters, ask=ask):
+                    made = silent_vcs8(clusters)
+                    made.ask("vcenter_query", "ks-vcs8 VM 목록 보여줘")
+                    made.ask("ops_query", ask)
+                    self.assertIn(("클러스터 목록 보여줘", ""), made.vc8.calls)
+                    self.assertIn("16~30번째", str(made.ask("vcenter_query", "나머지 보여줘").get("headline")))
+                    self.assertIn("31~45번째", str(made.ask("vcenter_query", "나머지 보여줘").get("headline")))
+
+    def test_a_vcenter_without_a_cluster_was_read(self):
+        self.assertNotIn("클러스터", silent_vcs8([]).ask("ops_query", VCS8_ASK)["reply"])
+
+    def test_the_answer_keeps_the_cap(self):
+        many = [(f"production-cluster-number-{i:03d}", 2, "red") for i in range(40)]
+        for cap in ("600", "1500", "2800"):
+            with self.subTest(cap=cap), mock.patch.dict(os.environ, {"BRCM_ISSUES_CHARS": cap}):
+                out = silent_vcs8(many).ask("ops_query", VCS8_ASK)
+                # At 600 the smallest shape is past the cap with green clusters too; the red ones add one name to it.
+                plain = issues.wire_len(silent_vcs8([("a", 1, "green")]).ask("ops_query", VCS8_ASK))
+                self.assertLessEqual(issues.wire_len(out), max(int(cap), plain + 180))
+                self.assertIn("클러스터 상태 주의 40개: production-cluster-number-000", out["reply"])
+
+
+class TestTheKindTheSentenceSaid(EstateCase):
+    def test_two_legacy_vcenters_are_the_whole_choice(self):
+        for q in ("레거시 환경 주요 이슈 정리해줘", "vSphere 환경 주요 이슈 정리해줘", "레거시 인프라 주요 이슈 요약해줘", "레거시 환경의 주요 이슈 알려줘"):
+            with self.subTest(q):
+                made = Estate()
+                out = made.ask("ops_query", q)
+                self.is_question(out)
+                self.assertEqual(out["next"], [f"{VCS8} 주요 이슈 정리해줘", f"{VCS7} 주요 이슈 정리해줘"])
+                self.assertTrue(out["reply"].split("\n")[1].startswith("등록된 인프라 3개 중 레거시 환경 2개: "), out["reply"])
+                self.assertNotIn(SDDC, out["reply"])
+                self.assertEqual(made.calls + made.vc7.calls + made.vc8.calls, [])
+
+    def test_any_doubt_still_offers_all(self):
+        for q in (PLAIN, "vSphere HA 문제 정리해줘", "레거시 환경 말고 다른 인프라 주요 이슈", "VCF 말고 레거시 환경 주요 이슈", "레거시 장비 문제 정리해줘",
+                  "레거시 환경 빼고 주요 이슈 정리해줘", "VCF 환경과 레거시 환경 주요 이슈", "vSphere 9 환경 문제 정리해줘",
+                  "레거시 환경 포함 전체 주요 이슈 정리해줘", "레거시 환경까지 포함해서 주요 이슈 정리해줘", "레거시 환경 외 주요 이슈 정리해줘",
+                  "레거시 환경은 이미 봤어, 주요 이슈 정리해줘", "레거시 환경은 정상이니 주요 이슈 정리해줘", "레거시 환경도 주요 이슈 정리해줘",
+                  "레거시 환경 주요 이슈는 봤고 전체 주요 이슈 정리해줘", "전체에서 레거시 환경 주요 이슈 뺀 주요 이슈"):
+            with self.subTest(q):
+                self.assertEqual(len(Estate().ask("ops_query", q)["next"]), 3)
+
+
+class TestReadingTheClusterList(unittest.TestCase):
+    def test_a_cluster_past_the_table_keeps_its_name(self):
+        got = issues.read_clusters({"headline": "**x** 클러스터 30개 — 호스트 2대. 상태 주의: a-cl.lab, b-cl.", "data": {
+            "table": "| name | hosts | status |\n|---|---|---|\n| a-cl.lab | 2 | yellow |"}})
+        self.assertEqual(got, {"bad": [("a-cl.lab", "yellow"), ("b-cl", "")]})
+
+    def test_another_answer_is_not_read(self):
+        for payload in (None, {}, {"error": "x", "headline": "클러스터 1개"}, {"headline": "데이터스토어 3개"}):
+            self.assertIn("error", issues.read_clusters(payload))
+
 
 if __name__ == "__main__":
     unittest.main()

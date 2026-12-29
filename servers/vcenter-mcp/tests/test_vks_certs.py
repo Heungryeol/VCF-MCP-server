@@ -761,5 +761,15 @@ class TestTheQueryPath(unittest.TestCase):
         self.assertEqual(self.ask("나머지 보여줘").get("page"), "21-40 of 188")
 
 
+class TestSomeHoursLeftIsNotZeroDays(unittest.TestCase):
+    def test_the_first_line(self):
+        # #1074 QA P3-3 / #1075 review P3-2: the count floors, and "(0일)" read as none left.
+        soon = [machine("ns-prod", "tkc-prod", f"tkc-prod-cp-{i}", "2026-11-12T05:00:00Z") for i in range(3)]
+        others = [m for m in MACHINES if m["spec"]["clusterName"] != "tkc-prod"]
+        out, _rest, _sup, _seen = answer(sup=FakeSupervisor(machines=soon + others))
+        self.assertIn("가장 빠른 만료 VKS ns-prod/tkc-prod 2026-11-12 (1일 미만)", out["reply"].splitlines()[0])
+        self.assertNotIn("(0일)", out["reply"])
+
+
 if __name__ == "__main__":
     unittest.main()

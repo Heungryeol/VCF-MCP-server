@@ -22,6 +22,8 @@ VC_TURN_MEMORY=global 로 켤 수 있고, 그때는 server_info 가 그 사실�
 """
 from __future__ import annotations
 
+import contextvars
+import copy
 import logging
 import re
 import threading
@@ -30,6 +32,109 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 log = logging.getLogger("vcenter_mcp.turn_memory")
+
+# ---- 맥락 상자 (W-779 2단계) -------------------------------------------------------------------------------------------
+# 게이트웨이가 대화 원장에서 "사용자가 본 마지막 답"의 기억을 꺼내 이 제품에 넘기고(seed), 이 제품이 이번 호출에서 쓴 기억을
+# 돌려받는(out) 길. 도구 인자가 아니라 같은 프로세스의 contextvars 다(도구 계약·지시문은 그대로). 게이트웨이가 호출 전에 상자를
+# 세팅하고, 제품은 상자 안을 채울 뿐 set 하지 않는다 -- 태스크가 컨텍스트를 복사해도 같은 객체를 가리킨다.
+# 상자가 없으면(단독 서버, 원장 꺼짐) 아래 _publish 는 아무것도 하지 않는다: 제품의 기억은 지금 그대로다.
+# The box the gateway hands this product: `seed` is what the ledger holds ({target: slot}), `out` what this call wrote
+# ({target: slot}); `calls` the boxes of the gateway's own questions to the product, which the gateway sorts out (it keeps
+# the one that reached the user). A standalone server never sees one.
+# 대상(target): "" = 마운트된 기본 vCenter, 그 밖은 사본(fleet)의 도메인 이름(VC_TURN_MEMORY_TARGET).
+FOLLOW_FIELDS = ("name", "collection", "identifier", "last_list", "said", "sent_chars", "turns", "last_kb", "last_was_kb",
+                 "kb_page", "last_fleet", "fleet_shown", "fleet_request", "fleet_args", "rest_page", "no_more_hint",
+                 "last_question", "question_at", "solution_reply", "why_reply", "rest_aside", "seen")
+
+
+class Boundary:
+    """Beside the box, and there with the follow off as well: what the user was answered since this vCenter's own last answer, by
+    another product, another vCenter or with a failure. `log` is the conversation's answers, oldest first, as (the vCenters --
+    their targets, "" = the mounted one -- that gave it, pointing.digest of it); `answered` the vCenters asked in this call."""
+    __slots__ = ("log", "answered")
+
+    def __init__(self, log: Any = ()) -> None:
+        self.log = list(log)
+        self.answered: set = set()
+
+    def since(self, target: str) -> List[Dict[str, Any]]:
+        mine = max((i for i, (targets, _said) in enumerate(self.log) if target in targets), default=-1)
+        return [said for _targets, said in self.log[mine + 1:]]
+
+    def gave_at(self, turn: "Boundary", target: str) -> bool:
+        """Whether that vCenter gave the user the answer of an earlier `turn`: the first one in the log behind what `turn` began with."""
+        began = len(self.log) if not turn.log else next((i + 1 for i in range(len(self.log) - 1, -1, -1) if self.log[i] is turn.log[-1]), len(self.log))
+        behind = self.log[0 if not turn.log else began:]
+        return not behind or target in behind[0][0]
+
+    def answered_since(self, target: str) -> bool:
+        """Whether anything that ends a list was answered since: "양자 상태" that NSX has no answer to does not, nor a cause analysis, which has none."""
+        return any(not said.get("failed") and not said.get("no_list") for said in self.since(target))
+
+    @staticmethod
+    def digest(payload: Any, request: str, name: str = "") -> Dict[str, Any]:
+        from .pointing import digest
+        return digest(payload, request, name)
+
+
+class ContextBox:
+    """seed: {target: slot dict} from the ledger. out: {target: slot dict} this call wrote. calls: [(tool, out)] of the
+    gateway's own questions. Plain data, so the ledger stores it as JSON."""
+    __slots__ = ("seed", "out", "calls", "shadow", "compared", "read", "hydrated", "epoch", "last_vm", "one_vm",
+                 "last_of", "answered")
+    # Here so that the gateway reaches it through the guarded import it already has.
+    Boundary = Boundary
+    BOUNDARY: "contextvars.ContextVar[Optional[Boundary]]" = contextvars.ContextVar("vcenter_turn_boundary", default=None)
+
+    def __init__(self, seed: Optional[Dict[str, Dict[str, Any]]] = None, shadow: bool = False,
+                 read: Any = ()) -> None:
+        # seed: {target: {"ts": the ledger row's time, "slot": {field: value}}}
+        self.seed: Dict[str, Dict[str, Any]] = dict(seed or {})
+        self.out: Dict[str, Dict[str, Any]] = {}
+        self.calls: List[Tuple[str, Dict[str, Dict[str, Any]]]] = []
+        # 그림자(W-779 3단계): 읽는 메서드가 제품 값과 seed 를 비교해 compared 에 남긴다. 반환값은 그대로다.
+        # shadow (step 3): the read methods compare what they return with the seed and leave a line in `compared`:
+        # (target, group, method, same, product value, ledger value, seed age s or None, product slot age s or None).
+        self.shadow = bool(shadow)
+        self.compared: List[Tuple[Any, ...]] = []
+        # read (step 4): the groups the product reads from the ledger instead of its own slot. The first time a call
+        # touches the memory the group's fields are replaced by the seed (or by what this call has already written);
+        # `hydrated` remembers per target at which `epoch`, and the gateway raises the epoch whenever a question of its
+        # own to the product ends, so the next touch replaces them again (that question's writes may be dropped).
+        self.read = frozenset(read or ())
+        self.hydrated: Dict[str, int] = {}
+        self.epoch = 0
+        # (target, VM name) when the answer the user got last was vCenter's and about one VM, else None: set by the gateway
+        # (Turn.one_vm), read by a short question right after it ("스냅샷은?", ToolService.query). `one_vm`: what this call
+        # answered -- the same pair, ("", "") for an answer about anything else, None while vCenter was not asked.
+        self.last_vm: Optional[Tuple[str, str]] = None
+        self.one_vm: Optional[Tuple[str, str]] = None
+        # The targets whose vCenter gave the last vCenter answer the user got ("" the default one, a copy's domain; several for
+        # "전체 환경"), None when there was none or it is not known (Turn.answer_of): "총 188대 맞지?" after a copy's count is
+        # not about this vCenter (ToolService._counted_or_confirmed). `answered`: those of this call.
+        self.last_of: Optional[frozenset] = None
+        self.answered: set = set()
+
+    @staticmethod
+    def group_fields(group: str) -> Tuple[str, ...]:
+        """The field names of one group of SHADOW_GROUPS (the gateway empties a group by them)."""
+        return SHADOW_GROUPS.get(group, ())
+
+
+# 읽는 메서드 12개가 어느 묶음을 읽는지 (설계 2절 표). The groups of the design's field table.
+SHADOW_GROUPS = {
+    "doc": ("last_kb", "last_was_kb", "kb_page"),
+    "rest": ("rest_page", "no_more_hint", "last_list", "rest_aside"),
+    "fleet": ("last_fleet", "fleet_shown", "fleet_request", "fleet_args"),
+    "object": ("name", "collection", "identifier", "seen"),
+    "notes": ("said", "sent_chars", "turns"),
+    "question": ("last_question", "question_at", "solution_reply", "why_reply"),
+}
+
+# How many conversations TurnMemory remembers having dropped a slot of (_dropped); the older half goes when it is exceeded.
+DROPPED_KEPT = 10000
+
+CONTEXT_BOX: "contextvars.ContextVar[Optional[ContextBox]]" = contextvars.ContextVar("vcenter_turn_context", default=None)
 
 # 플랫폼이 붙여 보내는 대화 식별자 후보. 위에서부터 먼저 잡힌 것을 쓴다.
 SESSION_HEADER_CANDIDATES = (
@@ -588,11 +693,49 @@ class Remembered:
     # alarm table -- instead of continuing the document two questions back
     # (QA3 on #27). "" otherwise.
     no_more_hint: str = ""
+    # The cut REST list a fleet answer took the place of (remember_fleet): "VM 목록" cut at 15, then a fleet table ("esx10
+    # vmnic dropped" -- host_pnics) emptied rest_page, and "VM 나머지 보여줘" had nothing to go on with (#982 F-4). Kept
+    # here, only a continuation that names its kind takes it up again (tools._named_rest_aside); a bare "나머지" goes on
+    # with the fleet table or says there is nothing, as before. Another REST list, a document page or a live answer with
+    # no next page (remember_rest_page, remember_kb, remember_unpaged) ends it. {} otherwise.
+    rest_aside: dict = field(default_factory=dict)
+    # The last question a "해결 방법 알려줘" follows up (W-779 step 5): the question, when it was answered (unix time, its
+    # own 1800-second life, not the slot's), and the two replies that answer may have carried -- what "해결 방법" says
+    # when no document is to be searched, and what "왜 실패했어?" says after the failed-task table. A reply belongs to the
+    # question written with it; "" otherwise. The vCenter service kept these as three attributes of its own, shared by every
+    # conversation and outside this memory (the ledger could not hold them); the group "question" is those.
+    last_question: str = ""
+    question_at: float = 0.0
+    # {kind: [name, unix time]}: the one object of each kind the answers right before showed -- what "이 호스트", "이 클러스터"
+    # mean (pointing.py; "이 VM" is the object above). Its own time: another answer does not make an older one live longer.
+    seen: dict = field(default_factory=dict)
+    solution_reply: str = ""
+    why_reply: str = ""
 
     @property
     def leaf(self) -> str:
         """Last path segment of the collection, e.g. 'vm' for /api/vcenter/vm."""
         return self.collection.rstrip("/").rsplit("/", 1)[-1]
+
+    @classmethod
+    def from_follow(cls, data: Dict[str, Any], at: float = 0.0) -> "Remembered":
+        """The inverse of follow(): a slot from what the ledger holds (fields it does not know are left out, the ones it
+        lacks take their defaults)."""
+        known = {name: data[name] for name in FOLLOW_FIELDS if name in data}
+        if isinstance(known.get("said"), (list, tuple, set)):
+            known["said"] = set(known["said"])
+        known.setdefault("name", "")
+        known.setdefault("collection", "")
+        return cls(at=at, **known)
+
+    def follow(self) -> Dict[str, Any]:
+        """The slot as plain data (FOLLOW_FIELDS, `at` left out: the ledger row has its time): what the context box carries.
+        A set becomes a sorted list; the dicts are copies, so a later write does not change a published value."""
+        out: Dict[str, Any] = {}
+        for name in FOLLOW_FIELDS:
+            value = getattr(self, name)
+            out[name] = sorted(value) if isinstance(value, (set, frozenset)) else copy.deepcopy(value)
+        return out
 
 
 class TurnMemory:
@@ -609,7 +752,7 @@ class TurnMemory:
     """
 
     def __init__(self, mode: str = "session", ttl: float = 600.0,
-                 header: str = "") -> None:
+                 header: str = "", target: str = "") -> None:
         """Set up the empty slot table.
 
         Args:
@@ -617,11 +760,17 @@ class TurnMemory:
                 shared slot (single-tenant demos only), 'off' to disable.
             ttl: Seconds a slot survives without being written.
             header: Header name to try before SESSION_HEADER_CANDIDATES.
+            target: Which vCenter this memory is, for the gateway's context box: "" the one the gateway mounts, a
+                domain name for a fleet copy (VC_TURN_MEMORY_TARGET).
         """
+        self.target = (target or "").strip()
         self.mode = (mode or "session").strip().lower()
         self.ttl = float(ttl)
         self.header = (header or "").strip().lower()
         self._slots: Dict[str, Remembered] = {}
+        # key -> when _expire dropped that conversation's slot. A ledger row written before that is superseded: the product
+        # has already forgotten what it says (see _hydrate). Gone with the process, so a restart still recovers from the ledger.
+        self._dropped: Dict[str, float] = {}
         self._lock = threading.Lock()
         self._key_source: str = "unknown"
         self._logged_headers = False
@@ -686,6 +835,14 @@ class TurnMemory:
         return merged
 
     def session_key(self) -> Optional[str]:
+        """The conversation key of this request (see _session_key); with a box that reads groups from the ledger, the
+        first touch of a call also puts the ledger's values into this conversation's slot (_hydrate)."""
+        key = self._session_key()
+        if key is not None:
+            self._hydrate(key)
+        return key
+
+    def _session_key(self) -> Optional[str]:
         """The key identifying this request's conversation, or None.
 
         이번 요청이 속한 대화를 식별하는 값. 없으면 None.
@@ -736,6 +893,87 @@ class TurnMemory:
                 "remembered_conversations": len(self._slots)}
 
     # ---- 읽기/쓰기 ----------------------------------------------------------
+    def _hydrate(self, key: str) -> None:
+        """Read step (W-779 4): replace the fields of the groups the box says to read from the ledger -- what the user was
+        shown -- with the seed's, once per call (and again after a question of the gateway's own, see ContextBox.epoch). An
+        answer that never reached the user is not in the seed, so what it wrote to this slot is gone the next time; with
+        no seed row (none; the gateway leaves out the ones older than BRCM_LEDGER_FOLLOW_HOURS, from the ledger or from the
+        follow of its own process) the group is empty. The product's own TTL is not applied
+        to the seed: a slot made from it carries the row's time, so the readers that expire (recall_kb, recall_fleet,
+        recall) drop it when it is older than the TTL, exactly as they drop the slot of a process that never restarted, and
+        the other readers keep it as they do there. A slot this process has dropped (_expire) after the row was written is
+        not made again from that row -- the row counts as no row -- so the answer is the one a process that never restarted
+        gives (QA of #987, P2-A); only a restart brings it back from the ledger. The groups not asked for keep this slot's
+        own values. Never fails the answer."""
+        box = CONTEXT_BOX.get()
+        if box is None or not box.read or box.hydrated.get(self.target) == box.epoch:
+            return
+        box.hydrated[self.target] = box.epoch
+        try:
+            now = time.time()
+            if self.target in box.out:                      # this call's own writes so far
+                found, at = box.out[self.target], now
+            else:
+                entry = box.seed.get(self.target) or {}
+                found, at = entry.get("slot"), float(entry.get("ts") or 0)
+            held = isinstance(found, dict)
+            with self._lock:
+                if held and at < self._dropped.get(key, 0.0):
+                    # This process dropped the slot after that row: the row is old news. (If the clock was set back since,
+                    # a row or a write of this call can look older than the drop and its read groups are read as empty
+                    # once -- the same as off after a restart; the next write is of the new time. Rare, and not worth a
+                    # monotonic clock here.)
+                    held = False
+                values = Remembered.from_follow(found if held else {})
+                slot = self._slots.get(key)
+                if slot is None:
+                    if not held:
+                        return
+                    slot = Remembered(name="", collection="", at=at)
+                    self._slots[key] = slot
+                for group in box.read:
+                    for name in SHADOW_GROUPS.get(group, ()):
+                        setattr(slot, name, copy.deepcopy(getattr(values, name)))
+        except Exception:                                   # noqa: BLE001 - the product answers from what it has
+            log.debug("turn memory: reading the ledger's values failed", exc_info=True)
+
+    def _publish(self, slot: "Remembered") -> None:
+        """Hand the slot just written to the gateway's context box, if there is one. The caller holds the lock and has
+        written the slot. Never fails the answer: the box is the gateway's record, not the product's."""
+        box = CONTEXT_BOX.get()
+        if box is None:
+            return
+        try:
+            box.out[self.target] = slot.follow()
+        except Exception:                       # noqa: BLE001
+            log.debug("turn memory: the context box did not take the slot", exc_info=True)
+
+    def _shadow(self, group: str, method: str, slot: Optional["Remembered"], mine: Any, derive,
+                expires: bool = False) -> None:
+        """Shadow period (W-779 step 3): what a read method returns, against what the ledger says the user last saw. Only
+        with a box that asks for it, and only for a read made before this call wrote anything (a write in the same call
+        would differ from the seed by itself). Records, returns nothing: the method returns its own value as before.
+        `derive` takes a slot and gives the value this method would have returned from it. `expires` is True for the readers
+        that drop a slot older than the TTL before they read (the others read what is there, however old): only for those
+        is a seed older than the TTL "nothing"."""
+        box = CONTEXT_BOX.get()
+        if box is None or not box.shadow or self.target in box.out or group in box.read:
+            return
+        try:
+            now = time.time()
+            entry = box.seed.get(self.target)
+            seed_age = None
+            if entry and (not expires or now - float(entry.get("ts") or 0) <= self.ttl):
+                theirs_slot = Remembered.from_follow(entry.get("slot") or {})
+                seed_age = now - float(entry.get("ts") or 0)
+            else:
+                theirs_slot = Remembered(name="", collection="")   # nothing the user saw lately: the product's is expected empty
+            theirs = derive(theirs_slot)
+            box.compared.append((self.target, group, method, mine == theirs, copy.deepcopy(mine), copy.deepcopy(theirs),
+                                 seed_age, (now - slot.at) if slot is not None else None))
+        except Exception:                       # noqa: BLE001 - a comparison never fails the answer
+            log.debug("turn memory: shadow comparison failed", exc_info=True)
+
     def _expire(self, now: float) -> None:
         """Drop the slots untouched for longer than the TTL.
 
@@ -745,7 +983,16 @@ class TurnMemory:
         """
         stale = [k for k, v in self._slots.items() if now - v.at > self.ttl]
         for key in stale:
-            self._slots.pop(key, None)
+            gone = self._slots.pop(key, None)
+            self._dropped[key] = now
+            fresh = {k: v for k, v in (gone.seen.items() if gone is not None and isinstance(gone.seen, dict) else ())
+                     if self._seen_in(gone, k, now)}
+            if fresh:                                       # shown since: they live their own TTL, and nothing else of the slot
+                self._slots[key] = Remembered(name="", collection="", at=max(v[1] for v in fresh.values()), seen=fresh)
+        if len(self._dropped) > DROPPED_KEPT:               # oldest first: far more than the gateway keeps conversations (its
+            # TURNS_KEPT, 500) and a row read from the file is cut at BRCM_LEDGER_FOLLOW_HOURS, so a drop that old has no row left
+            for key in sorted(self._dropped, key=self._dropped.get)[:len(self._dropped) - DROPPED_KEPT // 2]:
+                self._dropped.pop(key, None)
 
     def remember(self, name: str, collection: str, identifier: str = "") -> None:
         """Store the object this turn resolved, replacing any earlier one.
@@ -767,8 +1014,95 @@ class TurnMemory:
         now = time.time()
         with self._lock:
             self._expire(now)
-            self._slots[key] = Remembered(name=name, collection=collection,
-                                          identifier=identifier, at=now)
+            old = self._slots.get(key)
+            slot = Remembered(name=name, collection=collection,
+                              identifier=identifier, at=now)
+            if old is not None:
+                # The last question is not the object's: a new object does not make the service forget what it was last asked.
+                slot.last_question, slot.question_at = old.last_question, old.question_at
+                slot.solution_reply, slot.why_reply = old.solution_reply, old.why_reply
+                slot.seen = old.seen
+            self._slots[key] = slot
+            self._publish(slot)
+
+    def point_at(self, name: str, collection: str, identifier: str = "") -> None:
+        """What "이 VM" means from here on, everything else of the slot as it was -- for a picture of one VM (#953 C-09).
+
+        `remember` starts a new slot: the list before it is not continued after "<VM> 정보". A picture never did that
+        ("VM 목록" -> "<VM> 토폴로지" -> "나머지 보여줘" is the list's next page), and it did not move the object either, so
+        "이 VM 스냅샷" under one VM's picture was the VM asked about before it.
+
+        Args:
+            name: The object's name as vCenter reports it.
+            collection: The API path of its kind.
+            identifier: Its managed object id, when known.
+        """
+        if not name or self.mode == "off":
+            return
+        key = self.session_key()
+        if key is None:
+            return
+        now = time.time()
+        with self._lock:
+            self._expire(now)
+            slot = self._slots.get(key)
+            if slot is None:
+                slot = Remembered(name="", collection="", at=now)
+                self._slots[key] = slot
+            slot.name, slot.collection, slot.identifier, slot.at = name, collection, identifier, now
+            self._publish(slot)
+
+    def put_object_back(self, *was: str) -> None:
+        """(name, collection, identifier) of the object `recall` gave before a question whose own object is not to take its place (ToolService._pointed_answer)."""
+        key = self.session_key() if self.mode != "off" else None
+        if key is None:
+            return
+        with self._lock:
+            slot = self._slots.get(key)
+            if slot is not None and (slot.name, slot.collection, slot.identifier) != was:
+                slot.name, slot.collection, slot.identifier = was
+                self._publish(slot)
+
+    def saw(self, change: Any) -> None:
+        """What "이 호스트" and the other pointers of pointing.py mean from here on: `change` takes what they meant, {kind: name}, and
+        gives what they mean now."""
+        key = self.session_key() if self.mode != "off" else None
+        if key is None:
+            return
+        now = time.time()
+        with self._lock:
+            self._expire(now)
+            slot = self._slots.get(key)
+            kinds = list(slot.seen) if slot is not None and isinstance(slot.seen, dict) else []
+            held = {k: name for k in kinds for name in [self._seen_in(slot, k, now)] if name}
+            meant, shown = change(dict(held))
+            seen = {k: [name, now if k in shown else slot.seen[k][1]] for k, name in meant.items()}
+            if not seen and not kinds:
+                return
+            if slot is None:
+                slot = Remembered(name="", collection="", at=now)
+                self._slots[key] = slot
+            slot.seen = seen                                # `at` stays: the list and the object live as long as they did
+            self._publish(slot)
+
+    def recall_seen(self, kind: str) -> str:
+        """The name of the one `kind` shown last, "" when there is none (or none younger than the TTL)."""
+        key = self.session_key() if self.mode != "off" else None
+        if key is None:
+            return ""
+        now = time.time()
+        with self._lock:
+            self._expire(now)
+            slot = self._slots.get(key)
+            found = self._seen_in(slot, kind, now) if slot is not None else ""
+        self._shadow("object", "recall_seen", slot, found, lambda s: self._seen_in(s, kind, now), expires=True)
+        return found
+
+    def _seen_in(self, slot: "Remembered", kind: str, now: float) -> str:
+        held = slot.seen.get(kind) if isinstance(slot.seen, dict) else None      # a row of the ledger may hold anything
+        if not (isinstance(held, (list, tuple)) and len(held) == 2 and isinstance(held[0], str) and isinstance(held[1], (int, float))):
+            return ""
+        return held[0] if now - held[1] <= self.ttl else ""
 
     def said_before(self, tag: str) -> bool:
         """Has this note already been sent in this conversation?
@@ -800,6 +1134,7 @@ class TurnMemory:
             if tag in slot.said:
                 return True
             slot.said.add(tag)
+            self._publish(slot)
             return False
 
     def remember_fleet(self, key: str, shown: int = 0) -> None:
@@ -829,10 +1164,14 @@ class TurnMemory:
             slot.last_was_kb = False
             slot.no_more_hint = ""
             slot.fleet_shown = int(shown or 0)
-            # One list is paged at a time; a fleet answer supersedes a REST one.
+            # One list is paged at a time; a fleet answer supersedes a REST one -- set aside, for a continuation that names
+            # its kind (rest_aside, #982 F-4). A second fleet answer keeps the one already set aside.
+            if slot.rest_page.get("shown"):
+                slot.rest_aside = dict(slot.rest_page)
             slot.rest_page = {}
             slot.kb_page = {}
             slot.at = now
+            self._publish(slot)
 
     def remember_unpaged(self, hint: str = "") -> None:
         """A live answer that has no next page (alarms, consolidation).
@@ -855,10 +1194,21 @@ class TurnMemory:
                 self._slots[session] = slot
             slot.kb_page = {}
             slot.rest_page = {}
+            slot.rest_aside = {}
             slot.fleet_shown = 0
             slot.last_was_kb = False
             slot.no_more_hint = hint or ""
             slot.at = now
+            self._publish(slot)
+
+    def forget_fleet(self) -> None:
+        """No table is left to be put in another order: the answer that came now has none, and the one before it is not on screen."""
+        session = self.session_key() if self.mode != "off" else None
+        with self._lock:
+            slot = self._slots.get(session) if session is not None else None
+            if slot is not None:
+                slot.last_fleet, slot.fleet_shown, slot.fleet_request, slot.fleet_args = "", 0, "", {}
+                self._publish(slot)
 
     def forget_kb(self) -> None:
         """No document is being read: a list of documents (the end-of-support notices, the best-practices pages) left
@@ -872,6 +1222,7 @@ class TurnMemory:
             slot = self._slots.get(session)
             if slot is not None:
                 slot.last_kb = ""
+                self._publish(slot)
 
     def forget_kb_page(self, hint: str = "") -> None:
         """The document page being read is over, the rest of the conversation is not (#830 K-42): an answer that opens no
@@ -896,6 +1247,7 @@ class TurnMemory:
             slot.last_was_kb = False
             slot.no_more_hint = hint or ""
             slot.at = now
+            self._publish(slot)
 
     def recall_no_more_hint(self) -> str:
         """What remember_unpaged left for "나머지 보여줘", or ""."""
@@ -906,7 +1258,9 @@ class TurnMemory:
             return ""
         with self._lock:
             slot = self._slots.get(session)
-            return slot.no_more_hint if slot is not None else ""
+            mine = slot.no_more_hint if slot is not None else ""
+        self._shadow("rest", "recall_no_more_hint", slot, mine, lambda s: s.no_more_hint)
+        return mine
 
     def remember_kb(self, kb_id: str, page: Optional[Dict[str, Any]] = None) -> None:
         """방금 답한 KB 문서를 기억한다. 다음 턴의 "더 자세히" 가 쓴다.
@@ -935,8 +1289,10 @@ class TurnMemory:
             slot.kb_page = dict(page) if page else {}
             if page:
                 slot.rest_page = {}
+                slot.rest_aside = {}
                 slot.fleet_shown = 0
             slot.at = now
+            self._publish(slot)
 
     def finished_document(self) -> str:
         """The document just read to its end, or "" when that is not the case.
@@ -953,9 +1309,10 @@ class TurnMemory:
             return ""
         with self._lock:
             slot = self._slots.get(session)
-            if slot is None or not slot.last_was_kb or slot.kb_page:
-                return ""
-            return slot.last_kb
+            mine = "" if slot is None or not slot.last_was_kb or slot.kb_page else slot.last_kb
+        self._shadow("doc", "finished_document", slot, mine,
+                     lambda s: "" if not s.last_was_kb or s.kb_page else s.last_kb)
+        return mine
 
     def recall_kb_page(self) -> Dict[str, Any]:
         """Where the previous document answer stopped, or {} when whole."""
@@ -966,7 +1323,9 @@ class TurnMemory:
             return {}
         with self._lock:
             slot = self._slots.get(session)
-            return dict(slot.kb_page) if slot is not None else {}
+            mine = dict(slot.kb_page) if slot is not None else {}
+        self._shadow("doc", "recall_kb_page", slot, mine, lambda s: dict(s.kb_page))
+        return mine
 
     def recall_kb(self) -> str:
         if self.mode == "off":
@@ -978,7 +1337,9 @@ class TurnMemory:
         with self._lock:
             self._expire(now)
             slot = self._slots.get(session)
-            return slot.last_kb if slot is not None else ""
+            mine = slot.last_kb if slot is not None else ""
+        self._shadow("doc", "recall_kb", slot, mine, lambda s: s.last_kb, expires=True)
+        return mine
 
     def recall_fleet(self) -> str:
         """The fleet query answered earlier in this conversation.
@@ -996,7 +1357,9 @@ class TurnMemory:
         with self._lock:
             self._expire(now)
             slot = self._slots.get(session)
-            return slot.last_fleet if slot is not None else ""
+            mine = slot.last_fleet if slot is not None else ""
+        self._shadow("fleet", "recall_fleet", slot, mine, lambda s: s.last_fleet, expires=True)
+        return mine
 
     def remember_fleet_request(self, request: str,
                                args: Optional[Dict[str, Any]] = None) -> None:
@@ -1012,6 +1375,7 @@ class TurnMemory:
             if slot is not None:
                 slot.fleet_request = request or ""
                 slot.fleet_args = dict(args or {})
+                self._publish(slot)
 
     def recall_fleet_args(self) -> Dict[str, Any]:
         """The sort/select/top the remembered fleet list was produced with."""
@@ -1022,7 +1386,9 @@ class TurnMemory:
             return {}
         with self._lock:
             slot = self._slots.get(session)
-            return dict(slot.fleet_args) if slot is not None else {}
+            mine = dict(slot.fleet_args) if slot is not None else {}
+        self._shadow("fleet", "recall_fleet_args", slot, mine, lambda s: dict(s.fleet_args))
+        return mine
 
     def recall_fleet_request(self) -> str:
         """The sentence the remembered fleet list answered."""
@@ -1033,7 +1399,9 @@ class TurnMemory:
             return ""
         with self._lock:
             slot = self._slots.get(session)
-            return slot.fleet_request if slot is not None else ""
+            mine = slot.fleet_request if slot is not None else ""
+        self._shadow("fleet", "recall_fleet_request", slot, mine, lambda s: s.fleet_request)
+        return mine
 
     def remember_rest_page(self, page: Optional[Dict[str, Any]]) -> None:
         """Keep the REST list just cut, so "나머지 보여줘" can continue it.
@@ -1058,13 +1426,16 @@ class TurnMemory:
                 slot = Remembered(name="", collection="", at=now)
                 self._slots[session] = slot
             slot.rest_page = dict(page) if page else {}
+            slot.rest_aside = {}                    # another REST list (or the one set aside, taken up again) ends it
             slot.last_was_kb = False
             slot.no_more_hint = ""
+            # A REST list supersedes a fleet one (see remember_fleet), whole or cut: "VM Tools 상태" -> "호스트 연결 상태" (all four) ->
+            # "나머지 보여줘" went on with the VMs of two answers back (beside H1 of #1174's QA).
+            slot.fleet_shown = 0
             if page:
-                # A REST page supersedes a fleet one; see remember_fleet.
-                slot.fleet_shown = 0
                 slot.kb_page = {}
             slot.at = now
+            self._publish(slot)
 
     def remember_last_list(self, op_id: str) -> None:
         """직전에 답한 목록의 오퍼레이션을 기억한다.
@@ -1093,6 +1464,7 @@ class TurnMemory:
                 self._slots[session] = slot
             slot.last_list = op_id or ""
             slot.at = now
+            self._publish(slot)
 
     def recall_last_list(self) -> str:
         """직전에 답한 목록의 오퍼레이션 id, 없으면 빈 문자열."""
@@ -1103,7 +1475,9 @@ class TurnMemory:
             return ""
         with self._lock:
             slot = self._slots.get(session)
-            return slot.last_list if slot is not None else ""
+            mine = slot.last_list if slot is not None else ""
+        self._shadow("rest", "recall_last_list", slot, mine, lambda s: s.last_list)
+        return mine
 
     def recall_rest_page(self) -> Dict[str, Any]:
         """The cut REST list from the previous answer, or {} when none."""
@@ -1114,7 +1488,22 @@ class TurnMemory:
             return {}
         with self._lock:
             slot = self._slots.get(session)
-            return dict(slot.rest_page) if slot is not None else {}
+            mine = dict(slot.rest_page) if slot is not None else {}
+        self._shadow("rest", "recall_rest_page", slot, mine, lambda s: dict(s.rest_page))
+        return mine
+
+    def recall_rest_aside(self) -> Dict[str, Any]:
+        """The cut REST list a fleet answer took the place of (rest_aside), or {} when none."""
+        if self.mode == "off":
+            return {}
+        session = self.session_key()
+        if session is None:
+            return {}
+        with self._lock:
+            slot = self._slots.get(session)
+            mine = dict(slot.rest_aside) if slot is not None else {}
+        self._shadow("rest", "recall_rest_aside", slot, mine, lambda s: dict(s.rest_aside))
+        return mine
 
     def recall_fleet_shown(self) -> int:
         """How many rows of the remembered fleet query were already shown."""
@@ -1125,7 +1514,67 @@ class TurnMemory:
             return 0
         with self._lock:
             slot = self._slots.get(session)
-            return slot.fleet_shown if slot is not None else 0
+            mine = slot.fleet_shown if slot is not None else 0
+        self._shadow("fleet", "recall_fleet_shown", slot, mine, lambda s: s.fleet_shown)
+        return mine
+
+    def reads_question(self) -> bool:
+        """True when the product's last question comes from the ledger: the group "question" is read for this conversation
+        (BRCM_LEDGER_FOLLOW=read with it in BRCM_LEDGER_FOLLOW_GROUPS). Then the service answers "해결 방법 알려줘" from
+        `recall_question`, not from the attributes it keeps itself."""
+        if self.mode == "off":
+            return False
+        box = CONTEXT_BOX.get()
+        if box is None or "question" not in box.read:
+            return False
+        return self.session_key() is not None
+
+    def remember_question(self, question: str, at: float, solution: str = "", why: str = "") -> None:
+        """Keep the question the service just answered, with the two replies its follow-ups may give, for the ledger.
+
+        Only for a gateway that handed a context box (ledger on): without one nothing reads this, and the slot is left as
+        it was. The slot's own time is not moved -- it is the object's, and a question must not make "이 VM" live longer.
+
+        Args:
+            question: What a later "해결 방법 알려줘" is about. "" forgets it (a failed answer is the last one).
+            at: When it was answered (unix time); the 1800-second life of a follow-up counts from here.
+            solution: What "해결 방법" says when the answer named its own remedy or said there is none to look up.
+            why: What "왜 실패했어?" says after the failed-task table.
+        """
+        if self.mode == "off" or CONTEXT_BOX.get() is None:
+            return
+        key = self.session_key()
+        if key is None:
+            return
+        now = time.time()
+        with self._lock:
+            self._expire(now)
+            slot = self._slots.get(key)
+            if slot is None:
+                if not question:
+                    return
+                slot = Remembered(name="", collection="", at=now)
+                self._slots[key] = slot
+            slot.last_question = question or ""
+            slot.question_at = float(at) if question else 0.0
+            slot.solution_reply = solution if question else ""
+            slot.why_reply = why if question else ""
+            self._publish(slot)
+
+    def recall_question(self) -> Tuple[str, float, str, str]:
+        """(question, when it was answered, solution reply, why reply) of this conversation, or ("", 0.0, "", "")."""
+        empty: Tuple[str, float, str, str] = ("", 0.0, "", "")
+        if self.mode == "off":
+            return empty
+        key = self.session_key()
+        if key is None:
+            return empty
+        with self._lock:
+            slot = self._slots.get(key)
+            mine = (slot.last_question, slot.question_at, slot.solution_reply, slot.why_reply) if slot is not None else empty
+        self._shadow("question", "recall_question", slot, mine,
+                     lambda s: (s.last_question, s.question_at, s.solution_reply, s.why_reply))
+        return mine
 
     def turns_so_far(self) -> int:
         """How many turns this conversation has been accounted for.
@@ -1139,7 +1588,9 @@ class TurnMemory:
             return 0
         with self._lock:
             slot = self._slots.get(key)
-            return slot.turns if slot is not None else 0
+            mine = slot.turns if slot is not None else 0
+        self._shadow("notes", "turns_so_far", slot, mine, lambda s: s.turns)
+        return mine
 
     def account(self, chars: int) -> int:
         """Add this response's size to the conversation total, and return it.
@@ -1171,6 +1622,7 @@ class TurnMemory:
             slot.sent_chars += max(0, int(chars))
             slot.turns += 1
             slot.at = now
+            self._publish(slot)
             return slot.sent_chars
 
     def recall(self) -> Optional[Remembered]:
@@ -1191,7 +1643,11 @@ class TurnMemory:
             self._expire(now)
             slot = self._slots.get(key)
             # 안내 문구 표시만 있고 실제 객체는 없는 자리는 기억이 아니다.
-            return slot if slot is not None and slot.name else None
+            found = slot if slot is not None and slot.name else None
+        self._shadow("object", "recall", slot,
+                     (found.name, found.collection, found.identifier) if found is not None else ("", "", ""),
+                     lambda s: (s.name, s.collection, s.identifier) if s.name else ("", "", ""), expires=True)
+        return found
 
 
 def resolve_pointer(memory: TurnMemory, name: str,

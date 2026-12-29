@@ -18,16 +18,19 @@ product code runs in the gateway.
 from __future__ import annotations
 
 import asyncio
+import datetime as _dt
 import os
 import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from . import backends
 from .backends import logs_topic_label
 from .incident import FAILED, NOT_MOUNTED, VC_ALARM_REQUEST, Asker, Call, _after_window, _chars, _no_parens, _seconds, _tables, _col, _trim, alarm_rows
-from . import incident, infra
+from . import incident, infra, weekuntil
 from .vmtopo import fullest_fitting, wire_len  # noqa: F401 -- tests measure through issues.wire_len
 
 ROUTE = "issues"
+_KST = _dt.timezone(_dt.timedelta(hours=9))
 
 # Seconds one product call may take, and seconds the whole summary may take: a hung product must
 # not hold the other two (CLAUDE.md rule 3), and the model's turn has its own clock.
@@ -63,22 +66,163 @@ def cap() -> int:
 # A period the sentence names: the logs window follows it ("어제 주요 이슈" reads yesterday's logs);
 # without one the week is read. Operations' ACTIVE list and vCenter's alarms are the state now either way.
 # A day word may carry a clock range ("어젯밤 2시~3시 사이"), handed to Logs as written: parsing it is Logs' job.
-_CLOCK = r"(?:\s*(?:오전|오후|새벽|밤)?\s*\d{1,2}(?::\d{2})?\s*시?(?:\s*(?:~|부터|-|에서)\s*(?:오전|오후)?\s*\d{1,2}(?::\d{2})?\s*시?(?:\s*까지)?)?(?:\s*사이)?)?"
+_CLOCK = r"(?:\s*(?:오전|오후|새벽|밤)?\s*\d{1,2}(?::\d{2})?\s*시?(?:\s*(?:~|부터|-|에서)\s*(?:오전|오후)?\s*\d{1,2}(?!\d|\s*시간|\s*분)(?::\d{2})?\s*시?(?:\s*까지)?|\s*부터(?=\s*\d+\s*(?:시간|분)))?(?:\s*사이)?)?"
 _PERIOD = re.compile(
     r"(?:지난|최근)\s*\d+\s*(?:일|시간|분|주|개월|달)|(?:지난|최근)\s*(?:주|달|한\s*주|한\s*달|일주일)|일주일|(?:어제|어젯밤|지난밤|오늘|그제)" + _CLOCK
     + r"|last\s+(?:\d+\s+)?(?:days?|hours?|week|month)|yesterday|today", re.I)
 
 
+# Hours with no day said ("9시부터 18시까지"), or of each of many days ("매일 9시~18시", "11월 9시부터 18시까지"): handed to Logs as they are said. Logs reads
+# the nearest ones, or says it does not filter by hours; the default week was read and the hours went without a word (2026-12-25).
+# "9시부터 지금까지" is one of them: the default week was read for it.
+_JUST_HOURS = re.compile(rf"(?:(?:매일|날마다|평일|주중|주말|올해|작년|지난\s*분기|이번\s*분기|(?<!\d)\d{{1,2}}\s*월|내일|모레)\s*(?:에|의)?\s*)?(?:{weekuntil._HOURS_SAID}"
+                         rf"|(?<![\w:./-])(?:(?:새벽|아침|오전|점심|낮|오후|저녁|밤)\s*)?\d{{1,2}}(?:\s*시(?!간)(?:\s*(?:\d{{1,2}}\s*분|반))?|:[0-5]\d)\s*(?:부터|에서|[~∼〜–-])\s*(?:지금|현재)(?:\s*까지)?(?![가-힣]|\s*(?:빼|뺀|제외|말고|아닌|이외)))"
+                         rf"(?:\s*(?:와|과|,)\s*(?:{weekuntil._HOURS_SAID}))?(?:\s*(?:은|는|을|를|만)?\s*(?:빼고|제외하고|제외|말고))?", re.I)
+_LAST_NIGHT_TO_NOW = re.compile(r"(?<![가-힣])(?:어젯\s*밤|지난\s*밤|간밤)\s*(?:에\s*)?\d{1,2}(?:\s*시(?!간)(?:\s*(?:\d{1,2}\s*분|반))?|:[0-5]\d)\s*(?:부터|에서|[~∼〜–-])\s*(?:지금|현재)(?:\s*까지)?(?![가-힣]|\s*(?:빼|뺀|제외|말고|아닌|이외))")
+# "18시부터 다음 날 9시까지", with its day: weekuntil's pattern has no "다음 날", and the default week was read.
+_INTO_NEXT_DAY = re.compile(r"(?:(?<![가-힣])(?:어제|오늘|금일|어젯\s*밤|지난\s*밤|간밤|그제|그저께|(?:이틀|사흘|\d{1,2}\s*일)\s*전|(?:(?:지난|이번)\s*주\s*|지난\s+)?[월화수목금토일]요일|\d{1,2}\s*월\s*\d{1,2}\s*일)\s*)?(?<![\w:./-])(?:(?:오전|새벽|아침|낮|오후|저녁|밤)\s*)?\d{1,2}(?:\s*시(?!간)(?:\s*\d{1,2}\s*분)?|:[0-5]\d)"
+                            r"\s*(?:부터|에서|[~∼〜–-])\s*(?:다음\s*날|익일|이튿날)\s*(?:(?:오전|새벽|아침|낮|오후|저녁|밤)\s*)?\d{1,2}(?:\s*시(?!간)(?:\s*\d{1,2}\s*분)?|:[0-5]\d)(?:\s*까지)?")
+# "어제 9시부터 2시간": its "2시" was taken for the end, and the chip under the answer drew nine to two (159, 2026-12-26). Only where Logs
+# says it reads the length, in this sentence: of "월요일 9시부터 2시간" and "12월 21일 9:30부터 30분" it reads other hours, and that phrase over them would be wrong.
+_SO_LONG_FROM = re.compile(r"(?<![가-힣])(?:어제|오늘|그제|그저께|어젯\s*밤|지난\s*밤|간밤|(?<!\d)\d{1,2}\s*월\s*\d{1,2}\s*일|(?<![\w./-])\d{4}-\d\d-\d\d)\s*(?:에\s*)?(?:(?:오전|새벽|아침|낮|오후|저녁|밤)\s*)?"
+                           r"\d{1,2}(?:\s*시(?!간)(?:\s*(?:\d{1,2}\s*분|반))?|:[0-5]\d)\s*(?:부터|에서)\s*(?:(?:\d{1,3}|한|두|세|네)\s*시간(?:\s*\d{1,2}\s*분|\s*반(?=\s|동안|간|$))?|\d{1,3}\s*분)"
+                           r"(?:\s*(?:동안|간(?!격)))?")
+# Beside that stretch, taken alone, another time or a word that leaves it out: "12/21 18시부터 …" was answered of tonight, "작년 12월 21일 …" of this year, "… 9시까지 빼고" of
+# the very hours. The sentence goes the way it went before.
+_BESIDE_IT = re.compile(r"빼|뺀|제외|말고|아닌|이외|이후|이전|(?<![가-힣])(?:올해|금년|작년|재작년|내년|크리스마스|성탄|연휴|월말|월초|연말|연초|주초|지지난|저저번|지난|저번|이번|최근|과거|다음|매[일주달월년]|날마다|평일|주중|주말|내일|모레|글피|오늘|어제|그제|그저께|금주|금월|전월|분기|어젯|간밤|이틀|사흘|나흘|닷새|엿새|이레|열흘|보름|일주일|(?:한|두|세|네|몇)\s*(?:주|달|개월)|[월화수목금토일]요일)"
+                        r"|\d\s*(?:년|월|주(?!요)|개월|달|일|시간|시|분)|\d[/-]\d|\d:\d|(?<![a-z])(?:last|past|this|next|every|yesterday|today|tomorrow|except|(?:mon|tues|wednes|thurs|fri|satur|sun)day)(?![a-z])", re.I)
+# What may stand before it: a name, a kind of object, who is on duty, a filler. A list of the words that say another time never ends ("크리스마스 18시부터 …",
+# "연휴 첫날 …", "월말 …", "Monday …" were answered of tonight).
+_BEFORE_IT = re.compile(r"(?:[a-z][\w.-]*[\d.-][\w.-]*|\d{1,3}(?:\.\d{1,3}){3}|vcf|vsphere|vcenter|nsx|vsan|esxi?|vms?|호스트|서버|클러스터|가상\s?머신|노드|데이터센터|인프라|환경|시스템|장비|서비스|전체|모든|전|우리|이번에는?|그러면|그럼|이|그|저희|교대|당직|야간|근무|담당"
+                        r"|중(?:인데|이라|에)?|시간|좀|혹시|다시)(?:의|에서|에|은|는|이|가)?|[\s,.:·>~-]", re.I)
+_A_DAY_SAID = re.compile(r"(?<![가-힣])(?:매일|날마다|평일|주중|주말|올해|작년|내일|모레)|분기|\d\s*월|빼고|제외|말고")
+
+# "3일 전 9시~18시 말고 어제": the second is the one asked for. With no other period behind it ("어제 말고 주요 이슈") nothing is turned round.
+_NOT_THAT = re.compile(r"\s*(?:은|는|이|가|을|를|것)?\s*(?:말고|아니고|아니라)\s+")
+
+
+def without_turned_down(request: str) -> str:
+    """The sentence without the period it turns down, where it says another one behind it."""
+    text = " ".join((request or "").split())               # 400 spaces took half a second here and in the two below
+    m = _NOT_THAT.search(text)
+    if not m or _NOT_THAT.search(text, m.end()) or not _TIMES.search(text[:m.start()]):
+        return text
+    behind = text[m.end():]
+    return behind if _PERIOD.match(behind) or weekuntil.said_of(behind, _dt.datetime.now(_KST)) else text
+
+
+_SET_ASIDE_BEHIND = re.compile(r"\s*(?:은|는|이|가|을|를|것)?\s*(?:말고|빼고|제외하고|제외|아니고|아니라|아닌)(?![가-힣])")
+_OF_A_DAY = re.compile(r"업무|근무|야간|평일|주중|주말|매일|날마다", re.I)
+
+
+def _without_days_set_aside(text: str) -> str:
+    """Without the days that are set aside with none in their place: "어제 말고 주요 이슈" read yesterday's logs, the one day not asked for. Hours of no one
+    day and parts of a day ("9시~18시 말고", "업무 시간 말고") stay: Logs reads what is left of the day, or says that it does not."""
+    for m in reversed(list(_TIMES.finditer(text))):
+        behind = _SET_ASIDE_BEHIND.search(m.group(0)) or _SET_ASIDE_BEHIND.match(text, m.end())
+        if behind and not _OF_A_DAY.search(m.group(0)) and not _JUST_HOURS.fullmatch(m.group(0)):
+            text = f"{text[:m.start()]} {text[m.end() if behind.string is not text else behind.end():]}"
+    return " ".join(text.split())
+
+
+_A_TIME = (r"(?:(?:지지난|지난|이번|저번)\s*(?:주말|주(?!요)|달|분기)(?:\s*[월화수목금토일]요일)?|[월화수목금토일]요일|평일|주중|주말|매일|날마다|(?:업무|근무)\s*시간대?(?!\s*대비)|(?<![가-힣])야간(?:\s*시간대?)?(?!\s*(?:시간|배치|작업|점검|백업|근무|당직|빌드|패치|정산|모드))"
+           r"|(?<![가-힣])(?:작년|올해|어젯밤|어제|그제|그저께|엊그제|오늘|금일)|(?:\d{4}\s*년\s*)?(?<!\d)\d{1,2}\s*월(?!요일)(?:\s*\d{1,2}\s*일)?|(?<![\w.:/-])\d{1,2}/\d{1,2}(?![\d/])"
+           # Of a stretch only, never alone: "18시부터 다음 날 9시까지 말고" was set aside up to its "18시부터", and the rest of it read as what was asked for.
+           # Minutes behind so many hours, not behind the word: "배포 시간 30분 전" says how early, "응답 시간 30분 넘는" how long an answer took.
+           r"|(?:다음\s*날|익일|이튿날)(?=\s*(?:오전|새벽|아침|낮|오후|저녁|밤)?\s*\d{1,2}(?::\d|\s*시(?![간스])))|(?:(?<=\d시간)|(?<=\d시간 )|(?<=\d 시간)|(?<=\d 시간 )|(?<=(?<![가-힣])[한두세네]시간)|(?<=(?<![가-힣])[한두세네]시간 )|(?<=(?<![가-힣])[한두세네] 시간)|(?<=(?<![가-힣])[한두세네] 시간 )|(?<=부터 )|(?<=부터))\d{1,3}\s*분(?:\s*(?:동안|간(?!격)))?(?![가-힣])|(?:(?<=부터 )|(?<=부터)|(?<=~ )|(?<=~))(?:지금|현재)(?=\s*까지)"
+           r"|(?:지난|최근)?\s*\d{1,3}\s*(?:시간|일|주일?|개월|달)\s*(?:전|간|동안)?(?![가-힣])|오전|오후|새벽|(?<!\d)\d{1,2}(?::\d{2}|\s*시(?![간스])(?:\s*\d{1,2}\s*분|\s*반)?)"
+           r"|(?<![a-z])(?:(?:last|this|past)\s+)?(?:mon|tues?|wednes|thurs?|fri|satur|sun)days?(?:\s+\d{1,2}\s*(?:to|-|~)\s*\d{1,2})?(?![a-z])|(?<![a-z\d])\d{1,2}\s*[ap]m(?![a-z])"
+           r"|(?<![A-Za-z])(?:UTC|GMT)(?:\s*[+-]\s*\d{1,2})?(?![A-Za-z\d])|(?<![A-Za-z])(?:EST|EDT|CST|CDT|MST|PST|PDT|CET|CEST|BST|JST)(?![A-Za-z]))")
+_TIMES = re.compile(rf"{_A_TIME}(?:\s*(?:부터|에서|까지|에|의|~|∼|-|to|과|와)?\s*{_A_TIME})*(?:\s*(?:부터|까지|이후|이전))?(?:\s*(?:말고|빼고|제외하고|제외))?", re.I)
+
+
+def not_applied(request: str, period: str) -> str:
+    """What the first line says of the words of time that `period` does not hold: "월요일 9시 주요 이슈" was the last seven days with no word of the hour,
+    "어제 9시~10시 EST" those hours in Korea."""
+    # When the answer is due is no period ("금요일까지 보고할 …", "오후 3시 회의인데 …").
+    text = " ".join(weekuntil._DUE.sub(" ", without_turned_down(request)).split())
+    at = text.lower().find(" ".join((period or "").lower().split()))
+    if at >= 0:
+        behind = _NOT_THAT.match(text, at + len(period))
+        text = text if behind else f"{text[:at]} , {text[at + len(period):]}"
+    else:                                                  # "어제 주요 이슈 9시부터 18시까지": in two places of the sentence
+        hours = _JUST_HOURS.search(period or "")
+        for piece in (hours.group(0), period.replace(hours.group(0), " ")) if hours else ():
+            text = re.sub(re.escape(piece.strip()), " , ", text, count=1, flags=re.I) if piece.strip() else text
+    # "어제 새벽 빼고 어제": the day said again is the one that is read, whichever of the two was taken out above.
+    left = [w for w in dict.fromkeys(m.group(0).strip() for m in _TIMES.finditer(text)) if w.lower() != (period or "").strip().lower()][:3]
+    return f" 문장의 {', '.join(repr(w) for w in left)} 은(는) 기간으로 적용하지 않았습니다." if left else ""
+
+
+# A feature said as what the issues are of: "ks-vcs8 vSphere HA 문제 정리해줘" was every issue there is, with no word of HA. Nothing the summary reads
+# can be cut by it, so the first line says so. Right in front of the issues only -- "vMotion 이후 인프라 문제", "HA 켠 뒤로 문제" name a time, and "NTP 말고
+# 다른 이슈" what is not meant.
+_OF_A_FEATURE = re.compile(
+    r"(?<![A-Za-z0-9_.-])(?P<what>(?:vsphere\s+|vmware\s+)?(?:HA|DRS|FT|EVC|DPM|SDRS|vMotion|vCLS)|high\s+availability|고가용성|admission\s+control|NTP|DNS|LACP|iSCSI|NFS|VDS|SSO|스냅\s*샷"
+    r"|업링크|(?:VMware\s+)?Tools|하드웨어)\s*(?:(?:의|관련(?:된|한)?|쪽|상태|구성|설정|장애\s*조치)\s*)?(?:주요\s*)?(?:이슈|문제(?!\s*없는)|이상|장애|issues?|problems?)", re.I)
+
+
+def feature_not_applied(request: str) -> str:
+    """What the first line says of that feature, "" where the sentence is of the whole infrastructure."""
+    said = [m for m in _OF_A_FEATURE.finditer(request or "") if not SET_ASIDE.match(_AFTER_NAME.sub("", (request or "")[m.end():]))]
+    return f" '{' '.join(said[0].group('what').split())}' 만 골라내지는 못해 전체 이슈입니다." if said else ""
+
+
 def period_of(request: str) -> str:
-    """The period word of the sentence, or the default week."""
+    """The period word of the sentence, or the default week. A stretch of days or hours is read by the products' own reader (weekuntil.py, the
+    same file) and handed over whole: by this pattern "월요일 9시부터 18시까지" was the default week and "지난주 금요일 18시부터" all of last week."""
+    request = _without_days_set_aside(without_turned_down(request))
+    into = _INTO_NEXT_DAY.search(request or "")
+    if into and not _BEFORE_IT.sub("", request[:into.start()]) and not _BESIDE_IT.search(request[into.end():]):
+        return " ".join(into.group(0).split())
+    long = _SO_LONG_FROM.search(request or "")
+    if long and "말한 길이만큼" in backends.logs_period_how(request[long.start():]) and not _BEFORE_IT.sub("", request[:long.start()]) and not _BESIDE_IT.search(request[long.end():]):
+        return " ".join(long.group(0).split())
+    said = weekuntil.said_of(request, _dt.datetime.now(_KST))
+    if said:
+        return said
+    night = _LAST_NIGHT_TO_NOW.search(request or "")           # "간밤 11시부터 지금까지": without its "간밤" it was eleven this morning
+    if night:
+        return " ".join(night.group(0).split())
     m = _PERIOD.search(request or "")
-    return re.sub(r"\s+", " ", m.group(0)).strip() if m else DEFAULT_PERIOD
+    period = re.sub(r"\s+", " ", m.group(0)).strip() if m else ""
+    hours = _JUST_HOURS.search((request or "")[:m.start()] + " " + (request or "")[m.end():] if m else request or "")
+    # "이틀 전 9시~지금까지": a day this pattern does not hold is said before it, and the hour is not today's.
+    # Nor is "매일 9시부터 지금까지" a stretch: Logs read its last hour under a head that said every day.
+    if hours and re.search(r"(?:지금|현재)(?:\s*까지)?$", hours.group(0)) and (_A_DAY_SAID.search(hours.group(0)) or re.search(r"(?:전|일|요일|주|달|해|기|매일|날마다|주중)\s*(?:에|의)?\s*$", (request or "")[:(request or "").find(hours.group(0).split()[0])])):
+        hours = None
+    if hours:                                              # "어제 주요 이슈 9시부터 18시까지": both, in one phrase
+        period = " ".join((period + " " + hours.group(0)).split())
+    return period or DEFAULT_PERIOD
 
 
 OPS_BY_OBJECT_REQUEST = "진행 중 알림 대상별로 보여줘"      # the ACTIVE list carries no object column
 # Operations' tiered ACTIVE list, whatever the user's words (QA F1): "지난 3일 문제 정리해봐" sent as it is was
 # no_match, "어제 인프라 이슈 정리" yesterday's period list. The sentence test_fix1026 pins to the tiered list.
 OPS_LIST_REQUEST = "현재 인프라 주요 이슈"
+
+
+def period_read(period: str, logs: Dict[str, Any]) -> str:
+    """The period to head the logs with: the window Logs read where it read another than the one said. The last 24 hours were shown under
+    "12/20~12/22" (QA, 2026-12-24)."""
+    how = str(logs.get("how") or "")
+    bare = (_JUST_HOURS.fullmatch(period or "") or (period or "")[:1].isdigit() and _INTO_NEXT_DAY.fullmatch(period or "")) and not _A_DAY_SAID.search(period)        # which day's hours they were: the window says it
+    # A chip asks its period again: one that Logs reads as another kind of stretch than the answer's ("지난 7일" for "월요일", "지난주" for "지난주 수요일") draws another chart.
+    again = backends.logs_period_how(logs_request(period)) if logs.get("window") and how else ""
+    if again and re.split(r"[;(]", again)[0].strip() != re.split(r"[;(]", how)[0].strip() and "(default" not in how and "읽지 못함" not in how:
+        return how if re.fullmatch(r"지난 \d+(?:일|시간|분|주|개월|달)", how) else str(logs["window"])
+    return str(logs["window"]) if logs.get("window") and ("(default" in how or "읽지 못함" in how or bare) else period
+
+
+def night_begun(period: str, logs: Dict[str, Any], of: str = "") -> str:
+    """The line for a night said without its day that began this evening: at 18:17 "18시부터 9시까지" is seventeen minutes, and the night before may be
+    the one meant (159, 2026-12-25). Past midnight, or with a day said, there is one night only."""
+    if _A_DAY_SAID.search(period or "") or not (_JUST_HOURS.fullmatch(period or "") or (period or "")[:1].isdigit() and _INTO_NEXT_DAY.fullmatch(period or "")) or "지금까지만 읽음" not in str(logs.get("how") or ""):
+        return ""
+    read = re.match(r"(\d\d-\d\d) (\d\d):\d\d ~ (\d\d-\d\d) ", str(logs.get("window") or ""))
+    if read is None or read[1] != read[3] or int(read[2]) < 13:
+        return ""
+    return f"'{period}' 는 아직 진행 중인 시간대라 지금까지만 읽었습니다. 지난밤을 보려면 '{of + ' ' if of else ''}어제 {period} 주요 이슈 정리해줘' 로 물어보세요."
 
 
 def logs_request(period: str) -> str:
@@ -178,6 +322,9 @@ def read_logs_fleet(payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if payload.get("error") or not reply:
         return {"error": f"Logs 조회 실패({payload.get('error') or 'no answer'})"}
     head = _first_line(payload)
+    if (payload.get("used") or {}).get("query") == "period not read":
+        # Its ask-back, which holds no counts; its own subject and full stop are the section's to write.
+        return {"error": re.sub(r"^로그\(Logs\)\s*", "", head).rstrip("."), "period_unread": True}
     if not head.startswith("로그(Logs)"):
         return {"error": "Logs 가 오류 분석을 돌려주지 않음"}
     parts = incident.coverage_parts(head)
@@ -259,6 +406,36 @@ def read_vc_alarms(payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     return {"head": head, "rows": alarm_rows(payload)}
 
 
+CLUSTER_REQUEST = "클러스터 목록 보여줘"
+_CLUSTERS_BAD = re.compile(r"상태 주의:\s*(.+?)\.?\s*$")
+
+
+def read_clusters(payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """{"bad": [(cluster, "red" | "yellow")]} from vCenter's cluster list (its overallStatus), or {"error"}.
+
+    The names are the headline's (every such cluster, also past the rows the table kept); the colour is the row's, ""
+    for a cluster the table left out."""
+    head = str(payload.get("headline") or "") if isinstance(payload, dict) else ""
+    if head.endswith("해당하는 항목이 0개입니다.") and payload.get("ok") and payload.get("data") == []:
+        return {"bad": []}              # read, and this vCenter has no cluster
+    if not re.search(r"클러스터 [\d,]+개", head) or payload.get("error"):
+        return {"error": FAILED}
+    data = payload.get("data")
+    rows = [r for t in _tables(str(data.get("table") or "")) for r in t] if isinstance(data, dict) else []
+    bad = [(_col(r, "이름", "name"), _col(r, "상태", "status").lower()) for r in rows]
+    bad = [(n, colour) for n, colour in bad if colour in ("red", "yellow")]
+    said = _CLUSTERS_BAD.search(head)
+    if said:
+        seen = {n for n, _ in bad}
+        bad += [(n, "") for n in said.group(1).split(", ") if n not in seen]
+    return {"bad": bad}
+
+
+def clusters_said(bad: List[Tuple[str, str]], most: int = 4) -> str:
+    return (", ".join(f"{n}({colour})" if colour else n for n, colour in bad[:most])
+            + (f" 외 {len(bad) - most}개" if len(bad) > most else ""))
+
+
 NSX_ALARM_REQUEST = "NSX 알람 보여줘"
 _NSX_ROWS = re.compile(r"(?:all\s+(\d+)|(\d+)\s+of\s+(\d+))\s+rows")
 
@@ -276,6 +453,187 @@ def read_nsx_alarms(payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     seen = _NSX_ROWS.search(str(data.get("_note") or ""))
     total = int(seen.group(3)) if seen and seen.group(3) else len(rows)
     return {"head": str(payload.get("headline") or ""), "rows": rows, "total": total}
+
+
+# Avi's own summary of its problem objects (avi_mcp.check.summary), read only where avi_query is mounted (admin 12-06
+# 21:11: "avi 가 없을 때는 기존대로, 있을 때만 포함"). Without Avi the answer is the same bytes as before: no section, no
+# line saying Avi was not read -- a gateway cannot tell an estate without Avi from one whose Avi is not connected.
+AVI_SUMMARY_REQUEST = "Avi 상태 요약해줘"
+
+
+def read_avi(payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """{"problems": [{"kind", "name", "state", "why"}], "complete", "head"} from avi_query's summary, or {"error"}."""
+    if not isinstance(payload, dict):
+        return {"error": FAILED}
+    if payload.get("kind") != "summary" or not isinstance(payload.get("problems"), list):
+        why = str(payload.get("reply") or payload.get("error") or "")[:80]
+        return {"error": "Avi 가 요약을 돌려주지 않음" + (f"({why})" if why else "")}
+    head = str(payload.get("reply") or "").split("\n", 1)[0]
+    rows = [r for r in payload["problems"] if isinstance(r, dict)]
+    # `problems` is the rows Avi's answer showed under its cap; the count is all of them (#930 review P2-2).
+    count = payload.get("problem_count")
+    return {"problems": rows, "count": count if isinstance(count, int) and count >= len(rows) else len(rows),
+            "complete": bool(payload.get("complete")), "head": head}
+
+
+def avi_brief(avi: Dict[str, Any]) -> str:
+    """Avi in a few words, for the smallest shape (the title line), when its section does not fit (review R931-1 P2-2)."""
+    if "problems" not in avi:
+        return "Avi 읽지 못함"
+    return f"Avi 문제 {avi.get('count', len(avi['problems']))}개" + ("" if avi.get("complete") else "(일부)")
+
+
+def _avi_section(mounted: Dict[str, bool], avi: Dict[str, Any], avi_rows: int, terse: bool) -> List[str]:
+    """Avi's problem objects (avi_rows of them), only where avi_query is mounted -- otherwise nothing at all. avi_rows < 0:
+    no section (the smallest shape carries avi_brief in its title)."""
+    if not mounted.get("avi") or avi_rows < 0:
+        return []
+    out = ["", "5. Avi 로드 밸런서"]
+    if "problems" not in avi:
+        out.append(f"- Avi 가 {str(avi.get('error', FAILED)).replace('Avi 가 ', '')}.")
+        return out
+    rows = avi["problems"]
+    if not rows:
+        out.append("- 문제 객체 없음(UP 아닌 가상 서비스·서버가 내려간 풀·UP 아님/끊긴 서비스 엔진·높음 알림 0)"
+                   + ("" if avi.get("complete") else " — 일부를 읽지 못함") + ".")
+        return out
+    count = avi.get("count", len(rows))
+    out.append(f"- 문제 객체 {count}개" + ("" if avi.get("complete") else " (일부를 읽지 못함)"))
+    for r in rows[:avi_rows]:
+        why = str(r.get("why") or "").strip()
+        out.append(f"  - {r.get('kind', '-')} {r.get('name', '-')} -- {r.get('state', '-')}"
+                   + (f" ({why[:40 if terse else 70]})" if why and why != "-" else ""))
+    if count > min(avi_rows, len(rows)):
+        out.append(f"  - (Avi 문제 {min(avi_rows, len(rows))}/{count}개 표시)" if avi_rows else "  - ('Avi 상태 요약해줘' 로 목록)")
+    return out
+
+
+# ------------------------------------------------------------------ password expiry (admin 12-16 23:00)
+# On the lab NSX Manager admin·audit·root and Cloud Proxy root had expired and eight more were close, and the summary
+# said nothing of it: Operations raises no alert for an account's password, so the tiered list never shows one. The
+# counts are Operations' own answer to the password question (VCF Operations Fleet password management, the accounts
+# VCF manages -- #1087: an EXPIRED* status is expired, an EXPIRING* one expiring), asked as the product's own chip
+# sentence; the gateway reads its first line and table, it does not count accounts itself. Not read -- no Operations,
+# no password API on that Operations (its routing then answers something else), a failure -- is no line at all: the
+# summary never says "no expired password" from a read it did not make. BRCM_ISSUES_PASSWORD=off: no call, no line.
+PASSWORD_REQUEST = "비밀번호 만료 임박 계정은?"
+# The chips that list them, in the order Operations puts the asked-for count first (#1087 QA P3-1).
+PASSWORD_EXPIRED_CHIP = "비밀번호 만료된 계정 보여줘"
+PASSWORD_EXPIRING_CHIP = "비밀번호 만료 임박 계정 보여줘"
+# Accounts named at most; the count is always all of them ("외 N개").
+PASSWORD_NAMES = 4
+_PW_HEAD = re.compile(r"^(?:만료 임박 계정 (\d+)개, 만료된 계정 (\d+)개|만료된 계정 (\d+)개, 만료 임박 계정 (\d+)개)입니다\.")
+
+
+# The accounts question asked of logs_query (#1096 QA F2): the summary's chips above, pressed with logs_query, were Logs'
+# 24-hour search of lines with 비밀번호/만료 in them, not the accounts the line named (vcenter_query and ops_query reach
+# Operations' table). Only a sentence that is nothing but "the accounts whose password expired / is expiring" moves -- a
+# closed list (docs/KOREAN-PHRASING-CHECKLIST.md principle 1): a log word, a search verb (찾아·검색), a period, a name,
+# a negation ("만료 안 된"), a condition ("만료되면") or any other word left over keeps the sentence Logs', as on main,
+# because "비밀번호 만료 로그 찾아줘" / "password expired 메시지 검색" are asking for the lines themselves.
+# Operations' own password words (product_mcp.tools._PASSWORD_WORDS) as it reads them, unspaced: "비밀 번호" is no
+# password question to Operations, which would answer it some other way -- a call made only to be dropped.
+_PW_WORD = r"(?:비밀번호|패스워드|암호(?!화)|비번|password)"
+# Now only: Operations' table is today's status, so a past one ("만료됐던", "만료되었던" -- once expired, since renewed)
+# is the history in the lines and stays Logs' (#1118 QA F2). "만료됐거나 임박한" is both of today's, said together.
+_PW_EXPIRY = (r"(?:곧\s*)?만료\s*(?:가\s*)?(?:임박(?:한)?|예정(?:인|된)?|직전(?:인)?|된|되는|될|"
+              r"(?:됐|되었)거나\s*(?:임박한|곧\s*만료될|만료\s*임박한)|"
+              r"되어\s*있는|돼\s*있는|가\s*된|가\s*가까운|가까운)?")
+_PW_ACCOUNTS = r"계정(?:들)?(?:\s*(?:목록|리스트|현황|명단|개수|수))?"
+_PW_PARTICLE = r"(?:\s*(?:은|는|이|가|을|를|만))?"
+_PW_ASK = (r"(?:\s*(?:좀\s*)?(?:(?:다|전부|모두)\s*)?(?:보여\s*(?:줘요?|주세요|줄래(?:요)?|주실래요)|"
+           r"알려\s*(?:줘요?|주세요|줄래(?:요)?)|"
+           r"있어(?:요)?|있나요?|있니|뭐야|뭐예요|뭐가\s*있어|몇\s*개\s*(?:야|예요|인가요|있어(?:요)?|있나요?|있니)?|"
+           r"확인해\s*(?:줘|주세요)|조회해\s*(?:줘|주세요)|정리해\s*(?:줘|주세요)|나열해\s*(?:줘|주세요)))?")
+# Up to two scope words ("VCF 전체", "VCF 전체의") -- each one of the three, nothing else.
+_PW_SCOPE = r"(?:(?:VCF|전체|모든)\s*(?:의\s*)?(?:(?:VCF|전체|모든)\s*(?:의\s*)?)?)?"
+_PW_KO = re.compile(
+    rf"{_PW_SCOPE}(?:"
+    # 비밀번호(가) 만료(된) 계정 / 비밀번호 만료 임박 계정
+    rf"{_PW_WORD}\s*(?:가|이|의)?\s*{_PW_EXPIRY}\s*{_PW_ACCOUNTS}"
+    # 만료된 비밀번호 계정 / 곧 만료될 비밀번호 계정
+    rf"|{_PW_EXPIRY}\s*{_PW_WORD}\s*(?:의\s*)?{_PW_ACCOUNTS}"
+    # 비밀번호가 만료된 계정 is above; 계정 비밀번호 만료 현황
+    rf"|계정\s*(?:의\s*)?{_PW_WORD}\s*{_PW_EXPIRY}(?:\s*(?:목록|리스트|현황|명단))?"
+    rf"){_PW_PARTICLE}{_PW_ASK}\s*[.?!？~]*", re.I)
+_PW_EN = re.compile(
+    r"(?:(?:show|list)\s+(?:me\s+)?)?(?:the\s+|all\s+)?"
+    r"(?:(?:expired|expiring)(?:\s+or\s+expiring)?\s+password\s+accounts?(?:\s+expiring\s+soon)?"
+    r"|password\s+accounts?\s+(?:that\s+(?:are|have)\s+)?(?:expired|expiring(?:\s+soon)?)"
+    r"|password\s+(?:expired|expiring)\s+accounts?"
+    r"|accounts?\s+with\s+(?:expired|expiring)\s+passwords?)\s*[.?!？]*", re.I)
+
+
+def asks_password_accounts(request: str) -> bool:
+    """The sentence is the accounts whose password expired or is expiring and nothing else (see _PW_KO): read as
+    written, the whole sentence matched."""
+    text = (request or "").strip()
+    return bool(text) and bool(_PW_KO.fullmatch(text) or _PW_EN.fullmatch(text))
+
+
+def passwords_enabled() -> bool:
+    return os.getenv("BRCM_ISSUES_PASSWORD", "on").strip().lower() not in ("off", "0", "false", "no")
+
+
+def read_passwords(payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """{"expired", "expiring", "expired_rows", "expiring_rows"} from Operations' password answer, or {"error"}.
+
+    The rows are the ones its table shows -- the accounts whose expiry is nearest, at most five, whatever their status --
+    so they may name fewer accounts than the counts say; the line says the rest as a number."""
+    if not isinstance(payload, dict):
+        return {"error": FAILED}
+    reply = str(payload.get("reply") or "")
+    m = _PW_HEAD.match(reply)
+    if payload.get("error") or not payload.get("ok") or not m:
+        return {"error": "Operations 가 비밀번호 상태를 돌려주지 않음"}
+    expiring, expired = (int(m.group(1)), int(m.group(2))) if m.group(1) else (int(m.group(4)), int(m.group(3)))
+    out: Dict[str, Any] = {"expired": expired, "expiring": expiring, "expired_rows": [], "expiring_rows": []}
+    for t in _tables(reply):
+        for r in t:
+            status = _col(r, "상태", "Status").strip().upper()
+            row = {"component": _col(r, "구성 요소", "Component").strip(), "fqdn": _col(r, "FQDN").strip(),
+                   "user": _col(r, "계정", "Account").strip()}
+            # Read by the head as Operations counts them (#1087 A's review: EXPIRED_30 is expired too).
+            if status.startswith("EXPIRED"):
+                out["expired_rows"].append(row)
+            elif status.startswith("EXPIRING"):
+                out["expiring_rows"].append(row)
+    return out
+
+
+def _account_names(rows: List[Dict[str, Any]], count: int, most: int = PASSWORD_NAMES) -> str:
+    """ "NSX Manager admin·audit·root, Cloud Proxy root" -- the users under each component, in the table's order; the
+    same component and user on several appliances is one name with how many. Then " 외 N개" for the accounts not named."""
+    shown = rows[:most]
+    pairs = [(r["component"] or "-", r["user"] or "-") for r in shown]
+    groups: Dict[str, List[str]] = {}
+    for comp, user in pairs:
+        # Eight NSX Edges' admin are eight accounts: "admin(8대)", not one "admin" beside a count of eight.
+        n = pairs.count((comp, user))
+        word = f"{user}({n}대)" if n > 1 else user
+        if word not in groups.setdefault(comp, []):
+            groups[comp].append(word)
+    said = ", ".join(f"{comp} {'·'.join(users)}" for comp, users in groups.items())
+    rest = count - len(shown)
+    return said + (f" 외 {rest}개" if said and rest > 0 else "")
+
+
+def password_line(pw: Optional[Dict[str, Any]], terse: bool = False) -> Tuple[str, str]:
+    """(the line above the sections, the line at the end of Operations' section): expired accounts are the first, at the
+    top with the expiring count beside them; expiring ones alone are a warning under Operations' alerts; neither (or
+    not read) is no line."""
+    if not pw or "error" in pw:
+        return "", ""
+    expired, expiring = pw.get("expired", 0), pw.get("expiring", 0)
+    where = "" if terse else " — Operations 비밀번호 관리"
+    if expired:
+        names = "" if terse else _account_names(pw.get("expired_rows") or [], expired)
+        return (f"비밀번호 만료 {expired}개 계정" + (f"({names})" if names else "")
+                + (f" · 곧 만료 {expiring}개" if expiring else "") + where + "."), ""
+    if expiring:
+        names = "" if terse else _account_names(pw.get("expiring_rows") or [], expiring)
+        return "", f"- 비밀번호 곧 만료 {expiring}개 계정" + (f"({names})" if names else "") + where + "."
+    return "", ""
 
 
 # ------------------------------------------------------------------ the names seen in two products
@@ -384,7 +742,9 @@ def _none_found(logs: Dict[str, Any], period: str) -> List[str]:
     sample = _sample_of(logs)
     # A sample read in a head line of another shape still says how much was read (#659 G-16): "- 알려진 오류 패턴 없음."
     # alone read as the whole window having none.
-    if "받은 로그 0줄" in zero_why or (logs.get("candidates", -1) < 0 and not sample):
+    if "받은 로그 0줄" in zero_why:
+        return ["- 받은 로그가 없어 오류 패턴을 판단하지 못함."]       # nothing received is not nothing wrong
+    if logs.get("candidates", -1) < 0 and not sample:
         return ["- 알려진 오류 패턴 없음."]
     total = logs.get("total", -1)
     of_all = f"전체 {total:,}줄 중 " if total >= 0 else ""
@@ -538,25 +898,49 @@ def _overlap_section(ops_objects: Dict[str, Any], logs: Dict[str, Any], alarms: 
 def compose(request: str, period: str, mounted: Dict[str, bool], ops: Dict[str, Any], ops_objects: Dict[str, Any],
             logs: Dict[str, Any], topics: Dict[str, Dict[str, Any]], alarms: Dict[str, Any],
             found: List[Dict[str, Any]], logs_rows: int = 8, vc_rows: int = 5, ops_rows: int = 99,
-            terse: bool = False, title: str = "VCF 인프라", lead: str = "") -> str:
+            terse: bool = False, title: str = "VCF 인프라", lead: str = "", avi: Optional[Dict[str, Any]] = None,
+            avi_rows: int = 5, passwords: Optional[Dict[str, Any]] = None, aside: str = "") -> str:
     """The reply text: four sections, each product's own answer read as data; a product that was
     not read says so in one line (never an empty section). `terse`: the smallest shape -- short
     head lines, two overlaps, the patterns named in one line. `title`: whose issues, when the sentence chose one
     of several infrastructures (run_one). `lead`: a line put first, which the cap ladder sizes with the rest -- the
-    answer to "괜찮아?" (statefine.py), whose first sentence is the one a small model copies."""
+    answer to "괜찮아?" (statefine.py), whose first sentence is the one a small model copies. `passwords`: read_passwords'
+    result -- expired accounts a line above the sections, expiring ones alone a line under Operations' alerts."""
     # Terse, the lead keeps its verdict and drops its pointer to what follows (" 아래는 …").
-    out = ([lead.split(" 아래는 ")[0] if terse else lead] if lead else []) + [f"{title} 주요 이슈(Operations·Logs·vCenter)" if terse else
-           f"{title} 주요 이슈 -- Operations 진행 중 알림 + {period} 로그 + vCenter 트리거된 알람을 한 번에 읽은 답입니다."]
+    with_avi = bool(mounted.get("avi"))
+    out = ([lead.split(" 아래는 ")[0] if terse else lead] if lead else []) + [
+        (f"{title} 주요 이슈(Operations·Logs·vCenter" + ((f"·{avi_brief(avi or {})})" if avi_rows < 0 else "·Avi)")
+                                                         if with_avi else ")")) if terse else
+        f"{title} 주요 이슈 -- Operations 진행 중 알림 + {'' if logs.get('period_unread') else f'{period} 로그 + '}vCenter 트리거된 알람"
+        + (" + Avi 문제 객체" if with_avi else "") + ("를" if with_avi else "을") + " 한 번에 읽은 답입니다."
+        + (" 로그(Logs)는 말한 기간을 읽지 못해 빠졌습니다." if logs.get("period_unread") else "")]
+    asked = [(label, got) for key, label, got in (("ops", "Operations", ops), ("logs", "Logs", logs), ("vcenter", "vCenter", alarms)) if mounted.get(key)]
+    if asked and all((got or {}).get("error") for _, got in asked) and not lead:
+        # "한 번에 읽은 답입니다" stood over three sections of 읽지 못함 (12-25): the first line is the one copied.
+        out[-1] = f"{title} 주요 이슈 -- {'·'.join(label for label, _ in asked)} 를 모두 읽지 못해, 지금 이슈가 있는지 알 수 없습니다." \
+            + (" 로그(Logs)는 말한 기간을 읽지 못해 빠졌습니다." if logs.get("period_unread") else "")
+    if aside and not logs.get("period_unread"):            # not read at all: that is said already
+        out[-1] += aside
+    if not (asked and all((got or {}).get("error") for _, got in asked)):
+        out[-1] += feature_not_applied(request)
+    if logs.get("night_begun") and not terse:
+        out.append(logs["night_begun"])
     if found and terse:
         out.append(f"가장 먼저 볼 것: {found[0]['name']} (4절).")
     elif found:
         top = found[0]
         out.append(f"가장 먼저 볼 것: {top['name']} -- {_said(top, 50)}."
                    + (f" 그 밖에 둘 이상에서 보이는 대상: {', '.join(e['name'] for e in found[1:4])}." if len(found) > 1 else ""))
+    top, warn = password_line(passwords, terse)
+    if top:
+        out.append(top)
     out += _ops_section(mounted, ops, ops_rows, terse)
+    if warn:
+        out.append(warn)
     out += _logs_section(period, mounted, logs, topics, logs_rows, terse)
     out += _vc_section(mounted, alarms, vc_rows, terse)
     out += _overlap_section(ops_objects, logs, alarms, found, terse)
+    out += _avi_section(mounted, avi or {}, avi_rows, terse)
     return "\n".join(out)
 
 
@@ -640,12 +1024,31 @@ def lead_chips(ops: Dict[str, Any], most: int = LEAD_CHIPS) -> List[str]:
     return out[:most]
 
 
+def about_chip(name: str) -> str:
+    """The sentence to ask next about one object: its cause analysis where that takes the name -- judged by the analysis's own rule, for "ks-gpu-vm01 왜
+    문제야?" and "ks-mgmt-cl01-ds-vsan01 왜 문제야?" were no question of any product (#1224) -- else its alerts. A legacy vCenter's is
+    answered from every tool with its triggered alarms (targets.upgrade_reply); with that switched off, the alarms are asked for by name."""
+    from . import targets
+    from .handover import incident_target   # handover imports this module
+    legacy = targets.legacy_named(targets.configured(), name)
+    if legacy and not targets.upgrade_enabled():
+        return targets.chip_for(legacy[0], VC_ALARM_REQUEST.replace("vCenter ", "", 1))
+    why = f"{name} 왜 문제야?"
+    return why if incident_target("ops_query", why, {}, {"ops_query", "vcenter_query", "logs_query"}) else f"{name} 알림 보여줘"
+
+
 def followups(ops: Dict[str, Any], ops_objects: Dict[str, Any], logs: Dict[str, Any],
-              topics: Dict[str, Dict[str, Any]], found: List[Dict[str, Any]], period: str) -> List[str]:
+              topics: Dict[str, Dict[str, Any]], found: List[Dict[str, Any]], period: str,
+              passwords: Optional[Dict[str, Any]] = None) -> List[str]:
     """Chips, most severe alerts first (#412): what to look at next for the CRITICAL alerts the table leads
     with (lead_chips, at most two), then the biggest pattern among those Logs reads as a topic (its own log question answers it,
-    QA F3; by count, QA F4), the object to ask about, and Operations' next alert level. At most four."""
+    QA F3; by count, QA F4), the object to ask about, and Operations' next alert level. At most four.
+    Expired passwords (password_line) put their list right after the alert chips, as their line sits above the
+    sections; expiring ones alone come last, kept only where four leave room -- a warning does not push out the page."""
     out: List[str] = lead_chips(ops)
+    pw = passwords if passwords and "error" not in passwords else {}
+    if pw.get("expired"):
+        out.append(PASSWORD_EXPIRED_CHIP)
     pats = [p for p in logs.get("patterns") or [] if p["pattern"] in topics]
     if pats:
         best = max(pats, key=lambda p: p["count"])
@@ -653,7 +1056,7 @@ def followups(ops: Dict[str, Any], ops_objects: Dict[str, Any], logs: Dict[str, 
     elif "patterns" in logs:
         out.append(logs_request(period))
     if found:
-        out.append(f"{found[0]['name']} 왜 문제야?")
+        out.append(about_chip(found[0]["name"]))
     else:
         # An Operations object under a CRITICAL alert: the fleet summary's own chip wording, which
         # the incident analysis answers for a host and Operations' colour reason for the rest.
@@ -665,6 +1068,8 @@ def followups(ops: Dict[str, Any], ops_objects: Dict[str, Any], logs: Dict[str, 
     if "head" in ops:
         # Only after Operations' own list answered: the phrase pages that list (QA F1, F6).
         out.append("나머지 보여줘")      # Operations' own paging phrase: "나머지 알림 보여줘" is a new list, not the next level
+    if pw.get("expiring") and not pw.get("expired"):
+        out.append(PASSWORD_EXPIRING_CHIP)
     # No chip twice (the alert's object may also be the overlap), and at most four so the reply stays short.
     seen: List[str] = []
     for chip in out:
@@ -675,7 +1080,8 @@ def followups(ops: Dict[str, Any], ops_objects: Dict[str, Any], logs: Dict[str, 
 
 def build(request: str, period: str, mounted: Dict[str, bool], ops: Dict[str, Any], ops_objects: Dict[str, Any],
           logs: Dict[str, Any], topics: Dict[str, Dict[str, Any]], alarms: Dict[str, Any], read: Dict[str, str],
-          limit: Optional[int] = None, used: Optional[Dict[str, Any]] = None, **titled: str) -> Dict[str, Any]:
+          limit: Optional[int] = None, used: Optional[Dict[str, Any]] = None, avi: Optional[Dict[str, Any]] = None,
+          passwords: Optional[Dict[str, Any]] = None, **titled: str) -> Dict[str, Any]:
     """The payload the model gets, within the cap: the fullest shape that fits. Past the cap the log
     table loses rows first, then the vCenter alarms, then the log table altogether (issue #114), then
     Operations' own table and the long lines; the chips go before any section does. `used`: more of `used` (the
@@ -690,18 +1096,29 @@ def build(request: str, period: str, mounted: Dict[str, bool], ops: Dict[str, An
     levels = [(8, 5, 99, False), (5, 5, 99, False), (3, 5, 99, False), (3, 2, 99, False), (3, 1, 99, False),
               (0, 1, 99, False), (0, 1, 3, False), (0, 1, 2, True), (0, 1, 1, True), (0, 0, 0, True)]
     # The fullest shape that fits; past every size, the smallest (its reply still answers).
+    # Avi's rows shrink with the vCenter alarm rows (both a product's own list of objects); without Avi nothing changes.
+    shapes = [(lr, vr, orow, t, min(5, vr) if not t else 0) for lr, vr, orow, t in levels]
+    if mounted.get("avi"):
+        # One shape smaller than every other: Avi's count in the title line, no section (review R931-1 P2-2).
+        shapes.append((0, 0, 0, True, -1))
     replies = (compose(request, period, mounted, ops, ops_objects, logs, topics, alarms, found,
-                       logs_rows, vc_rows, ops_rows, terse, **titled)
-               for logs_rows, vc_rows, ops_rows, terse in levels)
-    out = fullest_fitting(base, replies, followups(ops, ops_objects, logs, topics, found, period), limit)
+                       logs_rows, vc_rows, ops_rows, terse, avi=avi, avi_rows=avi_rows, passwords=passwords, **titled)
+               for logs_rows, vc_rows, ops_rows, terse, avi_rows in shapes)
+    chips = followups(ops, ops_objects, logs, topics, found, period, passwords)
+    if mounted.get("avi") and (avi or {}).get("problems") and len(chips) < 4:
+        chips.append(AVI_SUMMARY_REQUEST)
+    out = fullest_fitting(base, replies, chips, limit)
     # The severity pie and the two gantts (alerts, log pattern spans) when they fit under the cap with
     # the sections; otherwise as chips that draw each alone (charts.py, admin 10-29).
     from . import charts
     if charts.enabled():
         own = list(out.get("next") or [])
         charts.attach(out, charts.composite_charts(ops, logs, period), limit)
-        # A verdict first ("괜찮아?", statefine.py) lengthens the reply the same way, and its chips are the briefing's way on.
-        if (titled.get("title") or titled.get("lead")) and any(chip not in (out.get("next") or []) for chip in own):
+        # A verdict first ("괜찮아?", statefine.py) lengthens the reply the same way, and its chips are the briefing's way on;
+        # so does a password line (#1096 QA F1: at 2,800 thirty expired accounts, or the expiring ones alone, lost the
+        # "왜 문제야?" chip and the password chip itself to the drawings).
+        said_pw = password_line(passwords) != ("", "")
+        if (titled.get("title") or titled.get("lead") or said_pw) and any(chip not in (out.get("next") or []) for chip in own):
             # One infrastructure's answer (run_one): its first line is longer by the name, and at the cap attach()
             # gave up a product chip for the chart chips ("esx11.rainbow.lab 왜 문제야?" at 2,800, review R718-4).
             # Here the product chips are what answers "the most urgent alarm's action", so the drawings go first.
@@ -730,16 +1147,31 @@ async def run(call: Call, mounted: Dict[str, bool], request: str, limit: Optiona
             its result given to lead_of as a third argument: the other vCenters of the same infrastructure, which the
             verdict must have read before it may say all is fine (statefine.py, review R783-1).
     """
-    ask = Asker(call, CALL_TIMEOUT, TOTAL_BUDGET, MAX_CALLS)
+    # One call more where Avi is mounted, so its summary never takes another product's place under the call limit; the
+    # same for the password read, so the verdict's side reads (statefine.py) keep the calls they had.
+    read_pw = bool(mounted.get("ops")) and passwords_enabled()
+    ask = Asker(call, CALL_TIMEOUT, TOTAL_BUDGET, MAX_CALLS + (1 if mounted.get("avi") else 0) + (1 if read_pw else 0))
     period = period_of(request)
 
-    async def ops_lane() -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    async def ops_lane() -> Tuple[Dict[str, Any], Dict[str, Any], Optional[Dict[str, Any]]]:
         # The by-object read first, the tiered list last: Operations' "나머지 보여줘" continues the list
-        # it answered last, which must be the one the section shows.
-        got, why = await ask("ops_objects", "ops_query", {"request": OPS_BY_OBJECT_REQUEST})
-        objects = read_ops_objects(got) if not why else {"error": why}
+        # it answered last, which must be the one the section shows. The password read sits beside the by-object one,
+        # both before the list -- after it, a new question would clear the page the "나머지 보여줘" chip offers.
+        # Waited for before the list starts, slow or not (#1096 QA F3): Operations clears its page when a question
+        # reaches it, and a read started earlier but not awaited reached it after the list had written its page (the
+        # test lab, whose calls do not yield) -- when that happens depends on every await on the way to Operations.
+        async def objects_read() -> Dict[str, Any]:
+            got, why = await ask("ops_objects", "ops_query", {"request": OPS_BY_OBJECT_REQUEST})
+            return read_ops_objects(got) if not why else {"error": why}
+
+        async def password_read() -> Optional[Dict[str, Any]]:
+            if not read_pw:
+                return None
+            got, why = await ask("ops_passwords", "ops_query", {"request": PASSWORD_REQUEST})
+            return read_passwords(got) if not why else {"error": why}
+        objects, pw = await asyncio.gather(objects_read(), password_read())
         got, why = await ask("ops_alerts", "ops_query", {"request": OPS_LIST_REQUEST})
-        return (read_ops_list(got) if not why else {"error": why}), objects
+        return (read_ops_list(got) if not why else {"error": why}), objects, pw
 
     async def logs_lane() -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]]]:
         got, why = await ask("logs_week", "logs_query", {"request": logs_request(period)})
@@ -766,18 +1198,40 @@ async def run(call: Call, mounted: Dict[str, bool], request: str, limit: Optiona
         got, why = await ask("vcenter_alarms", "vcenter_query", {"request": VC_ALARM_REQUEST})
         return read_vc_alarms(got) if not why else {"error": why}
 
+    async def avi_lane() -> Dict[str, Any]:
+        got, why = await ask("avi_summary", "avi_query", {"request": AVI_SUMMARY_REQUEST})
+        return read_avi(got) if not why else {"error": why}
+
     async def unmounted(*empty):
         return empty if len(empty) > 1 else empty[0]
 
-    (ops, ops_objects), (logs, topics), alarms, besides = await asyncio.gather(
-        ops_lane() if mounted.get("ops") else unmounted({}, {}),
+    (ops, ops_objects, passwords), (logs, topics), alarms, besides, avi = await asyncio.gather(
+        ops_lane() if mounted.get("ops") else unmounted({}, {}, None),
         logs_lane() if mounted.get("logs") else unmounted({}, {}),
         vc_lane() if mounted.get("vcenter") else unmounted({}),
-        side(ask) if side is not None else unmounted(None))
+        side(ask) if side is not None else unmounted(None),
+        avi_lane() if mounted.get("avi") else unmounted({}))
     extra: Dict[str, Any] = {}
     if lead_of is not None:
+        if mounted.get("avi") and isinstance(besides, dict):
+            # The verdict ("괜찮아?", statefine.py) counts the same Avi read the section shows -- never a second call.
+            besides = dict(besides, avi=avi)
+        if read_pw and isinstance(besides, dict):
+            # The verdict counts the expired accounts the line above the sections shows -- the same read.
+            besides = dict(besides, passwords=passwords)
         titled["lead"], extra = _lead_and_used(lead_of(ops, alarms, besides) if side is not None else lead_of(ops, alarms))
-    return build(request, period, mounted, ops, ops_objects, logs, topics, alarms, ask.read, limit, used=extra, **titled)
+    if read_pw and password_line(passwords) == ("", ""):
+        # No line -- nothing to say, or not read (failed, timed out, skipped, another answer): the summary is the one
+        # before this read, `used` too. At 2,800 the lab's answer sits a few characters under the cap, and the key alone
+        # pushed out the "왜 문제야?" chip (a 12-second timeout did, #1096 QA F1).
+        ask.read.pop("ops_passwords", None)
+    aside = not_applied(request, period)
+    if aside:
+        titled["aside"] = aside
+    logs["night_begun"] = night_begun(period, logs, re.sub(r"\s*인프라$", "", titled.get("title", "")))       # the sentence offered names the same infrastructure
+    period = period_read(period, logs)
+    return build(request, period, mounted, ops, ops_objects, logs, topics, alarms, ask.read, limit, used=extra,
+                 avi=avi if mounted.get("avi") else None, passwords=passwords, **titled)
 
 
 def _lead_and_used(got: Any) -> Tuple[str, Dict[str, Any]]:
@@ -926,22 +1380,51 @@ async def family_pick(request: str, estate: List["infra.Infra"]) -> Optional[Tup
         return (of[0], request) if len(of) == 1 else None
     if int(version.group(1)) not in infra._MAJORS:
         return None
-    # The version as infra.py reads it out of its own sentences (_words), and matched as its kind answer matches
-    # (Pick.how): by what each vCenter says its version is, asked now.
+    # The version as infra.py reads it out of its own sentences (_words), and picked by the code its kind answer
+    # picks with (_by_version): by what each vCenter says its version is, asked now. A copy of that picking here was
+    # the third, and only the overview's two were held to each other (BACKLOG #111, #115).
     w = infra._words(version.group(0), [])
     if not w.version:
         return None
     pick = infra.Pick(family, *w.version, by="vcf" if family == infra.VCF else "vcenter")
-    rows, _asked = await infra.read_rows(estate)
-    if any(r.top is None for r in rows if r.infra.platform == family):
+    chosen = await infra._by_version(pick, estate)
+    # Stricter than the overview from here. The overview lists what matched and says which it could not read; a
+    # summary has to be of one infrastructure, and a vCenter of the family that did not say its version may be of
+    # the version asked for too -- so the one that matched is not known to be the only one.
+    if chosen.unread:
         return None
-    match = [r.infra for r in rows if pick.how(r)]
-    return (match[0], request) if len(match) == 1 else None
+    return (chosen.match[0].infra, request) if len(chosen.match) == 1 else None
 
 
-async def ask_back(estate: List["infra.Infra"], limit: Optional[int] = None) -> Dict[str, Any]:
+# The whole sentence family_said narrows for: the kind, right after it the issues, and asking words. An allow-list: "레거시 환경
+# 포함 전체 …", "레거시 환경 외 …", "레거시 환경은 이미 봤어, …" also say the kind and mean the others (QA of 12-28).
+_OF_THE_KIND = re.compile(
+    r"\s*(?:(?:현재|지금)\s+)?(?:레거시|legacy|v\s*sphere|v\s*스피어|vcf)\s*(?:인프라|환경|infra(?:structure)?)(?:의|에서)?\s*"
+    r"(?:주요\s*)?(?:이슈|문제|main\s+issues)(?:들)?(?:를|을|만|가|는|은)?\s*"
+    r"(?:(?:좀|정리|요약|분석|알려|보여|뭐야|뭐지|뭐가\s*있어|있어|해\s*(?:줘|주세요|봐)|줘|주세요)\s*)*[?.!]*\s*", re.I)
+
+
+def family_said(request: str, estate: List["infra.Infra"]) -> List["infra.Infra"]:
+    """The infrastructures of the kind the sentence says ("레거시 환경 주요 이슈" with two legacy vCenters), where family_pick
+    leaves a choice: the question then offers those and not the VCF the sentence ruled out (158, 12-28; the overview
+    already narrowed the same words). [] for every sentence that says anything more, and where an infrastructure is of
+    neither kind for certain."""
+    text = request or ""
+    if not _OF_THE_KIND.fullmatch(text) or any(one.platform == infra.UNSURE for one in estate):
+        return []
+    family = infra.VCF if infra._VCF.search(text) else infra.LEGACY
+    of = [one for one in estate if one.platform == family]
+    return of if 1 < len(of) < len(estate) else []
+
+
+async def ask_back(estate: List["infra.Infra"], limit: Optional[int] = None,
+                   lead: Optional[str] = None, note: Optional[str] = None,
+                   of: Optional[List["infra.Infra"]] = None) -> Dict[str, Any]:
     """The question, the registered infrastructures by name and kind, newest first as the infrastructure list has
-    them, and a chip per infrastructure that this summary answers. No alarm, alert or log is read for it."""
+    them, and a chip per infrastructure that this summary answers. No alarm, alert or log is read for it.
+    `lead`, `note`: the first line and the model's note in place of ASK_LEAD and ASK_NOTE, right after a summary the
+    user got -- "아직 아무것도 분석하지 않았습니다" was not true then (issuesfirst.ask_lead, #1146).
+    `of`: the ones to offer, when the sentence said a kind (family_said)."""
     def chip(one: "infra.Infra") -> str:
         found = named_pick(chip_for(one), "", estate)
         return chip_for(one) if found is not None and found[0] is one else ""
@@ -949,29 +1432,42 @@ async def ask_back(estate: List["infra.Infra"], limit: Optional[int] = None) -> 
     limit = limit or cap()
     # The same version read (one vcenter_server_info a vCenter) and order as the infrastructure list, for the kind
     # beside each name -- and nothing that reads as health: no 연결 column, no table (see QUESTION).
-    rows, asked = await infra.read_rows(estate)
+    offered = of or estate
+    rows, asked = await infra.read_rows(offered)
     rows = sorted(rows, key=lambda r: r.order)
     chips = [c for c in (chip(r.infra) for r in rows) if c][:infra.CHIPS]
-    names = (f"등록된 인프라 {len(rows)}개: " + ", ".join(f"{r.infra.shown}({r.kind})" if r.kind else r.infra.shown
+    counted = f"등록된 인프라 {len(estate)}개" + (f" 중 {offered[0].platform} 환경 {len(of)}개" if of else "")
+    names = (f"{counted}: " + ", ".join(f"{r.infra.shown}({r.kind})" if r.kind else r.infra.shown
                                                        for r in rows) + ".")
     calls, not_read = infra.read_summary(asked)
-    base = {"status": "ok", "ok": True, "note": ASK_NOTE,
+    base = {"status": "ok", "ok": True,
             "used": {"source": ASK_SOURCE, "view": "question", "infrastructures": len(estate),
                      "calls": calls, "read": not_read}}
+    more = len(chips) < len(offered)
 
-    def shaped(listed: bool, hinted: bool, n: int) -> Dict[str, Any]:
-        lines = [ASK_LEAD, names if listed else f"등록된 인프라 {len(estate)}개."] + ([ASK_HINT] if hinted else [])
-        return dict(base, reply="\n".join(lines), **({"next": chips[:n]} if n else {}))
-    more = len(chips) < len(estate)
-    # Past the cap the names go first (the chips name them), then the hint, then chips from the last -- chips are
-    # the way on, so every shape with them is tried before one with fewer (review R724r2-1: the chips went first and
-    # the hint was left pointing at none). No chip, no hint.
-    for n in range(len(chips), -1, -1):
-        for listed, hinted in ((True, more and n > 0), (False, more and n > 0)):
-            out = shaped(listed, hinted, n)
-            if wire_len(out) <= limit:
-                return out
-    return shaped(False, False, 0)
+    def ladder(first: str, said: str) -> Tuple[Tuple[int, bool, bool], Dict[str, Any]]:
+        """((chips kept, names listed, hint), the payload) of the fullest shape under the cap with this first line and note."""
+        def shaped(listed: bool, hinted: bool, n: int) -> Dict[str, Any]:
+            lines = [first, names if listed else f"{counted}."] + ([ASK_HINT] if hinted else [])
+            return dict(base, note=said, reply="\n".join(lines), **({"next": chips[:n]} if n else {}))
+        # Past the cap the names go first (the chips name them), then the hint, then chips from the last -- chips are
+        # the way on, so every shape with them is tried before one with fewer (review R724r2-1: the chips went first and
+        # the hint was left pointing at none). No chip, no hint.
+        for n in range(len(chips), -1, -1):
+            for listed, hinted in ((True, more and n > 0), (False, more and n > 0)):
+                out = shaped(listed, hinted, n)
+                if wire_len(out) <= limit:
+                    return (n, listed, hinted), out
+        return (0, False, False), shaped(False, False, 0)
+
+    kept, plain = ladder(ASK_LEAD, ASK_NOTE)
+    if not lead:
+        return plain
+    # The words about the summary before are one more rung, the first to go: they are longer than ASK_LEAD, and inside
+    # the same ladder they cost a chip or the names at a small cap (QA of #1193 F1: at 600 two chips became none). The
+    # question with fewer ways on is worse than the question with the old first line.
+    kept_said, said = ladder(lead, note or ASK_NOTE)
+    return said if kept_said == kept else plain
 
 
 async def run_one(one: "infra.Infra", call: Call, mounted: Dict[str, bool], request: str,
@@ -983,12 +1479,13 @@ async def run_one(one: "infra.Infra", call: Call, mounted: Dict[str, bool], requ
 
 
 def compose_vcenter_only(one: "infra.Infra", kind: str, reads: List[Tuple["infra.Site", Dict[str, Any]]], skipped: int,
-                         whose: str, vc_rows: int, terse: bool, lead: str = "") -> str:
+                         whose: str, vc_rows: int, terse: bool, lead: str = "", feature: str = "") -> str:
     """The reply for an infrastructure only its vCenter(s) can be asked about: what was read, what was not asked and
     why, then each vCenter's alarms. An alarm list that was not read is never "no alarms"."""
     name = one.shown
     read = [alarms for _site, alarms in reads if "rows" in alarms]
     count = sum(len(alarms["rows"]) for alarms in read)
+    bad = [c for alarms in read for c in (alarms.get("clusters") or {}).get("bad", [])]
     label = f"{name}{f' ({kind})' if kind else ''}"
     if not read:
         opening = (f"{label} 인프라의 주요 이슈를 읽지 못했습니다 — vCenter 트리거된 알람을 읽지 못함"
@@ -997,9 +1494,11 @@ def compose_vcenter_only(one: "infra.Infra", kind: str, reads: List[Tuple["infra
         missing = len(reads) - len(read) + skipped
         opening = (f"{label} 인프라의 주요 이슈 — vCenter 트리거된 알람 {count}개"
                 + (f"(vCenter {len(reads) + skipped}대 중 {missing}대는 읽지 못함)" if missing else "")
-                + "; 이 인프라에서 읽을 수 있는 것은 vCenter 알람뿐입니다.")
+                # Beside the count: "알람 0개" alone read as no issue while the vCenter shows its cluster red (158, 12-28).
+                + (f", 클러스터 상태 주의 {len(bad)}개: {clusters_said(bad, 1 if terse else 4)}" if bad else "")
+                + f"; 이 인프라에서 읽을 수 있는 것은 vCenter {'알람과 클러스터 상태' if bad else '알람'}뿐입니다.")
     of = f"({whose} 의 것)" if whose else ""
-    out = ([lead] if lead else []) + [opening,
+    out = ([lead] if lead else []) + [opening + (feature if read else ""),
            f"Operations 알림·로그 패턴은 묻지 않음({name} 은 vCenter 로만 연결)." if terse else
            f"Operations 진행 중 알림과 로그 패턴은 묻지 않았습니다 — 이 게이트웨이에 {name} 은 vCenter 로만 연결돼 있어 "
            f"Operations·Logs{of}의 답이 {name} 의 값인지 확인할 수 없습니다."]
@@ -1010,6 +1509,13 @@ def compose_vcenter_only(one: "infra.Infra", kind: str, reads: List[Tuple["infra
             out.append(f"- {why}." if why.startswith("vCenter") else f"- vCenter 가 {why}.")
         elif not alarms["rows"]:
             out.append("- 트리거된 알람 없음(vCenter 의 triggeredAlarmState).")
+            clusters = alarms.get("clusters") or {}
+            if clusters.get("bad"):
+                out.append(f"- 클러스터 상태(overallStatus) 주의 {len(clusters['bad'])}개." if terse else
+                           f"- 클러스터 상태(overallStatus) 주의: {clusters_said(clusters['bad'], 8)} — "
+                           "트리거된 알람 없이 vCenter 가 보고한 색이고, 이유는 읽지 않았습니다.")
+            elif "error" in clusters:
+                out.append("- 클러스터 상태는 읽지 못함(정상이라는 뜻이 아님).")
         else:
             out.append("- " + (_no_parens(alarms["head"]) if terse else alarms["head"]))
             for r in alarms["rows"][:vc_rows]:
@@ -1035,14 +1541,23 @@ async def read_vcenter_only(one: "infra.Infra", ask: "Asker"
             return site, {"error": infra.NO_ACCOUNT}
         got, why = await ask(f"vcenter_alarms:{site.host}", "vcenter_query",
                              {"request": f"{targets.chip_name(target)} {VC_ALARM_REQUEST}"})
-        return site, (read_vc_alarms(got) if not why else {"error": why})
+        alarms = read_vc_alarms(got) if not why else {"error": why}
+        if alarms.get("rows") == []:
+            # No triggered alarm is not "nothing wrong": a cluster can be red without one (ks-vcs8's dev-cl01, 158 12-28).
+            # One more read, only then, and the way the alarms are asked: that call's writes are kept apart from the list the
+            # user saw, so "나머지 보여줘" goes on with it. Asked of the copy itself (site.call) it lost the user's VM list.
+            # Only clusters: no vCenter answer gives a host's overallStatus.
+            got, why = await ask(f"vcenter_clusters:{site.host}", "vcenter_query",
+                                 {"request": f"{targets.chip_name(target)} {CLUSTER_REQUEST}"})
+            alarms["clusters"] = read_clusters(got) if not why else {"error": why}
+        return site, alarms
 
     sites = one.sites[:VC_ONLY_SITES]
     return list(await asyncio.gather(*(read(site) for site in sites))), len(one.sites) - len(sites)
 
 
 async def run_vcenter_only(one: "infra.Infra", estate: List["infra.Infra"], call: Call,
-                           limit: Optional[int] = None, lead_of=None) -> Dict[str, Any]:
+                           limit: Optional[int] = None, lead_of=None, request: str = "") -> Dict[str, Any]:
     """An infrastructure the mounted Operations and Logs are not said to collect -- a legacy vCenter, another VCF
     instance: its vCenters' triggered alarms and nothing else.
 
@@ -1056,12 +1571,15 @@ async def run_vcenter_only(one: "infra.Infra", estate: List["infra.Infra"], call
     by_host = {targets._host(t).strip().lower(): t for t in targets.configured() if not t.primary}
     reads, skipped = await read_vcenter_only(one, ask)
     lead, extra = _lead_and_used(lead_of(reads)) if lead_of is not None else ("", {})
+    feature = feature_not_applied(request)
     kind = infra.kind_label(one.sites[0].host) if len(one.sites) == 1 else ""
     whose = next((other.shown for other in estate if any(s.call is call for s in other.sites)), "")
     chips: List[str] = []
     target = by_host.get(one.sites[0].host.strip().lower()) if len(one.sites) == 1 else None
     if target is not None and one.sites[0].call is not None:
-        chips += targets.vcenter_chips(target)[2:3] + targets.vcenter_chips(target)[:1]
+        red = any((alarms.get("clusters") or {}).get("bad") for _site, alarms in reads)
+        chips += targets.vcenter_chips(target)[1:3] if red else (
+            targets.vcenter_chips(target)[2:3] + targets.vcenter_chips(target)[:1])
     chips += [infra.chip_for(one), BACK_CHIP]
     base = {"status": "ok", "ok": any("rows" in alarms for _site, alarms in reads),
             "note": ("Only this infrastructure's vCenter alarms were read; print `reply` as is. Operations and Logs "
@@ -1074,7 +1592,7 @@ async def run_vcenter_only(one: "infra.Infra", estate: List["infra.Infra"], call
     out = base
     for vc_rows, terse, keep in ((8, False, 4), (5, False, 4), (3, False, 4), (3, True, 4), (3, True, 2), (1, True, 2),
                                  (1, True, 0), (0, True, 0)):
-        out = dict(base, reply=compose_vcenter_only(one, kind, reads, skipped, whose, vc_rows, terse, lead),
+        out = dict(base, reply=compose_vcenter_only(one, kind, reads, skipped, whose, vc_rows, terse, lead, feature),
                    **({"next": chips[:keep]} if keep else {}))
         if wire_len(out) <= limit:
             break
@@ -1082,7 +1600,8 @@ async def run_vcenter_only(one: "infra.Infra", estate: List["infra.Infra"], call
 
 
 async def answer(call: Call, mounted: Dict[str, bool], request: str, name: str = "",
-                 limit: Optional[int] = None) -> Dict[str, Any]:
+                 limit: Optional[int] = None, ask_lead: Optional[str] = None,
+                 ask_note: Optional[str] = None) -> Dict[str, Any]:
     """run(), once it is known whose issues are asked for: with two or more infrastructures registered a sentence
     that chooses none gets the question (ask_back), one that names an infrastructure that one's answer.
 
@@ -1094,8 +1613,8 @@ async def answer(call: Call, mounted: Dict[str, bool], request: str, name: str =
         return await run(call, mounted, request, limit)
     found = named_pick(request, name, estate) or await family_pick(request, estate)
     if found is None:
-        return await ask_back(estate, limit)
+        return await ask_back(estate, limit, ask_lead, ask_note, family_said(request, estate))
     one, rest = found
     if any(site.call is call for site in one.sites):
         return await run_one(one, call, mounted, rest, limit)
-    return await run_vcenter_only(one, estate, call, limit)
+    return await run_vcenter_only(one, estate, call, limit, request=rest)

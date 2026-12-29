@@ -83,11 +83,11 @@ restore() {  # put the previous commit back and restart it
       || warn "git checkout $PREV_REF / reset to $PREV failed"
   fi
   reload_lib || warn "lib.sh of the previous version did not load"
-  if (pip_install); then
-    (fix_permissions) || warn "permissions of the previous version were not fixed"
-  else
-    warn "dependencies of the previous version did not install -- restarting anyway"
-  fi
+  (pip_install) || warn "dependencies of the previous version did not install -- restarting anyway"
+  # Also after a failed install: under umask 077 (a hardened SSH login, the lab probe) the checkouts above
+  # wrote every changed file for root only, and the service then died on "Permission denied" until someone
+  # logged in -- with a venv that still worked (158, 2026-12-29).
+  (fix_permissions) || warn "permissions of the previous version were not fixed"
   (sync_kb) || warn "documents of the previous version did not install"
   own_state
   systemctl restart "$SERVICE" && wait_healthy && say "previous version is serving again" \

@@ -179,7 +179,7 @@ class TestTheSupervisorWordBeforeTheVCenterWord(unittest.TestCase):
         svc = LogsService(cfg, PatternIndex.load([]), FakeClient(lines, alerts=[VC_ALERT], resources=res))
         out = run(svc.incident("vCenter Supervisor 활성화 실패 알림 원인"))
         first = out["reply"].split("\n\n")[0]
-        self.assertTrue(first.startswith("Supervisor 알림·노드가 없어"), first)
+        self.assertTrue(first.startswith("VCF Operations 에서 Supervisor 객체·알림·노드를 찾지 못해"), first)
         self.assertEqual(out["used"]["hosts"], ["ks-vcs9-mgmt"])
         self.assertIn("wcpsvc", out["reply"])
         self.assertNotIn("로그는 읽지 않음", out["reply"])

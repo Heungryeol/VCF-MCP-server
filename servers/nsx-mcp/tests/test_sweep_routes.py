@@ -246,7 +246,7 @@ class TestLbConfig(unittest.TestCase):
             demo_dryrun.LB_VSERVERS[:], demo_dryrun.LB_POOLS[:] = saved
         data = first["data"]
         self.assertEqual(data["columns"], ["pool", "member", "used_by"])
-        self.assertEqual(data["_dropped"], "member_admin(설정)")
+        self.assertNotIn("_dropped", data)                    # for the packing only: it was shown under the table (158, 12-28)
         self.assertTrue(data["_note"].endswith("of 200 rows; paste `table` as-is."), data["_note"])
         self.assertIn("나머지 보여줘", first["next"])
         for line in data["table"].splitlines()[2:]:
@@ -400,6 +400,185 @@ class TestLbConfig(unittest.TestCase):
         finally:
             demo_dryrun.FakeNsx.send = real
         self.assertEqual(out.get("error"), "nsx_request_failed", out)
+
+
+class TestLbSessionTable(unittest.TestCase):
+    """The LB session table by backend server (admin's UX): "LB 세션테이블 보여줘" answers the table and its last line
+    teaches "ip가 <IP>인 LB 서버 세션테이블 보여줘" / "<VM> LB 서버 세션테이블 보여줘"."""
+
+    def setUp(self):
+        self.svc = demo_dryrun.build(2800)
+
+    def test_the_session_sentences_reach_the_lb_route(self):
+        for q in ("LB 세션테이블 보여줘", "NSX LB 세션 테이블 보여줘", "로드밸런서 세션 테이블 정리해서 출력해줘",
+                  "ip가 10.1.0.11인 LB 서버 세션테이블 보여줘", "web-01 VM LB 서버 세션테이블 보여줘",
+                  "lb-prod LB 세션테이블"):
+            with self.subTest(q=q):
+                self.assertEqual(getattr(match_route(q), "key", None), "lb_config", q)
+
+    def test_plain_question_gives_the_table_and_the_guide_line(self):
+        out = ask(self.svc, "LB 세션테이블 보여줘")
+        self.assertEqual(out["used"]["query"], "lb_config")
+        cols = out["data"]["columns"]
+        self.assertEqual(cols, ["virtual_server", "pool", "lb_service", "member", "member_name", "sessions(현재)",
+                                "max_sessions", "total_sessions", "session_rate"])
+        table = out["data"]["table"]
+        self.assertIn("| vs-web | pool-web | lb-prod | 10.1.0.11:443 | web-01 | 11 | 30 | 620 | 2.5 |", table)
+        self.assertIn("| vs-web | pool-web | lb-prod | 10.1.0.12:443 | web-02 | 4 | 12 | 290 |  |", table)    # no rate: blank
+        self.assertIn("서버(풀 멤버) 2개", out["headline"])
+        self.assertIn("현재 세션 합 15", out["headline"])
+        self.assertIn("vs-web 15", out["headline"])
+        self.assertIn("접속 한 건씩의 목록은 NSX API 에 없어", out["headline"])
+        # The last line: a real IP and a real name of this table.
+        self.assertEqual(out["guide"], '서버별 세션테이블이 필요하면 "ip가 10.1.0.11인 LB 서버 세션테이블 보여줘" 또는 '
+                                       '"web-01 LB 서버 세션테이블 보여줘" 라고 물어보세요.')
+        self.assertEqual(out["next"], ["ip가 10.1.0.11인 LB 서버 세션테이블 보여줘", "web-01 LB 서버 세션테이블 보여줘"])
+        self.assertIn("`guide`", out["note"])
+
+    def test_other_sessions_and_neighbours_are_not_the_lb_table(self):
+        # QA #883 P2: the bare "세션테이블" is IPsec's, BFD's, NAT's or SSH's too; persistence is a profile; how-tos are docs.
+        for q in ("IPsec VPN 세션 테이블 보여줘", "VPN 세션표 보여줘", "IPsec 세션 테이블", "BFD 세션테이블", "BFD 세션 표",
+                  "NAT 세션테이블 보여줘", "SSH 세션테이블", "Edge 세션테이블 보여줘", "VM 세션 테이블 보여줘",
+                  "NSX 세션테이블 보여줘", "세션 테이블 보여줘",
+                  "LB 세션 유지(persistence) 설정 보여줘", "LB 세션 persistence 프로파일 보여줘", "LB 세션 유지 설정",
+                  "LB 세션테이블은 어떻게 보나요", "LB 세션테이블 확인하는 법", "Edge CLI 로 LB 세션 테이블 보는 법"):
+            with self.subTest(q=q):
+                self.assertNotEqual(getattr(match_route(q), "key", None), "lb_config", q)
+        # "어떻게 보여?" is a state question in speech, not a how-to: it stays main's lb_config (QA #883 round 2).
+        for q in ("LB 풀 멤버 상태 어떻게 보여?", "로드밸런서 상태 어떻게 보여요", "로드밸런서 상태 어떻게 보이나요",
+                  "LB 풀 어떻게 보여", "LB 상태 어떻게 돼?"):
+            with self.subTest(q=q):
+                self.assertEqual(getattr(match_route(q), "key", None), "lb_config", q)
+
+    def test_a_pool_whose_id_is_not_its_name_still_meets_its_virtual_server(self):
+        # QA #883 P1: statistics name the pool by id (its path), the rows by display_name; a renamed pool differs.
+        saved = demo_dryrun.LB_POOLS[0]["display_name"]
+        try:
+            demo_dryrun.LB_POOLS[0]["display_name"] = "Web Pool (prod)"
+            svc = demo_dryrun.build(2800)
+            out = ask(svc, "LB 세션테이블 보여줘")
+            status = ask(svc, "LB 풀 멤버 상태 보여줘")
+        finally:
+            demo_dryrun.LB_POOLS[0]["display_name"] = saved
+        self.assertIn("| vs-web | Web Pool (prod) | lb-prod | 10.1.0.11:443 | web-01 | 11 |", out["data"]["table"])
+        self.assertNotIn("(안 쓰임)", out["data"]["table"])
+        self.assertIn("web-01 LB 서버 세션테이블 보여줘", out["next"])
+        # The member table's runtime state had the same id/name mismatch (on main): the state is read, not blank.
+        row = next(l for l in status["data"]["table"].splitlines() if "10.1.0.11:443" in l)
+        self.assertIn("Web Pool (prod)", row)
+        self.assertRegex(row, r"\| (UP|DOWN)")
+
+    def test_no_session_number_is_no_sum_of_zero(self):
+        # QA #883 P2: blank cells and "현재 세션 합 0" together contradicted each other.
+        members = demo_dryrun.LB_SERVICE_STATS["lb-prod"]["results"][0]["pools"][0]["members"]
+        saved = [dict(m["statistics"]) for m in members]
+        try:
+            for m in members:
+                m["statistics"].pop("current_sessions", None)
+            out = ask(demo_dryrun.build(2800), "LB 세션테이블 보여줘")
+        finally:
+            for m, st in zip(members, saved):
+                m["statistics"].clear()
+                m["statistics"].update(st)
+        self.assertNotIn("현재 세션 합", out["headline"])
+        self.assertIn("현재 세션 수를 NSX 가 주지 않음", out["headline"])
+
+    def test_a_named_server_that_is_not_in_the_table_is_said(self):
+        # QA #883 P2: "db-07" was dropped and the whole table answered as if db-07 were in it.
+        for q in ("db-07 LB 서버 세션테이블 보여줘", "web-09 LB 서버 세션테이블 보여줘"):
+            with self.subTest(q=q):
+                out = ask(self.svc, q)
+                self.assertIn("찾지 못했습니다", out["headline"])
+                self.assertNotIn("table", json.dumps(out.get("data") or {}))
+
+    def test_an_ip_is_read_whole_and_a_full_stop_may_follow(self):
+        # 10.1.0.1 is not 10.1.0.11's prefix (the IPv4 boundary).
+        self.assertIn("IP 10.1.0.1 를 멤버로 가진 LB 풀이 없습니다", ask(self.svc, "ip가 10.1.0.1인 LB 서버 세션테이블 보여줘")["headline"])
+        self.assertIn("ip 10.1.0.11", ask(self.svc, "LB 세션테이블, 서버 10.1.0.11. 보여줘")["headline"])
+
+    def test_the_guide_is_for_one_answer_only(self):
+        ask(self.svc, "LB 세션테이블 보여줘")
+        self.assertNotIn("guide", ask(self.svc, "LB 구성 보여줘"))
+
+    def test_an_ip_picks_one_server(self):
+        out = ask(self.svc, "ip가 10.1.0.12인 LB 서버 세션테이블 보여줘")
+        self.assertIn("| 10.1.0.12:443 |", out["data"]["table"])
+        self.assertNotIn("10.1.0.11", out["data"]["table"])
+        self.assertIn("(전체 2개 중)", out["headline"])
+        self.assertEqual(out["guide"], '전체 표는 "LB 세션테이블 보여줘" 라고 물어보세요.')
+
+    def test_an_ip_that_is_no_member_is_said(self):
+        out = ask(self.svc, "ip가 10.1.0.99인 LB 서버 세션테이블 보여줘")
+        self.assertIn("10.1.0.99 를 멤버로 가진 LB 풀이 없습니다", out["headline"])
+        self.assertIn("10.1.0.11:443 (web-01)", out["candidates"])
+        self.assertNotIn("table", json.dumps(out.get("data") or {}))
+
+    def test_a_vm_name_picks_its_server_by_the_members_own_name(self):
+        out = ask(self.svc, "web-01 VM LB 서버 세션테이블 보여줘")
+        self.assertIn("| 10.1.0.11:443 |", out["data"]["table"])
+        self.assertNotIn("10.1.0.12", out["data"]["table"])
+        self.assertIn("VM web-01", out["headline"])
+
+    def test_a_vm_name_that_is_not_a_member_name_goes_through_the_vm_ips(self):
+        # pool-web's members are named web-01/web-02 in the pool; rename the first so only NSX's VM IP can find it.
+        saved = demo_dryrun.LB_POOLS[0]["members"][0]["display_name"]
+        try:
+            demo_dryrun.LB_POOLS[0]["members"][0]["display_name"] = "member-a"
+            out = ask(demo_dryrun.build(2800), "web-01 VM LB 서버 세션테이블 보여줘")
+        finally:
+            demo_dryrun.LB_POOLS[0]["members"][0]["display_name"] = saved
+        self.assertIn("| 10.1.0.11:443 |", out["data"]["table"])
+        self.assertNotIn("10.1.0.12", out["data"]["table"])
+        self.assertIn("VM web-01", out["headline"])
+
+    def test_a_vm_nsx_has_no_ip_for_is_not_guessed(self):
+        out = ask(self.svc, "web-03 VM LB 서버 세션테이블 보여줘")
+        self.assertIn("IP 를 NSX 가 알지 못해", out["headline"])
+        self.assertIn("ip가 <IP>인 LB 서버 세션테이블 보여줘", out["headline"])
+
+    def test_a_vm_that_is_in_no_pool_is_said(self):
+        out = ask(self.svc, "app-01 VM LB 서버 세션테이블 보여줘")
+        self.assertIn("어느 LB 풀의 멤버도 아닙니다", out["headline"])
+        self.assertIn("10.9.9.9", out["headline"])
+
+    def test_an_lb_service_a_virtual_server_or_a_pool_name_narrows_the_table(self):
+        for q, label in (("lb-prod LB 세션테이블", "'lb-prod'"), ("vs-web LB 세션테이블 보여줘", "'vs-web'"),
+                         ("pool-web LB 세션 테이블", "'pool-web'")):
+            with self.subTest(q=q):
+                out = ask(self.svc, q)
+                self.assertIn(label, out["headline"])
+                self.assertIn("| 10.1.0.11:443 |", out["data"]["table"])
+        # A virtual server that has no member of its own: its pool has none to count.
+        self.assertNotIn("vs-api", ask(self.svc, "vs-web LB 세션테이블")["data"]["table"])
+
+    def test_a_statistics_read_that_is_refused_is_said_and_no_number_is_made_up(self):
+        real, send = refusing(("/statistics",))
+        demo_dryrun.FakeNsx.send = send
+        try:
+            out = ask(demo_dryrun.build(2800), "LB 세션테이블 보여줘")
+        finally:
+            demo_dryrun.FakeNsx.send = real
+        self.assertIn("lb-prod 의 통계(statistics)를 읽지 못했습니다", out["headline"])
+        self.assertNotIn("| 10.1.0.11", json.dumps(out, ensure_ascii=False))
+
+    def test_a_counter_the_api_did_not_give_stays_blank(self):
+        member = demo_dryrun.LB_SERVICE_STATS["lb-prod"]["results"][0]["pools"][0]["members"][1]
+        saved = dict(member["statistics"])
+        try:
+            member["statistics"].pop("max_sessions")
+            out = ask(demo_dryrun.build(2800), "ip가 10.1.0.12인 LB 서버 세션테이블 보여줘")
+        finally:
+            member["statistics"].update(saved)
+        self.assertIn("| 4 |  | 290 |", out["data"]["table"])
+
+    def test_the_answer_fits_the_cap(self):
+        for q in ("LB 세션테이블 보여줘", "ip가 10.1.0.11인 LB 서버 세션테이블 보여줘"):
+            out = asyncio.run(demo_dryrun.build(2800).query(request=q, limit=15))
+            self.assertLessEqual(wire_len(slim_result(out)), 2800, q)
+
+    def test_the_member_table_and_the_config_are_as_before(self):
+        self.assertEqual(ask(self.svc, "LB 풀 멤버 보여줘")["data"]["columns"], ["pool", "member", "member_admin(설정)", "used_by"])
+        self.assertNotIn("sessions(현재)", ask(self.svc, "LB 구성 보여줘")["data"]["columns"])
 
 
 class TestNodePasswordPolicy(unittest.TestCase):

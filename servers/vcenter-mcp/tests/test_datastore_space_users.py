@@ -304,9 +304,9 @@ class PressTheVmChips(unittest.TestCase):
             with self.subTest(sentence=sentence):
                 self.assertEqual(name_in_sentence(sentence), named)
 
-    def test_without_the_vm_word_the_old_chip_was_a_host_question(self):
-        # The failure the VM word fixes, kept so a change to the host route shows here.
-        self.assertIn("호스트가 없습니다", self.ask(f"{self.HOLO} 상세 사양").get("headline", ""))
+    def test_without_the_vm_word_it_is_the_vm_too(self):
+        # It was "호스트가 없습니다" until 12-28, the failure the chip's VM word was for: the inventory has the VM and no host of the name.
+        self.assertTrue(self.ask(f"{self.HOLO} 상세 사양").get("headline", "").startswith(f"{self.HOLO}: "))
 
 
 if __name__ == "__main__":

@@ -440,6 +440,44 @@ def term_coverage(op, query: str) -> float:
     return covered / len(terms)
 
 
+# The words an operation says of any reading ("Get the current status of ..."): what the question's verb becomes, and no subject.
+_ASKING = {"get", "show", "view", "check", "verify", "find", "current", "enumerate"}
+
+
+def only_its_state_matched(op, query: str) -> bool:
+    """Whether a "…/status" operation was found by that word alone.
+
+    "가장 먼저 확인이 필요한 객체" has "확인" (get status) and nothing else the catalogue knows, and
+    /vcenter/deployment/size/status answered it; the model then told the user the deployment size had failed and made
+    that the cause of a RED vSAN (#1144, #1146). A word of the query found in the rest of the path or in what the operation says of itself
+    is a subject and keeps the operation.
+
+    Args:
+        op: The operation the search ranked first.
+        query: The sentence.
+    """
+    generic = {singular(w) for w in _GENERIC}              # singular() makes "statu" of "status", on both sides
+    if singular(op.leaf or "") not in generic:
+        return False
+    known = {singular(t) for t in list(tokenize(query)) + list(expand_korean(query, api=True))}
+    known |= {singular(a) for t in list(known) for a in SYNONYMS.get(t, ())}
+    known -= {singular(w) for w in LIST_INTENT} | _COVERAGE_STOP | _ASKING | generic | {"api", "vcenter", "vsphere"}
+    own = {singular(t) for seg in op.segments for t in tokenize(seg)} | {singular(t) for t in tokenize(f"{op.summary} {op.description}")}
+    return not known & own
+
+
+# The two tables of how large a vCenter or a Supervisor may be deployed. "용량" and "정보" alone are "size" and "info" to the search.
+_SIZING_TABLES = ("/vcenter/deployment/size", "/namespace-management/cluster-size-info")
+_OF_SIZING = re.compile(r"배포|설치|deploy|install|appliance|어플라이언스|vcsa|vcenter|supervisor|슈퍼바이저|네임\s*스페이스|namespace|control\s*plane|컨트롤\s*플레인|제어\s*(?:영역|평면)"
+                        r"|sizing|size\s*info|크기\s*(?:옵션|종류|표|정보)|(?<![a-z])tiny(?![a-z])", re.I)
+
+
+def a_sizing_table_unasked(op, query: str) -> bool:
+    """Whether the search found one of the sizing tables for a sentence with no word of a deployment: "vsan01 용량" and "bvxmcp 정보" with the
+    name in no field were answered with the sizes of a vCenter and of a Supervisor (159, 12-29)."""
+    return op.full_path.rstrip("/").endswith(_SIZING_TABLES) and not _OF_SIZING.search(query or "")
+
+
 def _canonical_op_id(method: str, path: str) -> str:
     """Build the index's own identifier for one operation.
 

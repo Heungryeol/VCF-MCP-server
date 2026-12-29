@@ -332,6 +332,7 @@ class TestBesideTheTable(unittest.TestCase):
         self.assertEqual(charts.base_question("sc-nfs01-ds 사용 공간을 원형 그래프로 보여줘", THREE),
                          ("vcenter_query", "sc-nfs01-ds 사용률이 높은 이유"))
 
+    @pinned          # The caps below were measured inside 2026: from 2027 the title says both years, ten characters more.
     def test_the_table_has_exactly_as_many_rows_as_the_gantt_has_bars(self):
         # dev-A (11-05): 상한 안에 간트와 표가 함께 들어가야 하므로 줄 수(rows_n)가 양쪽을 **같이**
         # 자른다 -- 같은 정렬, 같은 [:rows_n]. 따로 자르면 제목의 n/m건과 표가 다른 알림을 말한다.
@@ -344,6 +345,7 @@ class TestBesideTheTable(unittest.TestCase):
         self.assertEqual((bars, rows), (3, 3), reply)
         self.assertIn("알림 3/10건", reply)                          # 제목도 같은 수를 말한다
 
+    @pinned
     def test_a_tight_cap_drops_the_table_before_the_gantt(self):
         # 표까지는 안 들어가는 상한(실측 1,700~2,000): 차트가 질문받은 것이므로 표를 먼저 버린다.
         # 이 구간의 답은 표를 넣기 전(11-04~05)의 답과 글자까지 같아야 한다 -- 바닥이 밀리면 안 된다.
@@ -471,6 +473,96 @@ class TestBesideTheTable(unittest.TestCase):
                 finally:
                     pass
         importlib.reload(charts)
+
+    def test_days_with_their_hours_are_handed_over_whole(self):
+        """The default week was drawn for "월요일 9시부터 수요일 18시까지", and the hour around 22시 for "어제 22시부터 오늘 6시까지" (2026-12-24)."""
+        from brcm_mcp import issues
+        for said in ("월요일 9시부터 수요일 18시까지", "이번 주 월요일 9시부터 금요일 18시까지", "지난주 금요일 18시부터 월요일 9시까지", "어제 22시부터 오늘 6시까지",
+                     "12/20 9시~12/22 18시", "월요일부터 수요일까지", "금요일 저녁부터 월요일 아침까지", "월요일부터 수요일까지 매일 9시~18시",
+                     "월요일 9시부터 18시까지", "12월 21일 9시부터 18시까지", "월 9시부터 수 18시까지", "지난주 금요일 18시부터", "어제 저녁 7시부터 10시까지", "어제 9시부터 18시까지",
+                     "어제 9시부터 지금까지", "어제 9시부터 오늘까지", "그제 9시부터 어제까지", "오늘 9시부터 지금까지", "어제 9시부터", "작년 12월 20일 9시부터 18시까지", "Monday 9am to Wednesday 6pm", "12월 20일부터 22일까지", "3일 전부터 어제까지"):
+            for asked in ("로그 패턴 차트 그려줘", "주요 이슈 정리해줘"):
+                with self.subTest(said, asked=asked):
+                    self.assertEqual(issues.period_of(f"{said} {asked}"), said)
+        # Sunday: a day of this week that is over is no due date (weekuntil), so "금요일까지" failed on every Saturday.
+        for asked, period in (("어제 로그 차트", "어제"), ("지난 7일 로그 차트", "지난 7일"), ("지난 3일 로그 차트", "지난 3일"), ("VLAN 10-20 ~ 10-22 로그 차트", issues.DEFAULT_PERIOD), ("이번 주 일요일까지 보고할 어제 로그 차트", "어제"), ("어젯밤 2시~3시 사이 이슈", "어젯밤 2시~3시 사이"), ("esx01에서 esx02로 로그 차트", issues.DEFAULT_PERIOD)):
+            self.assertEqual(issues.period_of(asked), period)
+
+    def test_hours_with_no_day_are_handed_over_too(self):
+        """"9시부터 18시까지 주요 이슈" was the default week with no word of the hours (2026-12-25). Which day's they were is on the first line."""
+        from brcm_mcp import issues
+        for said in ("9시부터 18시까지", "22시부터 6시까지", "9~18시", "오전 9시부터 오후 6시까지", "매일 9시부터 18시까지", "11월 9시부터 18시까지", "평일 9시~18시", "지난 분기 9시부터 18시까지", "내일 9시부터 18시까지",
+                     "9시부터 18시까지 빼고", "9시부터 12시까지와 14시부터 18시까지", "지난달 9시부터 18시까지", "지난주 9시부터 18시까지"):
+            for asked in ("로그 패턴 차트 그려줘", "주요 이슈 정리해줘"):
+                with self.subTest(said, asked=asked):
+                    self.assertEqual(issues.period_of(f"{said} {asked}"), said)
+        self.assertEqual(issues.period_of("어제 주요 이슈 9시부터 18시까지"), "어제 9시부터 18시까지")
+        for asked in ("주요 이슈 정리해줘", "포트 9-18 주요 이슈", "esx08-10 주요 이슈", "10.0.0.1:22 주요 이슈"):
+            self.assertEqual(issues.period_of(asked), issues.DEFAULT_PERIOD, asked)
+        logs = {"window": "12-23 09:00 ~ 12-23 18:00", "how": "그 시간대"}
+        self.assertEqual(issues.period_read("9시부터 18시까지", logs), "12-23 09:00 ~ 12-23 18:00")
+        self.assertEqual(issues.period_read("어제 9시부터 18시까지", logs), "어제 9시부터 18시까지")
+
+    def test_a_night_that_began_this_evening_points_to_the_one_before(self):
+        """At 18:17 "18시부터 9시까지 주요 이슈" was of seventeen minutes (159, 2026-12-25)."""
+        from brcm_mcp import issues
+        cut = "그 시간대; 끝은 아직 오지 않아 지금까지만 읽음"
+        logs = {"window": "12-25 18:00 ~ 12-25 18:17", "how": cut}
+        line = issues.night_begun("18시부터 9시까지", logs)
+        self.assertIn("'어제 18시부터 9시까지 주요 이슈 정리해줘'", line)
+        self.assertIn(line, issues.compose("18시부터 9시까지 주요 이슈", "12-25 18:00 ~ 12-25 18:17", {}, {}, {}, dict(logs, night_begun=line), {}, {}, []))
+        for said, window, how in (("18시부터 9시까지", "12-24 18:00 ~ 12-25 00:15", cut), ("18시부터 9시까지", "12-24 18:00 ~ 12-25 09:00", "그 시간대"),
+                                  ("오늘 18시부터 9시까지", "12-25 18:00 ~ 12-25 18:17", cut), ("9시부터 18시까지", "12-25 09:00 ~ 12-25 14:20", cut), ("어제", "12-24 00:00 ~ 12-25 00:00", "어제 하루")):
+            self.assertEqual(issues.night_begun(said, {"window": window, "how": how}), "", (said, window))
+
+    def test_the_window_read_is_the_one_shown(self):
+        """The last 24 hours of logs were headed "12/20~12/22" (QA of 1224b, P2-3)."""
+        from brcm_mcp import issues
+        for how, shown in (("기본 24시간(default)", "12-23 13:00 ~ 12-24 13:00"), ("지난 7일; '12/20~12/22' 의 끝은 읽지 못함", "12-23 13:00 ~ 12-24 13:00"), ("그 기간", "12/20~12/22")):
+            logs = issues.read_logs_fleet({"ok": True, "reply": f"로그(Logs) 전체 호스트(all hosts) 12-23 13:00 ~ 12-24 13:00 KST ({how}): 전체 7줄 중 오류 후보 6줄, 알려진 패턴 4종."})
+            with self.subTest(how):
+                self.assertEqual(issues.period_read("12/20~12/22", logs), shown)
+
+    def test_the_ask_back_of_logs_is_no_finding_of_a_cause(self):
+        """In the merged cause answer nothing searched was "로그에 알려진 오류 패턴 없음" (2026-12-25)."""
+        from brcm_mcp import incident
+        said = "로그(Logs) '매일 9시부터 18시까지': 날마다의 시각으로 거르는 조회는 지원하지 않음(hours of each day). 하루씩 '이번 주 월요일 9시부터 18시까지'처럼 다시 물어보세요."
+        logs = incident.read_logs({"ok": True, "reply": said, "used": {"query": "period not read"}})
+        self.assertEqual(list(logs), ["error"])
+        self.assertTrue(logs["error"].startswith("'매일 9시부터 18시까지': 날마다의 시각으로"))
+        # Nor is it set beside the alert as "오류 패턴 없음".
+        _seen, cause, missing = incident.verdict("esx08", False, {}, {}, {"rows": [{"alert": "Host has lost redundant uplinks", "severity": "IMMEDIATE"}]}, logs, None)
+        self.assertEqual(cause[0], "Operations 의 가장 심한 알림 'Host has lost redundant uplinks' 부터 볼 것(로그는 읽지 못함).")
+        self.assertEqual(len(missing), 1)
+        self.assertNotIn("오류 패턴 없음", " ".join(cause))
+        # Nor are logs that never came: "받은 로그 0줄" was concluded as "로그에 알려진 오류 패턴 없음" (#1195).
+        none = {"coverage": "로그(Logs) esx08 12-24 00:00 ~ 12-25 00:00 KST (어제 하루): 전체 0줄 중 오류 후보 0줄 (받은 로그 0줄 = 판단할 로그 없음, no logs received), 알려진 패턴 0종.", "patterns": []}
+        alerts = {"rows": [{"alert": "Host has lost redundant uplinks", "severity": "IMMEDIATE"}]}
+        seen, cause, missing = incident.verdict("esx08", False, {}, {}, alerts, none, None)
+        self.assertNotIn("오류 패턴 없음", " ".join(seen + cause))
+        self.assertIn("받은 로그 0줄", missing[0])
+        self.assertEqual(cause[0], "Operations 의 가장 심한 알림 'Host has lost redundant uplinks' 부터 볼 것(받은 로그 0줄).")
+        reply = incident.compose("esx08", "esx08 장애 원인", {"logs": object()}, False, {}, {}, alerts, none, None)
+        self.assertIn("받은 로그가 없어 오류 패턴을 판단하지 못함", reply)
+        self.assertNotIn("오류 패턴 없음", reply)
+        some = dict(none, coverage=none["coverage"].replace("전체 0줄", "전체 9줄").replace(" (받은 로그 0줄 = 판단할 로그 없음, no logs received)", ""))
+        self.assertIn("로그에 알려진 오류 패턴 없음", incident.verdict("esx08", False, {}, {}, alerts, some, None)[0])
+        self.assertIn("  - 알려진 오류 패턴 없음.", incident.compose("esx08", "esx08 장애 원인", {"logs": object()}, False, {}, {}, alerts, some, None))
+
+    def test_the_ask_back_of_logs_is_no_count(self):
+        """Its line is said once, and the first line does not say that the logs were read."""
+        from brcm_mcp import issues
+        said = "로그(Logs) '지난 7일 9시부터 18시까지': 날마다의 시각으로 거르는 조회는 지원하지 않음(hours of each day). 하루씩 '이번 주 월요일 9시부터 18시까지'처럼 다시 물어보세요."
+        logs = issues.read_logs_fleet({"ok": True, "reply": said, "used": {"query": "period not read"}})
+        self.assertNotIn("patterns", logs)
+        mounted = {"ops": True, "logs": True, "vcenter": True}
+        text = issues.compose("", "지난 7일 9시부터 18시까지", mounted, {"error": "x"}, {}, logs, {}, {"error": "x"}, [])
+        first = text.split("\n")[0]
+        self.assertNotIn("18시까지 로그 +", first)
+        self.assertIn("로그(Logs)는 말한 기간을 읽지 못해 빠졌습니다", first)
+        self.assertIn("- Logs 가 '지난 7일 9시부터 18시까지': 날마다의", text)
+        self.assertNotIn("Logs 가 로그(Logs)", text)
+        self.assertNotIn("물어보세요..", text)
 
     def test_the_chart_answers_tell_the_model_to_call_again_for_the_next_chart(self):
         self.assertIn("NEW tool call", charts.NOTE)
@@ -1371,7 +1463,7 @@ class TestDrawnAlone(unittest.TestCase):
         self.assertEqual(out["used"]["from"], "logs_query")
         reply = out["reply"]
         # esx11's two patterns under one section, the earliest host first; the lab's log times follow the clock.
-        self.assertRegex(reply, r"  section esx11\n  vCenter 와 연결 끊김\(Not Responding\) :crit, 2026-\d\d-\d\d \d\d:\d\d, 2026-\d\d-\d\d \d\d:\d\d\n"
+        self.assertRegex(reply, r"  section esx11\n  vCenter 와 연결 끊김\(Not Responding\) :crit, \d{4}-\d\d-\d\d \d\d:\d\d, \d{4}-\d\d-\d\d \d\d:\d\d\n"
                                 r"  원격 syslog 전송 끊김\(Logs 로 못 보냄\) :crit, [^\n]+\n  section esx08\n")
         self.assertEqual(reply.count("section esx08"), 1)
         self.assertLess(reply.index("section esx11"), reply.index("section ks-gpu-vm01"))
@@ -1526,7 +1618,9 @@ class TestTheMerges(unittest.TestCase):
         self.assertEqual(out["reply"].count("```mermaid"), 3)
         self.assertIn("title 『 진행 중 알림 10건 심각도 』", out["reply"])
         # the logs' own first and last times (they follow the real clock here, so the shape is asserted, not the digits)
-        self.assertRegex(out["reply"], r"title 『 지난 7일 로그 패턴 6/6종 -- \d\d-\d\d \d\d:\d\d ~ \d\d-\d\d \d\d:\d\d 』")
+        # The lab's log lines are hours before the real clock: on January 1st they lie in two years and the title says both.
+        day = r"\d\d-\d\d \d\d:\d\d"
+        self.assertRegex(out["reply"], rf"title 『 지난 7일 로그 패턴 6/6종 -- (?:{day} ~ {day}|\d{{4}}-{day} ~ \d{{4}}-{day}) 』")
         self.assertNotIn("간트 차트로 그려줘", " ".join(out["next"]))
         self.assertLessEqual(charts.wire_len(out), 6000)
 

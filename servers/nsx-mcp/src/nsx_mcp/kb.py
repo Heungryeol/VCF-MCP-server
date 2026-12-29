@@ -43,6 +43,11 @@ from . import suggest
 
 log = logging.getLogger("nsx_mcp.kb")
 
+# Room a document answer leaves free for the gateway's short next-turn sentence: the wire length of
+# handover.NEXT_TURN_SHORT with its leading space (#1040 QA P2, admin 12-12 "41자 남겨"). tools._kb_budget takes it off
+# the cap; the 16K "rich" shape (link, summary) is still judged by the cap before it (#1048 QA P2-1).
+DOC_NEXT_TURN_ROOM = 41
+
 
 # A run of blanks longer than BLANK_RUN is cut to BLANK_RUN at the door (#627): no sentence needs more, and the
 # sentence patterns of this module and tools.py read "\s*(…)?\s*" -- each such pair costs the square of a long run
@@ -50,6 +55,20 @@ log = logging.getLogger("nsx_mcp.kb")
 BLANK_RUN = 32
 _LONG_BLANKS = re.compile(r"\s{%d,}" % (BLANK_RUN + 1))
 
+
+
+def _scaled_chars(value: int) -> int:
+    """A character cap times BRCM_MAX_MODEL_LEN / BRCM_BASE_MODEL_LEN (#990) -- the same rule as config._scaled
+    (a copy: this module is also loaded on its own by the Ops server's VKS documents). Unset: the value as is."""
+    try:
+        top = int(os.getenv("BRCM_MAX_MODEL_LEN", "") or 0)
+        base = int(os.getenv("BRCM_BASE_MODEL_LEN", "") or 16384)
+    except ValueError:
+        return value
+    if value <= 0 or top <= 0 or base <= 0 or top == base:
+        return value
+    f = min(8.0, max(1.0, top / base))
+    return int(round(value * f))
 
 def fold_blank_runs(text: str) -> str:
     """The sentence with every run of more than BLANK_RUN blanks cut to its first BLANK_RUN (#627)."""
@@ -463,6 +482,16 @@ KB_TERMS = {
     # The vSphere pages that change it are titled with jumbo frames, not MTU (#415: "MTU 값 변경 절차" kept opening the NSX
     # guidance page because only that title said "Maximum Transmission Unit"). 점보 alone had no English side at all.
     "점보 프레임": "jumbo frames", "점보프레임": "jumbo frames",
+    # The vSphere 9.0 Availability and Resource Management pages' own names for these settings. Without them "DRS 자동화 수준
+    # 설정 방법" had only "drs" and "configure" to search with. Whole names, not the single words: "하트비트" alone is also a
+    # BFD and an NSX Edge matter, "우선순위" a firewall rule's.
+    "자동화 수준": "automation level", "자동화수준": "automation level",
+    "하트비트 데이터스토어": "heartbeat datastores", "하트비트데이터스토어": "heartbeat datastores",
+    "재시작 우선순위": "restart priority", "재시작 우선 순위": "restart priority",
+    "격리 응답": "isolation response", "마이그레이션 임계값": "migration threshold",
+    "메모리 티어링": "memory tiering", "메모리 계층화": "memory tiering",
+    "반선호도 규칙": "anti affinity rule",
+    "fault tolerance 요구 사항": "requirements", "fault tolerance 켜": "turn on",
     # #520: "알림 정의 best practice" searched "알림" as notification and nothing as definition, and its first hit was a
     # vCenter snapshot "best practice" KB; the page is "Alert Definition Best Practices" (p.4639). The subject is said in
     # the docs' own words. "모범 사례" itself is not mapped: as "best practices" it outranked the subject ("vSAN 암호화
@@ -687,6 +716,16 @@ KB_TERMS = {
     # sentence with "vds", measured: "VDS 생성 방법" left KB 312645 (Create New NVDS/VDS) for p.2687 Create a New Workload
     # Domain, and the MTU / rollback / status sentences moved to pages no nearer.
     "vds 업그레이드": "distributed switch", "vds 버전": "distributed switch",
+    # (#1170 Q-5) The index does not stem and the article says "flaps" (KB 322408 "... troubleshooting BGP session flaps ..."):
+    # "BGP 세션이 계속 flap 해" opened p.3098, what a changed ASN does to a session. Given with BGP only (_held_back_terms).
+    "flap": "flaps flapping", "플랩": "flap flaps flapping", "플래핑": "flap flaps flapping",
+    # (#1170 Q-5) 암호화 alone is every encryption page, vSAN's first: a VM's is "Encrypt an Existing Virtual Machine or Disk".
+    # Keyed with the VM, so "vSAN 암호화" and "VM 스토리지 정책 암호화" keep their pages, and given only to a sentence that is nothing
+    # but how a VM is encrypted or decrypted (vm_encryption_asked).
+    "vm 암호화": "encrypt encrypted virtual machine", "vm을 암호화": "encrypt encrypted virtual machine",
+    "vm 을 암호화": "encrypt encrypted virtual machine", "vm를 암호화": "encrypt encrypted virtual machine",
+    "가상 머신 암호화": "encrypt encrypted virtual machine", "가상머신 암호화": "encrypt encrypted virtual machine",
+    "가상 머신을 암호화": "encrypt encrypted virtual machine", "가상머신을 암호화": "encrypt encrypted virtual machine",
     # N-VDS is NSX's own switch, not a vSphere Distributed Switch: these longer keys keep the two above off it (_LETTERS_INSIDE).
     # They add no word of their own -- "nvds" added here sent "NVDS 업그레이드 방법" (nothing found) to KB 312645.
     "n-vds 업그레이드": "", "nvds 업그레이드": "", "n-vds 버전": "", "nvds 버전": "",
@@ -873,11 +912,96 @@ def vcls_remade(text: str) -> bool:
     return bool(text and _VCLS_REMADE_ASK.fullmatch(text.strip()))
 
 
+# "스토리지 경로 끊김" opened KB 313416 -- where the files of a CNS volume lie; "Path" is an example's file path there -- ahead
+# of the page on all paths down (158, 12-28). These sentences alone, and that page alone: the ranking stays as it is.
+_STORAGE_PATH_CUT = re.compile(r"\s*스토리지\s*경로\s*(?:가|이)?\s*(?:끊김|끊어짐|끊겼어요?|끊겼습니다|끊어졌어요?|끊어졌습니다|단절)\s*[?？.!]*\s*")
+_NOT_A_PATH_CUT = "kb-313416"
+
+
+# Sentences whose right page is in the bundles and was read, and that opened another one (#1195). Reweighing the words for them
+# broke their neighbours twice (#682, #808), so the ranking is left alone: the whole sentence has to be one of these, and only
+# then is its page put first. A sentence with one more word in it ("BGP 피어 설정 방법 말고 삭제 방법") has the ranking as it is.
+_HOW_TAIL = (r"\s*(?:하는\s*)?(?:방법|법|절차)\s*(?:을|를|은|이)?\s*(?:좀\s*)?"
+             r"(?:알려\s*줘(?:요)?|알려\s*주세요|보여\s*줘(?:요)?|뭐야|뭐예요)?\s*[?？.!]*\s*")
+_ERROR_TAIL = (r"[.\"'”’]*\s*(?:오류|에러|메시지)?\s*(?:(?:해결|조치)\s*(?:방법|법)|원인)?\s*"
+               r"(?:알려\s*줘(?:요)?|알려\s*주세요|뭐야)?\s*[?？.!]*\s*")
+_LOCAL_MANAGER = r"(?:nsx\s*)?(?:로컬\s*매니저|local\s*manager)"
+_GLOBAL_MANAGER = r"(?:nsx\s*)?(?:글로벌\s*매니저|global\s*manager)"
+_BGP_NEIGHBOR_ASKED = re.compile(r"\s*(?:nsx\s*)?bgp\s*(?:피어|이웃|네이버)\s*(?:를|을)?\s*(?:설정|구성|추가)" + _HOW_TAIL, re.I)
+_BGP_PAGE = "vcf91-configure-bgp"
+# Where that page says how a neighbor is added. Its step 7 is at the end of a chunk that opens on Graceful Restart, and the chunk was read from
+# its top: the answer had no word of adding one.
+_BGP_NEIGHBOR_STEP = "You must save the global BGP configuration before you can configure BGP neighbors."
+# (the whole sentence, the article, the heading its answer is under -- "" lets the answer choose the section)
+_PAGE_OF_SENTENCE: Tuple[Tuple["re.Pattern[str]", str, str], ...] = (
+    # "gateway" in English opened the PowerShell SDK book (p.9220); the same sentence with "게이트웨이" opens this page.
+    (re.compile(r"\s*(?:nsx\s*)?(?:t-?1|tier\s*-?\s*1)\s*(?:gateway|게이트웨이)\s*(?:를|을)?\s*(?:생성|추가|만드는|만들기)" + _HOW_TAIL, re.I),
+     "vcf91-add-an-nsx-tier-1-gateway", ""),
+    # The page's word is "neighbor", so "피어" left the sentence with "set up" alone (p.5312, p.4989, p.2712).
+    (_BGP_NEIGHBOR_ASKED, _BGP_PAGE, ""),
+    # The figure (2 Mbps per 1000 components) is in this table; p.2923 has the witness VM's CPU and disks.
+    (re.compile(r"\s*(?:vsan\s*)?(?:감시\s*호스트|witness\s*(?:호스트|host))\s*(?:네트워크\s*)?(?:대역폭\s*(?:요구\s*사항|요건)|bandwidth\s*requirements?)"
+                r"\s*(?:은|는|이|을)?\s*(?:알려\s*줘(?:요)?|알려\s*주세요|뭐야)?\s*[?？.!]*\s*", re.I),
+     "vcf91-understanding-vsan-networking", "Bandwidth and Latency Requirements"),
+    # A Local Manager is registered as a location of the Global Manager; "등록" alone opened the license server (p.2650).
+    (re.compile(r"\s*(?:" + _GLOBAL_MANAGER + r"\s*에\s*)?" + _LOCAL_MANAGER + r"\s*(?:를|을)?\s*(?:등록|추가)" + _HOW_TAIL, re.I),
+     "vcf91-enable-nsx-federation-in-the-first-vcf-instance", "Add the First Instance Location"),
+    (re.compile(r"\s*how\s+(?:to|do\s+i)\s+(?:register|add)\s+(?:an?\s+|the\s+)?" + _LOCAL_MANAGER
+                + r"(?:\s+(?:to|with|in)\s+(?:an?\s+|the\s+)?" + _GLOBAL_MANAGER + r")?\s*[?.!]*\s*", re.I),
+     "vcf91-enable-nsx-federation-in-the-first-vcf-instance", "Add the First Instance Location"),
+    # This article is titled with the partition; KB 318931 is about /storage/seat.
+    (re.compile(r"\s*/storage/log\s*(?:파티션|디스크)?\s*(?:이|가)?\s*(?:사용률\s*)?(?:100\s*%|(?:가득|꽉)\s*찼을\s*때|full)\s*(?:해결|조치)\s*방법"
+                r"\s*(?:알려\s*줘(?:요)?|알려\s*주세요)?\s*[?？.!]*\s*", re.I),
+     "kb-313077", ""),
+)
+# The file is a word, or as vSphere writes it: "[ds01] web/web 1.vmdk", "<unspecified filename>". Spaces nowhere else.
+_FILE_LOCKED = re.compile(r"[\s\"'“‘]*unable\s+to\s+access\s+(?:an?\s+|the\s+)?file(?:\s+(?:\[[^\]\r\n]{1,80}\]\s*[^\r\n]{1,200}?\.[a-z0-9]{2,5}"
+                          r"|<[^>\r\n]{1,80}>|\S+))?\s+since\s+it\s+is\s+locked" + _ERROR_TAIL, re.I)
+_FILE_LOCKED_PAGE = "kb-313833"         # quotes the message among its symptoms; NSX's own folder does not have it
+# The words every vSphere task failure starts with. What failed comes after them, and without it no page is the page: the
+# articles that opened (KB 390121 a VIB download, KB 374806 a vLCM scan) are each about one failure the person did not name.
+_NAMES_NO_FAILURE = re.compile(r"[\s\"'“‘]*a\s+general\s+system\s+error\s+occurred" + _ERROR_TAIL, re.I)
+_NAMES_NO_FAILURE_SAID = ("이 문구는 여러 작업 실패의 공통 앞부분입니다. 뒤에 이어지는 오류 문구나 실패한 작업 이름을 함께 넣어 "
+                          "다시 질문해 주세요.")
+
+
+def page_of_sentence(text: str) -> Tuple[str, str]:
+    """(article, heading) of the page `text` is known to be answered by (_PAGE_OF_SENTENCE), or ("", "")."""
+    if _FILE_LOCKED.fullmatch(text or ""):
+        return _FILE_LOCKED_PAGE, ""
+    return next(((kb_id, heading) for sentence, kb_id, heading in _PAGE_OF_SENTENCE if sentence.fullmatch(text or "")), ("", ""))
+
+
+def _step_at(section: "Section", request: str) -> int:
+    """Where in `section` the step `request` asks for starts (_BGP_NEIGHBOR_STEP), or -1."""
+    if section.kb_id != _BGP_PAGE or not _BGP_NEIGHBOR_ASKED.fullmatch(request or ""):
+        return -1
+    return section.text.find(_BGP_NEIGHBOR_STEP)
+
+
 def _without_vcls_remade(text: str, said: Optional[str] = None) -> str:
     """`text` with its 재배포·재생성 taken out when the sentence as said (`said`, default `text`) is the vCLS how-to of
     vcls_remade, else as it is. The decision reads the sentence as typed: the shape is matched without regard
     to case since #825 (the tokenizer now splits vcls/VCLS like vCLS), and some callers pass a lower-cased copy."""
     return _VCLS_REMADE.sub(" ", text) if vcls_remade(text if said is None else said) else text
+
+
+_VM_ENCRYPT_TERMS = frozenset(k for k, v in KB_TERMS.items() if v == "encrypt encrypted virtual machine")
+# The whole sentence. "VM 암호화 오류 key provider 연결 안 됨 해결 방법" has the words too, and with the terms it left KB 313228 (the KMS
+# connection) for a migration article (#1170 QA D-4): an error, a key or a policy beside them is what the sentence is about.
+_VM_ENCRYPT_ASKED = re.compile(
+    r"^\s*(?:vms?|가상\s*머신)\s*(?:을|를|의)?\s*암호화(?:\s*(?:를|을)?\s*(?:설정|적용|해제)?\s*(?:하는|하기|시키는)?\s*(?:방법|법|절차)(?:이|은|는|을|를)?"
+    r"|하려면\s*어떻게\s*(?:해|하면\s*돼)(?:요|야\s*해|야\s*돼)?)" + r"(?:\s*(?:좀|알려\s*줘|알려\s*주세요|보여\s*줘|뭐야|이야|있어))*\s*[?.!~？]*\s*$", re.I)
+
+
+# The steps pages of the two questions. Searched for, "VM 암호화 방법" opened p.8833 (how encryption protects a datacenter) and the same
+# words with "알려줘" p.8846 (#1185 review P3): one question, one page, opened by its title as HOST_START_PAGE is.
+VM_ENCRYPT_PAGE, VM_DECRYPT_PAGE = "Encrypt an Existing Virtual Machine or Disk", "Decrypt an Encrypted Virtual Machine or Disk"
+
+
+def vm_encryption_asked(text: str) -> bool:
+    """The whole sentence asks how a VM is encrypted or decrypted ("VM 암호화 방법 알려줘", "VM 암호화 해제 방법")."""
+    return bool(_VM_ENCRYPT_ASKED.search(text or ""))
 
 
 def _held_back_terms(text: str) -> frozenset:
@@ -900,6 +1024,11 @@ def _held_back_terms(text: str) -> frozenset:
     if "재배포" in (text or "") and (not redeploy_target(text) or (
             not redeploy_asked(text) and not (wants_kb(text) and _REDEPLOY_DOC_ASK.search(text)))):
         held.add("재배포")
+    if "bgp" not in (text or "").lower():
+        # A port, a MAC or a tunnel that flaps is not the BGP article's (#1170 Q-5): with the term NSX opened it for all three.
+        held |= {"flap", "플랩", "플래핑"}
+    if not vm_encryption_asked(text):
+        held |= _VM_ENCRYPT_TERMS
     return frozenset(held)
 
 
@@ -2954,6 +3083,70 @@ def edge_deploy_error_text(request: str) -> str:
     return ""
 
 
+# (#1170 Q-5) "VM 이 재시작하지 않을 때 방법": a VM that does not come up. The articles say it fails to POWER ON (KB 323188), and
+# restart / start are the words of the platform's start-up chapter (p.4256 "Start a Workload Domain"). The whole sentence, and
+# nothing in it but the VM (a guest OS may stand before it), that it does not start, and the asking: a product before the VM
+# ("SDDC Manager VM", "NSX Edge VM") is that chapter's page, and a cause beside it ("vmdk lock") is the article's (#1170 QA D-2).
+_VM_NOT_UP = re.compile(
+    r"^\s*(?:(?:윈도우즈?|windows|리눅스|linux)\s*)?(?:vms?|가상\s*머신)\s*(?:이|가|은|는|도)?\s*(?:다시\s*)?(?:재시작|재부팅|재기동|시작|기동)\s*(?:이|가)?\s*"
+    r"(?:(?:하|되)지\s*(?:를\s*)?않(?:을|는|아요?|습니다|네요?|음)|안\s*(?:될|되는|돼요?|되네요?|됩니다|됨|됐어요?|됐을|하는|해요?))"
+    r"(?:\s*(?:때|경우|문제|현상|이유|원인)(?:에는|에|의|이|가|은|는|를|을)?)*(?:\s*(?:해결|조치|대처|대응)(?:하는|할)?)?\s*(?:(?:방법|법|절차|KB|문서)(?:이|은|는|을|를)?)?"
+    r"(?:\s*(?:좀|알려\s*줘|알려\s*주세요|찾아\s*줘|보여\s*줘|뭐야|이야|있어|어떻게\s*해(?:요|야\s*해|야\s*돼)?))*\s*[?.!~？]*\s*$", re.I)
+_START_WORDS = frozenset({"start", "starting", "startup", "restart", "restarting", "reboot", "rebooting", "begin"})
+
+# (#1170 Q-5) "셧다운된 ESXi 호스트 켜는 방법" opened a false alarm of hosts in standby (KB 322793): the page is "Start the ESX Hosts in a
+# Workload Domain" (out-of-band console, power on, one host after another), which says ESX, not ESXi, and shares its other words
+# with a hundred host articles. As the support-bundle hint does: the whole sentence, and only where the page is loaded.
+HOST_START_PAGE = "Start the ESX Hosts in a Workload Domain"
+_HOST_START = re.compile(
+    r"^\s*(?:(?:셧\s*다운\s*(?:된|한|시킨)|(?:전원이?\s*)?꺼\s*진|(?:전원을?\s*)?끈|종료\s*(?:된|한)|내려간)\s*)?(?:esxi?\s*)?(?:호스트|서버|hosts?|(?<=esxi)|(?<=esx))"
+    r"\s*(?:를|을|의)?\s*(?:다시\s*)?(?:전원\s*(?:을|를)?\s*)?(?:켜(?:는|기)|기동(?:하는)?|시작(?:하는|시키는)?|부팅(?:하는|시키는)?|올리는)\s*(?:방법|법|절차|순서)"
+    r"(?:이|은|는|을|를)?(?:\s*(?:좀|알려\s*줘|알려\s*주세요|보여\s*줘|뭐야|이야|있어))*\s*[?.!~？]*\s*$", re.I)
+
+
+def host_start_asked(text: str) -> bool:
+    """The whole sentence asks how a host that is off is started ("셧다운된 ESXi 호스트 켜는 방법"). "서버" alone is a server's
+    hardware manual, or a VM: it counts with ESXi, or with the shut-down said."""
+    said = _HOST_START.search(text or "")
+    return bool(said) and bool(re.search(r"호스트|hosts?|esx", text, re.I))
+
+
+# (#1170 Q-7) "로그 번들 수집 방법 알려줘" names no product and opened VCF Operations' support bundle page. The memo section says
+# vCenter's, an ESXi host's and SDDC Manager's; NSX's and VCF Operations' are a chip each, and the first line says so.
+_BUNDLE_UNNAMED = re.compile(
+    r"^\s*(?:(?:로그|지원|진단)\s*번들|(?:support|log|diagnostic)\s*bundles?)(?:\s*(?:은|는|을|를))?\s*(?:어디(?:서|에서)\s*(?:받아|구해|만들어)(?:요|야\s*해|야\s*돼)?"
+    r"|(?:받는|내려받는|다운로드\s*받는|다운로드하는|수집하는|수집|생성하는|생성|만드는)\s*(?:방법|법|절차)(?:이|은|는)?|어떻게\s*(?:받아|수집해|생성해|만들어)요?)"
+    r"(?:\s*(?:좀|알려\s*줘|알려\s*주세요|알려줄래|뭐야|이야|인가요|있어))*\s*[?.!~？]*\s*$", re.I)
+BUNDLE_UNNAMED_LEAD = "제품을 말하지 않아 vCenter·ESXi·SDDC Manager 의 방법을 보여 드립니다. NSX 와 VCF Operations 는 아래에서 골라 주세요."
+# What each other product is asked by; the chip is the page that opens ("Collect Support Bundles for ... NSX (p.N) 보여줘").
+BUNDLE_UNNAMED_OTHERS = ("NSX 로그 번들 수집 방법", "VCF Operations 로그 번들 수집 방법")
+
+
+# (#1170 Q-5) "게이트웨이 삭제 방법" opened Remove NSX Edge Nodes from an Edge Cluster: no loaded page is TITLED for deleting a gateway or a
+# segment. Only titles are looked at, so only that is said (#1170 QA D-1). The objects, and the English their page would be titled with.
+_DELETE_ASKED = re.compile(
+    r"^\s*(?:nsx\s*(?:의\s*)?)?(?:(?:t|tier|티어)[\s-]*[01]\s*)?(?P<what>게이트웨이|세그먼트|gateways?|segments?)\s*(?:를|을)?\s*"
+    r"(?:삭제|제거|지우)(?:하는|는|하기|기)?\s*(?:방법|법|절차)(?:이|은|는|을|를)?(?:\s*(?:좀|알려\s*줘|알려\s*주세요|보여\s*줘|뭐야|이야|있어))*\s*[?.!~？]*\s*$", re.I)
+
+
+# The one page that says how segments are deleted, under a title about creating: only where a segment has a child or a parent. Its
+# steps are cut out of the page -- they stand after the properties, past what a first page shows.
+SEGMENT_DELETE_PAGE = "Creating a Child Segment"
+_SEGMENT_DELETE_STEPS = re.compile(r"Workflow to delete a child segment:.*?(?=\n\s*API\s*\n|\Z)", re.S)
+
+# The vSphere Web Services API book: its pages on encrypting a VM are Java for a developer, not steps in the vSphere Client.
+_VM_API_BOOK = "vcf91-the-vsphere-web-services-api"
+
+
+def deletion_asked(text: str) -> Tuple[str, str]:
+    """(the object as typed, its English name) when the whole sentence asks how a gateway or a segment is deleted, else ("", "")."""
+    said = _DELETE_ASKED.search(text or "")
+    if not said:
+        return "", ""
+    what = said.group("what")
+    return what, "gateway" if re.match(r"게이트|gate", what, re.I) else "segment"
+
+
 def asks_best_practice_520(request: str) -> bool:
     """A best-practice question about the product, not this environment checked against one (#520)."""
     s = request or ""
@@ -3175,6 +3368,21 @@ def best_practice_page_fits_520(subject: List[Tuple[str, str]], text: str) -> bo
     return bool(subject)
 
 
+# What the best-practices titles call it ("Best practices when rebooting vCenter", "ESX and ESXi host time keeping best practices"):
+# "VCSA restart" and "clock sync" said there was none (#1170 QA D-3). As _BP_KOREAN, only for words of those titles.
+_BP_SAME = {"vcsa": "vcenter", "restart": "reboot", "clock": "time", "ntp": "time"}
+
+
+def _bp_stems(text: str) -> frozenset:
+    """The words of an English text without their endings ("encrypted VMs" and "Virtual Machine Encryption" -> encrypt, vm)."""
+    out = set()
+    for w in re.findall(r"[a-z0-9]+", re.sub(r"virtual\s+machines?", "vm", (text or "").lower())):
+        w = "vm" if w == "vms" else re.sub(r"(?<=[a-z]{3})s$", "", re.sub(r"(?<=[a-z]{2})ies$", "y", w)) if not w.endswith("ss") else w
+        w = re.sub(r"(?<=[a-z]{3})(?:ing|ion|ed)$", "", w)
+        out.add(_BP_SAME.get(w, w))
+    return frozenset(out)
+
+
 def _opened_title_520(out: Any) -> str:
     """The title of the section an answer opened: its headline, or the first passage's section when there is none.
     Only the lean answer carries a headline; read from the headline alone, the second search never ran its checks
@@ -3265,6 +3473,12 @@ MANUALS = {
     "vmtools120": "VMware Tools 12.0 문서",
     # vSphere 9.0 networking pages the VCF 9.1 set lacks: the VMkernel adapter's and the switches' MTU (#415).
     "vsphere90": "vSphere 9.0 문서",
+    # Three whole vSphere 9.0 books (2026-12-24): the VCF 9.1 set has their tasks in the SDK chapters only and none of their
+    # concepts ("HA Admission Control 이 뭐야?"). Prefixes of their own, so that MANUAL_HINTS can hold them back without
+    # touching the MTU pages above.
+    "vsphere90ha": "vSphere 9.0 Availability 문서",
+    "vsphere90rm": "vSphere 9.0 Resource Management 문서",
+    "vsphere90vm": "vSphere 9.0 Virtual Machine Administration 문서",
     # The vDefend 9.1 firewall chapter (#463): "DFW 규칙 추가하는 법" found nothing in the NSX bundle.
     "vdefend91": "vDefend 9.1 문서",
     # Physical layer (2026-10-16): the lab's Lenovo SR650 V4 hosts, the
@@ -3286,6 +3500,7 @@ INVENTORY_GROUPS = {
     "kb": "Broadcom KB", "vcf91": "VCF 9.1 매뉴얼",
     "paif91": "제품 문서", "vmtools125": "제품 문서", "vmtools124": "제품 문서",
     "vmtools123": "제품 문서", "vmtools120": "제품 문서", "vsphere90": "제품 문서", "vdefend91": "제품 문서",
+    "vsphere90ha": "제품 문서", "vsphere90rm": "제품 문서", "vsphere90vm": "제품 문서",
     "sr650v4": "물리 장비 문서", "sr650v4msg": "물리 장비 문서", "vgpu19": "물리 장비 문서",
     "vgpu19rn": "물리 장비 문서", "eos422": "물리 장비 문서", "arista7050": "물리 장비 문서",
     "opsnote": "운영 메모",
@@ -3309,6 +3524,19 @@ MANUAL_HINTS = {
     "vmtools124": ("tools", "툴즈", "툴 ", "open-vm-tools", "open vm tools"),
     "vmtools123": ("tools", "툴즈", "툴 ", "open-vm-tools", "open vm tools"),
     "vmtools120": ("tools", "툴즈", "툴 ", "open-vm-tools", "open vm tools"),
+    # Subjects these books are the source of, and no more: "vm", "snapshot", "cluster" and "drs" alone are not here. With them
+    # the short task pages took over questions a KB answers better -- "스냅샷 통합이 안 될 때 방법" left KB 321365 for the
+    # menu path of Consolidate Snapshots, "Storage DRS 가 뭐야?" left its FAQ (KB 320864), "vCLS VM 이 없어졌어" left KB 376425
+    # and "OVA 재배포 방법" the appliance's own OVA page.
+    "vsphere90ha": ("admission control", "어드미션 컨트롤", "허용 제어", " ha ", "vsphere ha", "vcenter ha", "ha 클러스터",
+                    "fault tolerance", "하트비트 데이터스토어", "heartbeat datastore", "격리 응답", "isolation response",
+                    "재시작 우선", "restart priority"),
+    "vsphere90rm": ("자동화 수준", "자동화수준", "automation level", "마이그레이션 임계값", "migration threshold",
+                    "선호도", "affinity", "리소스 풀", "리소스풀", "resource pool", "numa",
+                    " dpm", "메모리 티어링", "메모리 계층화", "memory tiering"),
+    "vsphere90vm": ("ovf", "rdm", "hot add", "핫 애드", "핫애드", "hot plug", "핫 플러그", "vm 호환성", "머신 호환성",
+                    "machine compatibility", "vm 디스크 추가", "vm 에 디스크", "vm에 디스크", "하드 디스크 추가",
+                    "add a hard disk", "add a disk"),
     # Not "규칙"/"rule" alone: DRS rules, alarm rules and storage-policy rules are other chapters' words.
     "vdefend91": ("dfw", "분산 방화벽", "분산방화벽", "방화벽", "firewall", "vdefend", "보안 정책", "보안정책",
                   "security polic", "제외 목록", "exclusion list", "idfw", "마이크로 세그", "microseg", "micro-seg"),
@@ -3385,8 +3613,38 @@ _OTHER_PLATFORM_TITLE = re.compile(
 _OTHER_PLATFORM_ASK = re.compile(
     r"ubuntu|우분투|kvm|red ?hat|rhel|레드햇|citrix|시트릭스|xen|hyper-v|하이퍼-?v|azure|"
     r"nutanix|뉴타닉스|proxmox|bare[- ]?metal|베어메탈", re.I)
+# prefix -> (title, ask) patterns, or several such pairs in a row.
 MANUAL_OFF_PLATFORM = {"vgpu19": (_OTHER_PLATFORM_TITLE, _OTHER_PLATFORM_ASK),
-                       "vgpu19rn": (_OTHER_PLATFORM_TITLE, _OTHER_PLATFORM_ASK)}
+                       "vgpu19rn": (_OTHER_PLATFORM_TITLE, _OTHER_PLATFORM_ASK),
+                       # The same for a page about one side feature whose title shares the question's words: "ESXi 방화벽 규칙
+                       # 설정 방법" opened the firewall rule for a VM's serial port, "DRS 자동화 수준 설정 방법" the off-hours
+                       # schedule of Storage DRS, "데이터스토어 마운트 해제 방법" the page that removes VMs from a datastore.
+                       # "Edge HA 구성 방법" is not about vCenter HA.
+                       "vsphere90ha": (re.compile(r"vcenter ha|vcenter high availability", re.I),
+                                       re.compile(r"vcenter|브이센터|vcha", re.I),
+                                       # Its title is little but "HA" and "DRS", so it led every sentence that names the two
+                                       # ("HA 와 DRS 같이 쓰는 방법", "… 병행하는 방법") over "Using vSphere HA and DRS Together"
+                                       # and p.8878 (#1194 QA). It answers when the rules are asked about.
+                                       re.compile(r"ha and drs affinity rules", re.I),
+                                       re.compile(r"affinity|선호도|규칙|(?<![a-z])rules?(?![a-z])", re.I),
+                                       # Two more that lead on the words of their titles: a placement fault of FT virtual
+                                       # machines ("vSphere HA 와 vSphere DRS 를 같이 쓰면 어떻게 돼"), and vSAN's own upgrade.
+                                       re.compile(r"not placed or evacuated", re.I),
+                                       re.compile(r"배치|대피|옮|이동|마이그|유지\s*보수|place|evacuat|maintenance|migrat", re.I),
+                                       re.compile(r"in a cluster using vsan", re.I), re.compile(r"vsan", re.I)),
+                       "vsphere90rm": (re.compile(r"storage drs|datastore cluster|\bdpm\b|vcls|cluster services|\bvht\b", re.I),
+                                       re.compile(r"storage|스토리지|datastore|데이터스토어|dpm|전원\s*관리|power|vht|"
+                                                  r"vcls.*(?:affinity|선호도|규칙|정책|policy)", re.I),
+                                       re.compile(r"affinity rules with", re.I),
+                                       re.compile(r"affinity|선호도|규칙|(?<![a-z])rules?(?![a-z])", re.I)),
+                       "vsphere90vm": (re.compile(r"serial port|gueststore|vsga|remove vms or", re.I),
+                                       re.compile(r"serial|시리얼|직렬|guest\s*store|게스트\s*스토어|vsga|그래픽|graphics|"
+                                                  r"삭제|제거|remove|delete", re.I))}
+# Books whose pages are not counted in the word statistics of the index (KnowledgeBase._index). 434 short pages shift every
+# word's idf a little, and with them the order of documents that have nothing to do with the books: "ESXi ramdisk no space
+# left on device 해결 방법" went from KB 318352 to KB 316004 (time service) on 0.1 of a point. Left out, every other section
+# weighs what it weighed before the books came.
+OUTSIDE_STATISTICS = ("vsphere90ha-", "vsphere90rm-", "vsphere90vm-")
 # The words that name those products; dropped from the query once a boosted
 # manual is in context (see search()).
 MANUAL_NAME_WORDS = {"sr650", "v4", "thinksystem", "lenovo", "레노버", "arista", "아리스타",
@@ -3974,7 +4232,7 @@ def wants_kb(request: str) -> bool:
         return False
     if names_live_rows(request):
         return False
-    if any(word in (text if word.isascii() else packed)
+    if any((_starts_a_word(word, text) if word.isascii() else word in packed)
            for word in _DOCUMENT_ONLY):
         return True
     if any(word in packed for word in _WEAK_LIVE_WORDS if not word.isascii()):
@@ -3990,7 +4248,16 @@ def wants_kb(request: str) -> bool:
     if any(word in packed for word in _DOC_WORDS if not word.isascii()):
         return True
     text = _REDEPLOY_IN_A_NAME.sub("|", text)
-    return any(word in text for word in _DOC_WORDS if word.isascii())
+    return any(_starts_a_word(word, text) for word in _DOC_WORDS if word.isascii())
+
+
+def _starts_a_word(word: str, text: str) -> bool:
+    """An English document word counts only where a word starts there: "show" carries "how", and every
+    English list question ("show the VM list", "show segments") went to the documents (159, 12-01, after
+    #874 let users ask in English). The end stays open so stems ("compatib", "troubleshoot…") still match, and a
+    negating prefix is part of the word: "unsupported CPU", "incompatible host", "unresolved issues" are the
+    documents' questions (#877 review P1)."""
+    return re.search(r"(?<![a-z0-9])(?:un|in|im|non-?)?" + re.escape(word), text) is not None
 
 
 # Lines that look like a log dump. The "Issue" section of a KB article is often
@@ -5961,7 +6228,8 @@ def _mark_config_blocks(text: str) -> str:
 # text laid out (or postings tokenized) by the previous build. 16: spec_index.tokenize splits
 # "vcls"/"VCLS" like "vCLS" (#825, K-73) -- the fingerprint does not see the tokenizer, and 159
 # keeps each product's KB cache directory across updates, so without the bump the page side of the change never shipped.
-INDEX_FORMAT = 16
+# 17: the weights are counted without the OUTSIDE_STATISTICS books (#1194); the same files would restore the old weights.
+INDEX_FORMAT = 17
 
 
 # A bullet glyph inside a line -- never the line's own marker.
@@ -6542,11 +6810,11 @@ class KnowledgeBase:
         self.min_score = float(min_score)
         self.excerpt_chars = int(excerpt_chars)
         self.translate = (translate or "kb").strip().lower()
-        self.translate_cap = int(os.getenv("NSX_KB_TRANSLATE_CHARS", "650"))
+        self.translate_cap = _scaled_chars(int(os.getenv("NSX_KB_TRANSLATE_CHARS", "650")))
         # "KB 344682 전문 보여줘": the whole article in one answer, up to NSX_KB_FULL_CHARS (issue #94 item 5;
         # 10-27 the first page came and "나머지 보여줘" took four presses). 0 (the default) keeps the paging --
         # the platform cuts a turn near 3 KB on the 4K profile, so this is for the 16K profile, set by the admin.
-        self.full_chars = int(os.getenv("NSX_KB_FULL_CHARS", "0") or 0)
+        self.full_chars = _scaled_chars(int(os.getenv("NSX_KB_FULL_CHARS", "0") or 0))
         self._full_asked = False
         # The match line under a document headline (NSX_KB_MATCH_LABEL=off
         # hides it).
@@ -6560,7 +6828,7 @@ class KnowledgeBase:
         # 미리 떼면 문장 경계에서 반올림돼 뗀 것보다 훨씬 많이 잃는다
         # (52자를 뗐더니 본문이 262자에서 92자로 줄었다). 제안은 봉투를
         # 줄여서 생긴 자리에 들어간다. 그래도 자리가 모자라면 제안이 빠진다.
-        self.suggest_reserve = int(os.getenv("NSX_KB_SUGGEST_CHARS", "0"))
+        self.suggest_reserve = _scaled_chars(int(os.getenv("NSX_KB_SUGGEST_CHARS", "0")))
         # The opening page of a document answer, smaller than a continuation page: on 159 (F4 Q1, KB
         # 376473 Resolution, 10-23) gemma 26B at 16K went silent twice after the full 2,000-char page and
         # the rest is one "나머지 보여줘" away. It still reads on into the next section within this cap
@@ -6568,7 +6836,7 @@ class KnowledgeBase:
         # Cut at a step or paragraph boundary. 0 turns it off (the page as before).
         # On by default for the 16K layout (prose, the layout 159 runs) -- the env file there predates
         # this setting -- and off for the 4K layout, whose page is already the cap.
-        self.first_page = int(os.getenv("NSX_KB_FIRST_PAGE_CHARS", "1500" if self.shape == "prose" else "0"))
+        self.first_page = _scaled_chars(int(os.getenv("NSX_KB_FIRST_PAGE_CHARS", "1500" if self.shape == "prose" else "0")))
         # The cap of the whole answer while answer() builds a shortened opening page: the link and
         # the bold titles follow the profile (16K), not the short page's own cap; the summary
         # waits for the next page (admin decision on #19, 10-23). 0 outside answer().
@@ -7359,6 +7627,7 @@ class KnowledgeBase:
         """
         K1, B = BM25_K1, BM25_B
         frequency: Dict[str, int] = defaultdict(int)
+        outside: Dict[str, int] = defaultdict(int)       # the same count over the OUTSIDE_STATISTICS books
         per_section: List[Dict[str, float]] = []
         lengths: List[float] = []
         for position, section in enumerate(self.sections):
@@ -7376,15 +7645,20 @@ class KnowledgeBase:
             section.tokens = list(counts)
             per_section.append(counts)
             lengths.append(float(max(1, len(body))))
+            counted = outside if section.kb_id.startswith(OUTSIDE_STATISTICS) else frequency
             for token in counts:
-                frequency[token] += 1
-        total = max(1, len(self.sections))
-        average = sum(lengths) / total
+                counted[token] += 1
+        own = [length for section, length in zip(self.sections, lengths)
+               if not section.kb_id.startswith(OUTSIDE_STATISTICS)] or lengths
+        total = max(1, len(own))
+        average = sum(own) / total
         for position, counts in enumerate(per_section):
             norm = K1 * (1 - B + B * lengths[position] / average)
             for token, count in counts.items():
-                idf = math.log(1.0 + (total - frequency[token] + 0.5)
-                               / (frequency[token] + 0.5))
+                # A word only the books have is counted over every section, books included: its count against `total`, which
+                # leaves the books out, went past it in a small folder, and the negative weight lost the page (#1194).
+                seen, among = (frequency[token], total) if token in frequency else (outside[token], len(self.sections))
+                idf = math.log(1.0 + (among - seen + 0.5) / (seen + 0.5))
                 self._postings[token][position] = idf * count * (K1 + 1) / (count + norm)
 
     # ---------------------------------------------------------------- search
@@ -7399,6 +7673,24 @@ class KnowledgeBase:
         return self._advisory_docs
 
     def search(self, request: str, limit: int = 3, drop: Tuple[str, ...] = ()) -> List[Tuple[Section, float]]:
+        """_ranked, but for a few whole sentences known to open the wrong page (_STORAGE_PATH_CUT, _PAGE_OF_SENTENCE)."""
+        asked = request or ""
+        if _STORAGE_PATH_CUT.fullmatch(asked):
+            return [hit for hit in self._ranked(request, limit + 8, drop) if hit[0].kb_id != _NOT_A_PATH_CUT][:limit]
+        kb_id, heading = page_of_sentence(asked)
+        return self._page_first(request, limit, drop, kb_id, heading) if kb_id else self._ranked(request, limit, drop)
+
+    def _page_first(self, request: str, limit: int, drop: Tuple[str, ...], kb_id: str, heading: str) -> List[Tuple[Section, float]]:
+        """_ranked with one section of `kb_id` ahead of it; _ranked as it is when that article leads already or is not loaded."""
+        hits = self._ranked(request, limit, drop)
+        if hits and hits[0][0].kb_id == kb_id:
+            return hits
+        page = next((s for s in (self.store.section(p) for p in self.store.positions(kb_id)) if s.heading.startswith(heading)), None)
+        if page is None:
+            return hits
+        return [(page, hits[0][1] if hits else self.min_score)] + hits[:max(0, limit - 1)]
+
+    def _ranked(self, request: str, limit: int = 3, drop: Tuple[str, ...] = ()) -> List[Tuple[Section, float]]:
         """Rank sections against a question.
 
         Args:
@@ -7419,6 +7711,8 @@ class KnowledgeBase:
         if not self.holds_advisories():
             kb_terms = [t for t in kb_terms if t not in _ADVISORY_TERMS]
         terms = tokenize(request) + expand_korean_kb(request) + kb_terms
+        if _VM_NOT_UP.search(request or "") and self._holds_power_on_failures():
+            terms = [t for t in terms if t not in _START_WORDS] + ["failed", "power", "virtual", "machine"]
         if asks_led_meaning_511(request):
             terms += [t for t in ("state", "status") if t not in terms]     # what an LED means is its states (#511)
         # The product name picks the manual (MANUAL_BOOST); as query words
@@ -7490,6 +7784,12 @@ class KnowledgeBase:
                                  and not _PROBLEM_NAMED.search(request or ""))
         request_lower = re.sub(r"\s+", " ", (request or "").lower())
         asked_lines = {v.rsplit(".", 1)[0] for v in versions}
+        # "TRUSTED_ROOTS 인증서 만료 alarm 이 떠" (#1170 Q-5): a name in capitals with an underscore is one thing's own name, and the
+        # tokens split it into two common words. The article titled with it is the page; NSX's certificate alarm tied with KB 326288
+        # and led. Capitals only: "memory_size_MiB", "power_states" are a call's own parameters.
+        # Only the manual's pages step back, and only behind an article titled with the name: with "MACHINE_SSL_CERT 교체 방법" the
+        # Resolution of KB 322249 stepped behind a section that writes it, and the answer lost the commands (#1170 QA D-9).
+        identifiers = set(re.findall(r"(?<![A-Za-z0-9_])[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+(?![A-Za-z0-9_])", request or ""))
         # The rare words are the subject: "supervisor", "nsx", "depot". A
         # page that never says the subject is not the page, however well
         # the common words score. (df below 2% of sections counts as rare.)
@@ -7552,6 +7852,10 @@ class KnowledgeBase:
         # one of them steps back for a sentence that did not scope to it (below).
         plain_heads = [_heading_words(self.store.section(p).heading) for p, _ in candidates
                        if not _SCOPED_PAGE.search(self.store.section(p).heading)] if procedure_asked else []
+        naming = {p for p, _ in candidates for s in (self.store.section(p),)
+                  if any(w in (s.title or "") for w in identifiers)} if identifiers else set()
+        if not naming:
+            identifiers = set()               # no page here is titled with the name: it says nothing about which page is nearer
         for position, score in candidates:
             section = self.store.section(position)
             heading = section.heading.lower()
@@ -7576,6 +7880,8 @@ class KnowledgeBase:
                         f"{section.english or section.text}").lower()
                 if not any(name in body for name in products):
                     score *= RERANK["off_product"]
+            if identifiers and position not in naming and not section.kb_id.startswith("kb-"):
+                score *= RERANK["other_scope"]
             if esxi_only and title_is_vcenter_only(f"{section.title} {section.heading}"):
                 score *= RERANK["other_scope"]
             if versions:
@@ -7639,9 +7945,9 @@ class KnowledgeBase:
                 # vSphere. A page titled for Ubuntu / KVM / Citrix answers only
                 # when the sentence names that platform ("vGPU 매니저 VIB 설치
                 # 절차" opened the Ubuntu page, 2026-10-16).
-                title_re, ask_re = MANUAL_OFF_PLATFORM[prefix]
-                if title_re.search(f"{section.title} {section.heading}") \
-                        and not ask_re.search(request or ""):
+                pairs = MANUAL_OFF_PLATFORM[prefix]
+                if any(title_re.search(f"{section.title} {section.heading}") and not ask_re.search(request or "")
+                       for title_re, ask_re in zip(pairs[::2], pairs[1::2])):
                     score *= RERANK["off_product"]
             if prefix in MANUAL_ONLY_WHEN and not MANUAL_ONLY_WHEN[prefix].search(request or ""):
                 # An event-code catalogue answers "what is FQXSPPW0002L", not
@@ -7961,6 +8267,10 @@ class KnowledgeBase:
             At most `room` characters, cut on sentence boundaries.
         """
         room = int(room) or self.excerpt_chars
+        step = _step_at(section, request)
+        if step >= 0:
+            text = section.text[step:]
+            return _guard_placeholders(text if len(text) <= room else _cut_at_boundary(text, room) or text[:room])
         # Return the whole section when it fits the budget. Cutting from the
         # matched sentence loses the line above it, and that is where the
         # answer sometimes is -- "do not exceed 72 hours" disappeared exactly
@@ -8356,7 +8666,7 @@ class KnowledgeBase:
         first_section = str((out.get("data") and (out.get("_sections") or [""])[0]) or "")
         # 16K profile: by the whole answer's cap, which a shortened opening page is below
         # (159, 10-23: link, summary and titles vanished from every first page at 1,500).
-        rich = cap >= self._RICH_CAP or self._full_cap >= self._RICH_CAP
+        rich = cap + DOC_NEXT_TURN_ROOM >= self._RICH_CAP or self._full_cap + DOC_NEXT_TURN_ROOM >= self._RICH_CAP
         shortened = bool(opening and self._full_cap and cap and cap < self._full_cap)
         if headline:
             # 원문 전체가 아니라는 것을 제목에서 바로 알 수 있게 한다.
@@ -8507,6 +8817,16 @@ class KnowledgeBase:
             said = self.edge_deploy_history(request)
             if said is not None:
                 return said
+        # An error that names no failure, and a VM's locked file where no article is about one: any page the words find is about
+        # something the person did not say ("locked" found the NSX service account's, KB 456648), and it came as ★★★ (#1195 K-50).
+        if not must_carry and (_NAMES_NO_FAILURE.fullmatch(request or "")
+                               or (_FILE_LOCKED.fullmatch(request or "") and self.first_section(_FILE_LOCKED_PAGE) is None)):
+            missed = fresh(NOT_FOUND)
+            if _NAMES_NO_FAILURE.fullmatch(request or ""):
+                # NOT_FOUND's own sentence first: the gateway reads a document miss by it (handover.document_rank).
+                missed["headline"] = f"{NOT_FOUND['headline']} {_NAMES_NO_FAILURE_SAID}"
+            missed["_article"] = ""
+            return missed
         error_text = "" if must_carry else edge_deploy_error_text(request)
         if error_text and self._edge_deploy_held():
             return self._edge_deploy_error_answer(request, error_text, args)
@@ -8523,11 +8843,33 @@ class KnowledgeBase:
         if not hint and not must_carry and support_bundle_hint(request) and self._has_heading(SUPPORT_BUNDLE_HINT):
             log.info("kb search: %r opens the memo section %r", request, SUPPORT_BUNDLE_HINT)
             request = f"{SUPPORT_BUNDLE_HINT} (p.1) 보여줘"
+        if not hint and not must_carry and _BUNDLE_UNNAMED.search(request or "") and self._has_heading(SUPPORT_BUNDLE_HINT):
+            log.info("kb search: %r names no product; opens the memo section %r", request, SUPPORT_BUNDLE_HINT)
+            opened = self._answer_once(f"{SUPPORT_BUNDLE_HINT} (p.1) 보여줘", **args)
+            pages = [s.heading.strip() for q in BUNDLE_UNNAMED_OTHERS for s, _score in self.search(q, limit=1) if _BP_PAGE.search(s.heading or "")]
+            return self._led_by(opened, BUNDLE_UNNAMED_LEAD, [f"{page} 보여줘" for page in pages], max_chars)
+        page = self._page_titled(HOST_START_PAGE) if not hint and not must_carry and host_start_asked(request) else ""
+        if page:
+            log.info("kb search: %r opens %r", request, page)
+            return self._answer_once(f"{page} 보여줘", **args)
+        what, english = ("", "") if must_carry else deletion_asked(request)
+        if what:
+            steps = self._segment_deletion(what, args) if english == "segment" else None
+            missed = steps or self._no_deletion_page(request, what, english)
+            if missed is not None:
+                return missed
         if hint and hint.lower() not in (request or "").lower():
             log.info("kb search: added %r", hint)
             request = f"{request} ({hint})"
         if not asks_best_practice_520(request) or must_carry or _BP_POINTS_AT.search(request or ""):
-            return self._not_vsphere_notice(request, self._answer_once(request, **args))
+            page = (self._page_titled(VM_DECRYPT_PAGE if "해제" in request else VM_ENCRYPT_PAGE)
+                    if not must_carry and vm_encryption_asked(request) else "")
+            out = self._not_vsphere_notice(request, self._answer_once(f"{page} 보여줘" if page else request, **args))
+            if not must_carry and vm_encryption_asked(request) and isinstance(out, dict) and out.get("_article") == _VM_API_BOOK:
+                opened = _opened_title_520(out).replace(" · ", " ")
+                return self._led_by(out, f"{opened} 쪽은 개발자용 API 책(vSphere Web Services API)의 내용입니다 — vSphere Client "
+                                         "화면의 절차가 아닙니다.", None, max_chars)
+            return out
         pages = self.best_practice_pages_520()
         out = self._answer_once(request, **args)
         found = isinstance(out, dict) and bool(out.get("data"))
@@ -8540,6 +8882,77 @@ class KnowledgeBase:
                 # Not a best-practices page: the first answer stands, with its own state (withheld, paging) -- asked again.
                 out = self._answer_once(request, **args)
         return self._best_practice_lead_520(request, out, pages, args) if pages else out
+
+    @staticmethod
+    def _led_by(out: Optional[Dict[str, Any]], lead: str, chips: Optional[Sequence[str]], cap: int) -> Optional[Dict[str, Any]]:
+        """`out` with a first line of ours above its headline, when it fits the cap. `chips` replace its next questions; None
+        keeps its own."""
+        if not isinstance(out, dict) or not out.get("data"):
+            return out
+        led: Dict[str, Any] = {}
+        for key, value in out.items():
+            if key == "headline":
+                led["lead"] = lead
+            if key not in ("lead", "note") and (key != "next" or chips is None):
+                led[key] = value
+        led.setdefault("lead", lead)
+        if chips is not None:
+            led["next"] = list(chips)
+        led["note"] = ("Line 1: paste `lead` unchanged, then a blank line. " + str(out.get("note") or "")).strip()
+        return led if not cap or _wire({k: v for k, v in led.items() if not k.startswith("_")}) <= cap else out
+
+    def _page_titled(self, title: str) -> str:
+        """The heading, with its page, of the loaded manual page of this title; "" when there is none."""
+        return next((s.heading.strip() for s in self.store.all_sections()
+                     if (s.heading or "").startswith(title) and _BP_PAGE.search(s.heading)), "")
+
+    def _segment_deletion(self, what: str, args: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """The steps that delete a child or a parent segment, said to be for that case, or None when their page is not here."""
+        page = self._page_titled(SEGMENT_DELETE_PAGE)
+        at = [(p, s) for p, s in enumerate(self.store.all_sections()) if page and (s.heading or "").strip() == page]
+        steps = _SEGMENT_DELETE_STEPS.search("\n".join(s.english or s.text for _p, s in at))
+        out = self._answer_once(f"{page} 보여줘", **args) if steps else None
+        if not isinstance(out, dict) or not out.get("data"):
+            return None
+        lines = [line.strip().lstrip("•").strip() for line in steps.group(0).split("\n") if line.strip()]
+        passage = "\n".join(f"**{line}**" if line.endswith(":") else f"- {line}" for line in lines)
+        out = {k: v for k, v in out.items() if k not in ("summary", "more", "_continue")}
+        # "나머지 보여줘" reads on behind the steps: with no place kept it said the document had ended.
+        read = 0
+        for p, s in at:
+            if read >= steps.end():
+                out.update(more="yes", _continue={"kb_id": s.kb_id, "pos": p, "offset": 0})
+                break
+            read += len(s.english or s.text) + 1
+        out["data"] = [{**out["data"][0], "excerpt": f"**근거 일치도: ★★☆ 보통**\n\n{passage}"}]
+        out["note"] = NOTE_LEAN
+        # The other article a segment is removed by: one that is stale in vCenter's inventory (NSX's bundle).
+        stale = next((s.kb_id for s in self.store.all_sections()
+                      if s.kb_id.startswith("kb-") and re.match(r"(?:delet|remov)\w*\s[^:]*\bsegments?\b", s.title or "", re.I)), "")
+        chips = (["나머지 보여줘"] if "_continue" in out else []) + [f"{page} 보여줘"] + ([f"KB {stale[3:]} 보여줘"] if stale else [])
+        lead = (f"{what} 하나를 지우는 일반 절차는 쪽 제목에서 찾지 못했습니다. 자식·부모 세그먼트를 쓰는 경우의 삭제 순서가 있는 쪽을 "
+                "보여 드립니다.")
+        # On a small cap the chips give way before the line that says which case the steps are for.
+        tries = (self._led_by(out, lead, chips[:n], args.get("max_chars") or 0) for n in range(len(chips), -1, -1))
+        return next((led for led in tries if led and led.get("lead")), None)
+
+    def _no_deletion_page(self, request: str, what: str, english: str) -> Optional[Dict[str, Any]]:
+        """ "No page is titled for deleting a gateway", with the nearest page called nearest -- or None when a title is. The bodies are
+        not read, so nothing is said to be absent from the documents (#1170 QA D-1)."""
+        own = re.compile(rf"^(?:how\s+to\s+)?(?:delet|remov)\w*\s+(?:an?\s+|the\s+)?(?:nsx\s+)?(?:tier-?[01]\s+)?{english}s?\b", re.I)
+        if any(own.search(s.heading or "") or own.search(s.title or "") for s in self.store.all_sections()):
+            return None
+        near = [s for s, _score in self.search(request, limit=4)
+                if _BP_PAGE.search(s.heading or "") and re.match(r"(?:delet|remov|disconnect)", s.heading or "", re.I) and re.search(rf"(?:tier-?[01]|nsx)[\s\w-]{{0,20}}{english}", s.english or s.text or "", re.I)][:1]
+        names = ", ".join(s.heading.strip() for s in near)
+        missed = fresh(NOT_FOUND)
+        # NOT_FOUND's own sentence first: the gateway reads a document miss by it (handover.document_rank).
+        missed["headline"] = (f"{NOT_FOUND['headline']} {what} 삭제 절차는 쪽 제목에서 찾지 못했습니다(본문은 확인하지 않았습니다)."
+                              + (f" 가장 가까운 문서는 {names} 이지만 {what} 삭제 절차는 아닙니다." if near else ""))
+        if near:
+            missed["next"] = [f"{names} 보여줘"]
+        missed["used"] = {"source": "knowledge-base", "matched_by": "no-deletion-page"}
+        return missed
 
     def _edge_deploy_held(self) -> List[str]:
         """The Edge deploy-failure articles loaded here, in the table's order (none in vCenter's bundle)."""
@@ -8861,12 +9274,12 @@ class KnowledgeBase:
             return None
         korean = suggest.wants_korean(request)
         if korean:
-            head = ("어느 제품의 지원 종료인지 알려 주세요. 버전별 지원 종료 일정을 답할 수 있는 것은 vSphere(ESXi·vCenter·vSAN)뿐입니다"
-                    f"(공지 KB {'·'.join(held)}). NSX·Aria·VCF·VMware Tools 의 지원 종료 일정은 적재돼 있지 않으니 Broadcom 제품 "
+            head = ("어느 제품의 지원 종료인지 알려 주세요. 버전별 지원 종료 일정을 답할 수 있는 것은 vSphere(ESXi·vCenter·vSAN)와 VCF 입니다"
+                    f"(vSphere 공지 KB {'·'.join(held)}). NSX 4.x·Aria 8.18.x 는 이름을 적으면 답하고, 그 밖의 NSX·Aria 와 VMware Tools 의 일정은 적재돼 있지 않으니 Broadcom 제품 "
                     "수명 주기 페이지에서 확인하세요.")
         else:
-            head = ("Which product's end of support? The release dates answered here are vSphere's (ESXi, vCenter, vSAN; "
-                    f"notices KB {', '.join(held)}). NSX, Aria, VCF and VMware Tools dates are not loaded -- see Broadcom's "
+            head = ("Which product's end of support? The release dates answered here are VCF's and vSphere's (ESXi, vCenter, vSAN; "
+                    f"notices KB {', '.join(held)}). NSX 4.x and Aria 8.18.x are answered by name; the other NSX and Aria releases and VMware Tools are not loaded -- see Broadcom's "
                     "Product Lifecycle page.")
         return {"status": 200, "ok": True, "source": "kb", "headline": head, "reply": head, "data": [],
                 "note": "Print `reply` verbatim -- ask which product; no date from memory.",
@@ -9013,6 +9426,21 @@ class KnowledgeBase:
         title = _opened_title_520(out).lower()
         return next((p for p in pages if p["ref"] in refs or p["name"].lower() in title), None)
 
+    def _holds_power_on_failures(self) -> bool:
+        """Whether an article here is titled for a VM that fails to power on. Without one (the NSX bundle) those words find the API
+        books' sample code, and the sentence is searched as it is typed."""
+        cached = self.__dict__.get("_power_on_failures")
+        if cached is None or cached[0] != self.store.count():
+            held = any(s.kb_id.startswith("kb-") and re.search(r"fail\w*\s+to\s+power", s.title or "", re.I) for s in self.store.all_sections())
+            cached = self.__dict__["_power_on_failures"] = (self.store.count(), held)
+        return cached[1]
+
+    def _opened_stems(self, out: Dict[str, Any]) -> frozenset:
+        """The words of what an answer opened, title and body: the whole KB article, or the manual page. Empty when it is not known."""
+        article, page = str(out.get("_article") or ""), re.search(r"p\.\d+", _opened_title_520(out))
+        return _bp_stems(" ".join(f"{s.title} {s.heading} {s.english or s.text}" for s in map(self.store.section, self.store.positions(article))
+                                  if article.startswith("kb-") or (page and f"({page.group(0)})" in (s.heading or ""))) if article else "")
+
     @staticmethod
     def _bp_labels_520(pages: List[Dict[str, str]]) -> str:
         """ "vSAN Networking (p.2895), Working with vSAN Stretched Clusters (p.2915) 외 3편" -- the words "Best Practices
@@ -9030,6 +9458,12 @@ class KnowledgeBase:
         unread = [] if subject else best_practice_unread_520(request)
         said = " ".join(typed for _w, typed in subject) or " ".join(unread)
         fits = [p for p in pages if best_practice_page_fits_520(subject, p["text"])]
+        # Two or more English words, the titles' own language: matched without their endings too, "encrypted VMs" is p.8850 Best
+        # Practices for Virtual Machine Encryption (#1170 QA D-3).
+        latin = [word for word, typed in subject if typed.isascii() and word not in _BP_PRODUCTS]
+        stems = _bp_stems(" ".join(latin)) if len(latin) >= 2 and len(latin) == len(subject) else frozenset()
+        if stems and not fits:
+            fits = [p for p in pages if stems <= _bp_stems(p["text"])]
         found = isinstance(out, dict) and bool(out.get("data"))
         everything = f"문서의 모범 사례(Best Practices)는 {len(pages)}편입니다. " + BP_PICK
         if not subject and not unread:
@@ -9058,6 +9492,18 @@ class KnowledgeBase:
             return self._best_practice_list_520(
                 pages, pages, f"'{named}' 모범 사례(Best Practices)는 문서 검색과 모범 사례 쪽 제목에서 찾지 못했습니다"
                               f"(not found). 문서의 모범 사례는 {len(pages)}편입니다.", args)
+        opened_stems = self._opened_stems(out) if stems and not fits else frozenset()
+        if opened_stems and not stems & opened_stems and not any(2 * len(stems & _bp_stems(p["text"])) >= len(stems) for p in pages):
+            # "storage path health best practice?" (#1170 Q-5) opened snapshots of SSO nodes as "the closest". Said as not found only
+            # when the page opened has none of the words, in its body either, and no best-practices title has half of them: "NTP
+            # sync" is KB 318545, whose title says time keeping, and "alerts tuning" has p.4639 (#1170 QA D-3). NOT_FOUND's own
+            # sentence first and no rows, so the gateway reads a miss and may ask the other documents (handover.document_rank).
+            missed = fresh(NOT_FOUND)
+            missed["headline"] = (f"{NOT_FOUND['headline']} '{said}' 모범 사례(Best Practices)는 문서 검색과 모범 사례 쪽 제목에서 찾지 못했습니다"
+                                  f"(not found). 문서의 모범 사례는 {len(pages)}편입니다.")
+            missed["next"] = ["모범 사례 목록 보여줘"]
+            missed["used"] = {"source": "knowledge-base", "matched_by": "no-best-practice-page"}
+            return missed
         if this is None or this not in fits:
             # The search's page, whatever it is. No "there is no such page": a title that says the subject in other
             # words, or one word more, failed the word match -- "VM 스냅샷 모범 사례" was told there was none with KB
@@ -9265,7 +9711,7 @@ class KnowledgeBase:
                 break
             rows.append({"ref": row.get("ref") or number, "title": title, "excerpt": line})
             added += 1
-        if added and self._full_cap >= self._RICH_CAP:
+        if added and self._full_cap + DOC_NEXT_TURN_ROOM >= self._RICH_CAP:
             # Titled and counted again with these lines: the note said "print all 2" over three
             # passages (F2 Q3, 10-23), and a lone untitled first passage now has company.
             note = _NOTE_PASSAGES_RX.sub("", str(out.get("note") or "")).replace(NOTE_PASSAGE, "")
@@ -9559,6 +10005,7 @@ class KnowledgeBase:
                 score -= 5
             return score
 
+        pinned, pinned_heading = page_of_sentence(request)
         for section, score in found:
             if section.kb_id in best:
                 continue
@@ -9568,9 +10015,13 @@ class KnowledgeBase:
             # the question's words -- KB 440630's Issue/Introduction says
             # "upgrade sequence" while its short sub-headings outrank it.
             siblings = [self.store.section(p) for p in self.store.positions(section.kb_id)]
+            if section.kb_id == pinned:
+                # The words weigh the neighbours of the page that answers: "Local Manager" is in the title of the import
+                # after it (p.2772), "witness" in that of the traffic page before it (p.2833).
+                siblings = [part for part in siblings if part.heading.startswith(pinned_heading)]
             if not siblings:
                 siblings = [section]
-            shown = max(siblings, key=lambda part: (fit(part), part is section))
+            shown = max(siblings, key=lambda part: (_step_at(part, request) >= 0, fit(part), part is section))
             # The closing list of related articles ("Additional Information": titles, each
             # carrying the question's words) is where an answer never opens (#465: "VM 파일
             # 잠금 걸린 호스트 찾는 방법" opened KB 314365 on it). The article's best other
@@ -10844,7 +11295,7 @@ class KnowledgeBase:
             return None
         ref, title = self._ref(kb_id, seen[0][0])
 
-        def assemble(rows: List[str], hidden: int) -> Dict[str, Any]:
+        def assemble(rows: List[str], hidden: int, more: str = "") -> Dict[str, Any]:
             body = "\n".join(rows)
             if hidden:
                 body += f"\n- ... 외 절 {hidden}개"
@@ -10861,23 +11312,30 @@ class KnowledgeBase:
             else:
                 # The lean shape carries no `used`; see _lean().
                 out.pop("used", None)
+            if more:
+                out["more"] = more
             return out
 
-        for room in (110, 70, 40, 0):
+        # `more` 도 답에 실려 나가므로 넣은 채로 잰다 -- 맞춘 뒤에 붙였더니 이어 본 개요 쪽이 상한을 그만큼 넘었다
+        # (#1055 QA P3-1: 2,359 에 맞춘 쪽이 2,367). `_continue` 는 부른 쪽이 떼어 가므로 세지 않는다.
+        # `more` goes out with the answer and is measured with it: added after the fit, a continued outline page
+        # was that much over its cap. `_continue` is taken off by the caller and is not counted.
+        # 40 과 0 사이에 30 을 둔다: 이어 본 개요 쪽(절 23개)이 40자 꼴로 2,367자라 상한 2,353 에 14자 모자랐고, 바로 0 으로
+        # 내려가 첫 문장 토막 23개(약 870자)가 통째로 빠졌다(#1060 QA P3-1).
+        # A step between 40 and 0: a continued outline page of 23 sections was 14 characters over at 40 and fell straight
+        # to the names alone, losing every first sentence.
+        for room in (110, 70, 40, 30, 0):
             rows = [f"- {name}: {first[:room].rstrip()}" if room and first
                     else f"- {name}" for name, first in seen]
-            out = assemble(rows, 0)
+            out = assemble(rows, 0, NO_MORE if start else "")
             if not max_chars or _wire(out) <= max_chars:
-                if start:
-                    out["more"] = NO_MORE
                 return out
         # Still too big: keep as many names as fit and say how many are left.
         rows = [f"- {name}" for name, _ in seen]
-        while len(rows) > 1 and _wire(assemble(rows, len(seen) - len(rows))) > max_chars:
+        while len(rows) > 1 and _wire(assemble(rows, len(seen) - len(rows), MORE)) > max_chars:
             rows.pop()
-        out = assemble(rows, len(seen) - len(rows))
+        out = assemble(rows, len(seen) - len(rows), MORE)
         # 남은 절 이름을 이어서 볼 수 있게 자리를 기억한다.
-        out["more"] = MORE
         out["_continue"] = {"kb_id": kb_id, "outline_from": start + len(rows)}
         return out
 
@@ -11227,15 +11685,18 @@ class KnowledgeBase:
         """
         # 목차를 이어 보는 경우. 본문 쪽번호가 아니라 절 목록의 자리다.
         if isinstance(page, dict) and page.get("outline_from") is not None:
+            # 머리줄에 붙일 "(이어서)" 의 자리를 먼저 뺀다 -- 상한에 맞춘 뒤에 붙여 그만큼 넘었다(#1055 QA P3-1).
+            # The room of the "(이어서)" the headline gets comes off first: appended after the fit, it went over the cap.
+            suffix = " (이어서)" if lean and not opening else ""
             try:
-                mapped = self.outline(page["kb_id"], max_chars=max_chars,
+                mapped = self.outline(page["kb_id"], max_chars=max(1, max_chars - len(suffix)) if max_chars else 0,
                                       lean=lean, start=int(page["outline_from"]))
             except (KeyError, TypeError, ValueError):
                 return None
             if mapped is not None:
                 mapped["_article"] = page["kb_id"]
-                if lean and not opening:
-                    mapped["headline"] = mapped.get("headline", "") + " (이어서)"
+                if suffix:
+                    mapped["headline"] = mapped.get("headline", "") + suffix
             return mapped
         try:
             kb_id, pos, offset = page["kb_id"], int(page["pos"]), int(page["offset"])

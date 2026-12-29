@@ -284,7 +284,9 @@ class TestTheCollector(unittest.TestCase):
         start = time.monotonic()
         rows = self.run_collector(props, budget=1.0)
         took = time.monotonic() - start
-        self.assertLess(took, 2.0)                     # five 0.3 s hosts at once, the hung one cut at 1 s
+        # Budget 1 s + load margin: the full suite on 4 CPUs measured 2.07 s here. One by one, the hung
+        # 3 s host would take 4.5 s, so 3.0 s still tells the two apart.
+        self.assertLess(took, 3.0)                     # five 0.3 s hosts at once, the hung one cut at 1 s
         by = {r["host"]: r for r in rows}
         self.assertEqual(by["hung.lab"]["error"], "1초 안에 답 없음")
         self.assertEqual(sum(1 for r in rows if r.get("role") == "agent"), 5)

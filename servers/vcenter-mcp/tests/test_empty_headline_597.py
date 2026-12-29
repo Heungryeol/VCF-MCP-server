@@ -37,7 +37,7 @@ class TestAnEmptyList(unittest.TestCase):
 
     def test_a_condition_found_none_of_them(self):
         # "스냅샷 있는 VM 있어?" with 188 VMs and no snapshot read "VM 0대입니다." -- as if there were no VM (#610 QA 610-1).
-        for query, line in (("vm_snapshots", "해당하는 VM 0대입니다."), ("vm_vgpu", "해당하는 VM 0대입니다."),
+        for query, line in (("vm_snapshots", "스냅샷 0개입니다."), ("vm_vgpu", "해당하는 VM 0대입니다."),
                             ("vm_resource_pool", "해당하는 VM 0대입니다."), ("host_certs", "해당하는 호스트 0대입니다.")):
             with self.subTest(query=query):
                 self.assertEqual(korean_headline({"data": [], "used": {"source": "vsphere-sdk", "query": query}}), line)

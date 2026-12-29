@@ -13,10 +13,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import sys
+import time
 import types
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from vcenter_mcp import tools as tools_module
 from vcenter_mcp import vim_client
@@ -28,6 +31,12 @@ from vcenter_mcp.tools import ToolService, slim_result, wire_len, row_count
 GIB = 1024 ** 3
 TIB = 1024 ** 4
 NOW = datetime.now(timezone.utc)
+
+
+def _zone():
+    """The user's zone, read here and not asked of the product (_local_tz): one that answered in UTC would have been expected to."""
+    name = os.environ.get("VC_TZ", "").strip() or "Asia/Seoul"
+    return timezone(timedelta(hours=9)) if name == "Asia/Seoul" else ZoneInfo(name)      # a Photon VM without tzdata has no zone files
 
 
 def created_this_month() -> int:
@@ -42,8 +51,7 @@ def created_this_month() -> int:
     # and 09:00 KST a VM created "16 days ago" is in this month for the
     # server and in the last one for UTC, and the test failed on 159 on
     # 2026-10-17 00:13 KST ("10 of 188" != "9 of 188") with no code change.
-    from vcenter_mcp.vim_client import _local_tz
-    tz = _local_tz()
+    tz = _zone()
     now = NOW.astimezone(tz)
     return sum(1 for i in range(188)
                if (NOW - timedelta(days=(i * 13) % 400)).astimezone(tz).month == now.month
@@ -52,8 +60,63 @@ def created_this_month() -> int:
 
 def this_month() -> int:
     """The month number the server reads "N월" against (VC_TZ)."""
-    from vcenter_mcp.vim_client import _local_tz
-    return NOW.astimezone(_local_tz()).month
+    return NOW.astimezone(_zone()).month
+
+
+def month(back, count=1):
+    """The first and last day of the calendar month `back` months ago; with `count`, of that many months from it."""
+    today = _today()
+    at = today.year * 12 + today.month - 1 - back
+    return date(at // 12, at % 12 + 1, 1), date((at + count) // 12, (at + count) % 12 + 1, 1) - timedelta(days=1)
+
+
+def _today():
+    return datetime.now(_zone()).date()                     # not the product's own "now": a wrong one would be expected as well as answered
+
+
+def wait_out_midnight(*_):
+    """In the last minute and a half of a day, wait for the next one: a count taken before midnight and an answer given after it are of two days."""
+    now = datetime.now(_zone())
+    left = (now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1) - now).total_seconds()
+    if left < 90:
+        time.sleep(left + 0.1)
+
+
+def says_since(answer, words, **ago):
+    """What `answer()` gives back, and whether its line has "<words>(<when>부터)" for a stretch of that length up to now: to the minute it was asked in,
+    and with no hour when that is 00:00."""
+    def when():
+        return f"{datetime.now(_zone()) - timedelta(**ago):%Y-%m-%d %H:%M}".removesuffix(" 00:00")
+    before, out, after = when(), answer(), when()
+    return out, any(f"{words}({at}부터)" in str(out.get("headline")) for at in (before, after))
+
+
+def period_days():
+    """The first and last day of each period a test asks for, on the user's calendar. The lab dates its VMs back from today, so a count written
+    down holds on one day only: the thirteen of "이번 달" were fourteen on 2026-12-26, and main's CI failed from that midnight."""
+    today = _today()
+    monday, year = today - timedelta(days=today.weekday()), today.year
+    september = date(year if today.month >= 9 else year - 1, 9, 1)
+    return {"이번 달": (month(0)[0], today), "지난달": month(1), "지지난달": month(2), "9월": (september, september.replace(day=30)),
+            "이번 주": (monday, today), "지난주": (monday - timedelta(days=7), monday - timedelta(days=1)), "어제": (today - timedelta(days=1),) * 2,
+            "올해": (date(year, 1, 1), today), "작년": (date(year - 1, 1, 1), date(year - 1, 12, 31)), "1~3월": (date(year, 1, 1), date(year, 3, 31))}
+
+
+def made(period, which=lambda vm: True):
+    """The lab's VMs made in that period, those `which` holds for: what an answer about them has to have."""
+    first, last = period_days()[period]
+    return [vm for vm in VMS if first <= vm["created"].astimezone(_zone()).date() <= last and which(vm)]
+
+
+def longer_year():
+    """"올해" or "작년", whichever has more of the lab's VMs: in January "올해" has one or two, too few for an order or a second page."""
+    return max(("올해", "작년"), key=lambda period: len(made(period)))
+
+
+def said_days(period):
+    """The days the answer says beside the period: it is open at the end until the period is over."""
+    first, last = period_days()[period]
+    return f"({first})" if first == last < _today() else f"({first}부터)" if last >= _today() else f"({first}~{last})"
 
 
 # ----------------------------------------------------------------- inventory
@@ -445,6 +508,13 @@ def vm_detail_props(v):
 
 class Vim:
     async def collect(self, kind, properties):
+        if kind == "Folder":                               # 2026-12-24: rainbow-dc > vm > web-servers > batch-01
+            return [{"name": n, "_moid": m, "parent": Ref(up)} for n, m, up in (
+                ("vm", "group-v3", "datacenter-2"), ("web-servers", "group-v10", "group-v3"), ("batch-01", "group-v11", "group-v10"))]
+        if kind == "Datacenter":
+            return [{"name": "rainbow-dc", "_moid": "datacenter-2", "parent": Ref("group-d1")}]
+        if kind == "ResourcePool":
+            return [{"name": p["name"], "_moid": p["moid"], "parent": Ref("domain-c8")} for p in POOLS]
         if kind == "ClusterComputeResource":
             if "summary.numHosts" in properties:
                 # The cluster list's host references: esx11 (host-3) under mgmt-cluster, the other three
@@ -501,6 +571,7 @@ class Vim:
                 "datastore": [Ref(v["ds"])],
                 "network": [Ref(v["net"])],
                 "resourcePool": Ref(v["pool"]),
+                "parent": Ref({0: "group-v10", 1: "group-v11"}.get(int(v["host"][-1]), "group-v3")),
                 "summary.storage.committed": v["committed"],
                 "summary.storage.uncommitted": v["uncommitted"],
                 "guest.toolsStatus": v["tools"],
@@ -657,9 +728,10 @@ class Vim:
         # address; root failed on esx09 (ESXi audit). Older rows drop out of a
         # narrower window the way the real query would.
         from datetime import datetime, timedelta, timezone
-        from vcenter_mcp.vim_client import event_window_hours, _local_stamp
+        from vcenter_mcp.vim_client import login_window, _local_stamp
         now = datetime.now(timezone.utc)
-        hours = event_window_hours(request)
+        hours, span, _said = login_window(request)
+        start, end = span or (now - timedelta(hours=hours), now)
         # The ESXi audit rows name their host; vCenter's own session/SSO rows do not. The
         # lockout is recorded without a domain ("bxadm"), as ESXi writes it (QA F11).
         events = [
@@ -675,7 +747,7 @@ class Vim:
         ]
         rows = []
         for ago, user, ip, host, kind, type_id, message in events:
-            if ago > hours:
+            if not start <= now - timedelta(hours=ago) <= end:
                 continue
             rows.append({"time": _local_stamp(now - timedelta(hours=ago)), "user": user, "ip": ip, "host": host,
                          "kind": kind, "message": message[:80], "event_type": type_id})
@@ -758,7 +830,7 @@ class Vim:
                              "hint": hint})
         return rows
 
-    async def collect_failed_tasks(self, hours):
+    async def collect_failed_tasks(self, hours, span=None):
         # The tasks that ended in error, as vmotion_tasks.task_row gives them, newest first: two failed migrations
         # (a vMotion that got no data over the vMotion network -- the showcase's F5 -- and a relocation refused for
         # space) and a failed snapshot, which is a failed task but no migration (2026-11-21).
@@ -802,6 +874,30 @@ class Vim:
         return {"hosts": hosts,
                 "vm_power": {v["moid"]: ("poweredOn" if v["power"] == "POWERED_ON" else "poweredOff") for v in VMS},
                 "clusters": {"domain-c8": "rainbow-cluster", "domain-c9": "mgmt-cluster"}}
+
+    async def collect_ip_owners(self):
+        # The one-call read of ip_owner.py: the hosts' vmks as collect_vmkernel has them, 12 days up, and each running VM on
+        # an address of its own (10.50.0.<i>), those with Tools running reporting it. bvx-testvm01 has a second NIC.
+        ns = types.SimpleNamespace
+        hosts = (await self.collect_host_info())["hosts"]
+        for h in hosts:
+            h["config.network.vnic"] = [ns(device=r["vmk"], spec=ns(ip=ns(ipAddress=r["ip"], ipV6Config=None)))
+                                        for r in await self.collect_vmkernel() if r["host"] == h["name"]]
+            h["runtime.bootTime"] = NOW - timedelta(days=12, hours=3)
+            if h["summary.quickStats"] is not None:            # test_incident's host that is not responding has none
+                h["summary.quickStats"].uptime = (12 * 24 + 3) * 3600
+        vms = []
+        for i, v in enumerate(VMS):
+            on = v["power"] == "POWERED_ON"
+            its = ([f"10.50.0.{i}"] + (["10.60.0.1", "fd00::60"] if i == 1 else [])) if on and v["tools"] == "toolsOk" else []
+            vms.append({"name": v["name"], "_moid": v["moid"], "guest.net": [ns(ipAddress=[a], ipConfig=None) for a in its],
+                        "guest.ipAddress": its[0] if its else None, "guest.toolsRunningStatus": "guestToolsRunning" if its else "guestToolsNotRunning",
+                        "summary.quickStats": ns(uptimeSeconds=v["guest_up"] if its else None, overallCpuUsage=420 if on else 0,
+                                                 guestMemoryUsage=1024 if on else 0, hostMemoryUsage=3072 if on else 0),
+                        "summary.config.memorySizeMB": v["mem_mib"], "runtime.powerState": "poweredOn" if on else "poweredOff",
+                        "runtime.connectionState": "connected", "runtime.bootTime": v["boot"], "runtime.maxCpuUsage": 2100 * v["cpu"],
+                        "runtime.host": Ref(v["host"]), "config.template": False})
+        return {"hosts": hosts, "vms": vms}
 
     async def collect_physical(self):
         # The uplink fixture above, each vmnic on the vDS (LLDP listen) as
@@ -942,7 +1038,7 @@ def build(cap=1000):
         Datastore="Datastore", Network="Network", ResourcePool="ResourcePool",
         DistributedVirtualSwitch="DistributedVirtualSwitch",
         DistributedVirtualPortgroup="DistributedVirtualPortgroup",
-        ClusterComputeResource="ClusterComputeResource")
+        ClusterComputeResource="ClusterComputeResource", Folder="Folder", Datacenter="Datacenter")
     index = ApiIndex()
     index.add_spec(SPEC, "vcenter")
     cfg = Config(vc_host="vc", vc_user="u", vc_password="p",

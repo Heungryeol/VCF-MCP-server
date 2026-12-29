@@ -22,7 +22,7 @@ from .auth import HealthMiddleware, StaticTokenMiddleware
 from . import suggest
 from .config import Config
 from .spec_index import ApiIndex, parse_spec
-from .tools import ToolService, next_into_note, slim_result, wire_len
+from .tools import DOC_NEXT_TURN_ROOM, ToolService, next_into_note, slim_result, wire_len
 from .wire import as_text
 from .vc_client import VCenterClient
 
@@ -253,6 +253,8 @@ def build_server(config: Config, index: ApiIndex, client: VCenterClient):
     """
     from fastmcp import FastMCP
 
+    if config.small_cap():
+        log.warning("%s", config.small_cap())           # here, not in main(): the gateway builds the server by this function
     service = ToolService(config, index, client)
     # Some platforms store or validate the initialize result and quietly give
     # up on tool discovery when it is larger than they expect. MCP_INSTRUCTIONS
@@ -728,7 +730,10 @@ def _make_lean(mcp, service, traced) -> None:
                                      select=select or "", sort=sort or "",
                                      top=int(top or 0), limit=rows)
         result = slim_result(result)
-        cap = ((service.config.kb_response_chars or service.config.max_response_chars)
+        # 문서 답의 칩·안내도 다음 턴 문장 자리(DOC_NEXT_TURN_ROOM)를 남긴다 — 본문만 남기면 칩이 그 자리를 채웠다(12-12).
+        # A document answer's chips and notes keep the next-turn room free too: with the body alone fitted short, the
+        # starter chips filled the room back up to the cap (12-12, a 2,369-character page under 2,400).
+        cap = ((service.config.kb_response_chars or service.config.max_response_chars) - DOC_NEXT_TURN_ROOM
                if isinstance(result, dict) and result.get("source") == "kb" else service.config.max_response_chars)
         suggest.starter(result, request, cap, wire_len, service.config.starter_chips)
         return next_into_note(result, cap, service.config.next_in_note)

@@ -39,6 +39,7 @@ Row = Dict[str, Any]
 
 SERVICES = "/api/vcenter/services"
 UPTIME = "/api/appliance/system/uptime"
+ADAPTERS = "/api/appliance/networking/interfaces"
 # (path under /api/appliance/health, what the answer calls it). "system" is the appliance's overall mark.
 HEALTH = (("system", "전체"), ("applmgmt", "관리 서비스"), ("database-storage", "DB 저장소"), ("load", "CPU 부하"),
           ("mem", "메모리"), ("storage", "디스크"), ("swap", "스왑"), ("software-packages", "패키지"))
@@ -180,6 +181,22 @@ def asks_services(request: str) -> bool:
     return bool(_VC_WORD.search(text) and _SERVICE_WORD.search(text) and _STATE_ASKED.search(text))
 
 
+# "VCSA 네트워크 어댑터 상태": the appliance's own NIC. The whole sentence, nothing beside it (an allow-list, docs/KOREAN-
+# PHRASING-CHECKLIST.md): with a bare "vCenter" the word may be where the VMs' NICs are looked for, so that one needs
+# "서버" or "어플라이언스" behind it.
+_ADAPTERS_ASKED = re.compile(
+    r"\s*(?:vcsa|v\s*center\s*(?:서버|server|어플라이언스|appliance))\s*(?:의|에)?\s*"
+    r"(?:네트워크|network)?\s*(?:어댑터|adapters?|인터페이스|interfaces?|카드|(?<![a-z])nics?(?![a-z]))\s*(?:의|은|는|이|가|을|를)?\s*"
+    r"(?:(?:링크|link)\s*)?(?:상태|정보|현황|목록|status|state|info)?\s*(?:은|는|이|가|을|를|좀)?\s*"
+    r"(?:보여\s*(?:줘요?|주세요)|알려\s*(?:줘요?|주세요)|확인\s*(?:해\s*줘|해\s*주세요)?|조회\s*(?:해\s*줘|해\s*주세요)?|어때요?|괜찮아)?\s*[?？.!]*\s*",
+    re.I)
+
+
+def asks_adapters(request: str) -> bool:
+    """"VCSA 네트워크 어댑터 상태", "vCenter 어플라이언스 NIC 상태"."""
+    return bool(_ADAPTERS_ASKED.fullmatch(request or ""))
+
+
 _CERT_WORD = re.compile(r"인증서|certificates?|(?<![a-z])certs?(?![a-z])", re.I)
 _STS_SAID = re.compile(r"(?<![a-z])sts(?![a-z])|서명\s*인증서|signing|사이닝|토큰\s*서명", re.I)
 _ROOT_SAID = re.compile(r"신뢰\s*(?:할\s*수\s*있는\s*)?루트|루트\s*인증서|trusted\s*roots?|root\s*(?:ca|cert)|(?<![a-z])vmca(?![a-z])"
@@ -286,11 +303,19 @@ def _chains(body: Any) -> List[str]:
     return found
 
 
+def _left_and_status(row: Dict[str, Any]) -> str:
+    """"341일, 정상"; for 0 the status alone ("❗ 1일 미만 남음"): "0일" read as none left, and the status says it."""
+    return row["상태"] if row["남은 일"] == 0 else f"{row['남은 일']}일, {row['상태']}"
+
+
 def cert_status(days: Optional[int]) -> str:
     if days is None:
         return "만료일 읽지 못함"
     if days < 0:
         return f"❗ 만료됨({-days}일 지남)"
+    if days == 0:
+        # timedelta.days floors: 0 is "some hours left", and "0일 남음" read as none left (#1074 QA P3-3).
+        return "❗ 1일 미만 남음"
     if days < WARN_DAYS:
         return f"❗ {days}일 남음"
     return "주의(90일 이내)" if days < NOTICE_DAYS else "정상"
@@ -316,6 +341,24 @@ def service_rows(body: Any) -> List[Row]:
                      "startup": str(info.get("startup_type") or "").upper(),
                      "health": str(info.get("health") or "").upper(), "message": next((m for m in messages if m), "")})
     rows.sort(key=lambda r: r["id"])
+    return rows
+
+
+def adapter_rows(body: Any) -> List[Row]:
+    """/api/appliance/networking/interfaces as table rows. A state that is not up or down is given as it came, and a
+    missing one is "읽지 못함"."""
+    if isinstance(body, dict):
+        body = body.get("value")
+    rows = []
+    for one in body if isinstance(body, list) else []:
+        if not isinstance(one, dict) or not one.get("name"):
+            continue
+        state, v4 = str(one.get("status") or ""), one.get("ipv4") if isinstance(one.get("ipv4"), dict) else {}
+        address = str(v4.get("address") or "")
+        rows.append({"어댑터": str(one["name"]), "상태": {"up": "연결됨", "down": "끊김"}.get(state.lower(), state or "읽지 못함"),
+                     "IPv4": (f"{address}/{v4['prefix']}" if v4.get("prefix") is not None else address) if address else "-",
+                     "게이트웨이": str(v4.get("default_gateway") or "-"), "할당": str(v4.get("mode") or "-"),
+                     "MAC": str(one.get("mac") or "-")})
     return rows
 
 
@@ -546,6 +589,27 @@ class Vcsa:
         return self._fit(head, table, tail, used, nexts,
                          "표시 {keep}/{total} — 이어보기 없음, 서비스 이름을 붙여 다시 물어 주세요.")
 
+    # -------------------------------------------------------------- the appliance's own network adapters
+    async def adapters(self, request: str) -> Row:
+        """The appliance's NICs with their state and address, as its own API gives them."""
+        used = {"source": "vcenter appliance", "query": "appliance/networking/interfaces"}
+        self._deadline = time.monotonic() + BUDGET
+        status, body = await self._get(ADAPTERS)
+        rows = adapter_rows(body) if status == 200 else []
+        if not rows:
+            why = (self._why_said(status, body) if status != 200 else "응답 형식 확인 필요")
+            said = (self._no_answer("네트워크 어댑터 상태는", body) if status == 0 else
+                    f"vCenter 어플라이언스의 네트워크 어댑터 상태를 읽지 못했습니다({why}). 어플라이언스 관리 화면"
+                    "(https://<vCenter>:5480)의 네트워킹에서 확인합니다.")
+            return {"error": "query_failed", "detail": f"GET {ADAPTERS}: {why}", "used": used, "suggested_reply": said,
+                    "note": "Reply with `suggested_reply` only."}
+        up = [r for r in rows if r["상태"] == "연결됨"]
+        rest = [f"{r['어댑터']} {r['상태']}" for r in rows if r not in up]
+        head = (f"vCenter 어플라이언스 네트워크 어댑터 {len(rows)}개 — 연결됨 {len(up)}"
+                + (f", ❗ {', '.join(rest[:3])}" if rest else "") + ".")
+        return self._fit(head, rows, ["어플라이언스 자신의 어댑터이고, VM·호스트의 어댑터는 이 표에 없습니다."], used,
+                         ["vCenter 서비스 상태 보여줘", "네트워크 목록 보여줘"], "표시 {keep}/{total}.")
+
     def _named(self, rows: List[Row], request: str, name: str) -> Optional[List[Row]]:
         """The services the sentence (or the name argument) names: [] when none is named, None when a name was given
         that is neither vCenter itself nor one of its services."""
@@ -664,7 +728,7 @@ class Vcsa:
             if said.search(request or ""):
                 mine = [r for r in dated if r["종류"].startswith(prefix)]
                 if mine:
-                    head = (f"{mine[0]['종류']} 인증서 만료 {mine[0]['만료일']}({mine[0]['남은 일']}일, {mine[0]['상태']})"
+                    head = (f"{mine[0]['종류']} 인증서 만료 {mine[0]['만료일']}({_left_and_status(mine[0])})"
                             + (f" 외 {len(mine) - 1}개" if len(mine) > 1 else "") + ". " + head)
                     rows = mine + [r for r in rows if r not in mine]
                 else:

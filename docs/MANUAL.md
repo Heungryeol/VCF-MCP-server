@@ -1,4 +1,4 @@
-# VCF MCP Server 매뉴얼 (v1.0)
+# VCF MCP Server 매뉴얼 (v1.1)
 
 1. [개요](#1-개요)
 2. [준비](#2-준비)
@@ -259,7 +259,7 @@ read -rs PKR_VAR_vcenter_password && export PKR_VAR_vcenter_password   # 입력�
 1. 지금 체크아웃된 커밋을 git bundle로 묶습니다. 커밋하지 않은 수정 사항이 있으면 멈춥니다.
 2. Packer가 Photon 5 VM을 무인 설치하고, 코드를 `/opt/brcm-mcp`에 clone한 뒤 `install.sh`를 실행합니다.
 3. VM 안에서 **오프라인 시험**(게이트웨이, 제품 서버 네 개, 설치 도구)을 돌리고 서비스가 제대로 뜨는지 확인합니다. 하나라도 실패하면 OVA를 만들지 않습니다.
-4. 배포 화면에 나올 입력 칸(vApp 속성)을 추가해 `dist/brcm-mcp-<버전>-<커밋>.ova`(예: `brcm-mcp-1.0-1a2b3c4.ova`)와 `.sha256` 파일을 만듭니다.
+4. 배포 화면에 나올 입력 칸(vApp 속성)을 추가해 `dist/brcm-mcp-<버전>-<커밋>.ova`(예: `brcm-mcp-1.1-1a2b3c4.ova`)와 `.sha256` 파일을 만듭니다.
 
 **시간과 화면 — 멈춘 것처럼 보여도 정상입니다**
 
@@ -358,6 +358,8 @@ curl http://<VM 주소>:8080/healthz
 | 배포 화면에서 제품 칸을 비워 두었음 | `brcm-setup infra add` |
 | `brcm-setup check`에서 로그인이 실패해 주소나 계정을 고쳐야 함 | `brcm-setup config`로 설정 파일의 `VC_*`·`NSX_*`·`OPS_*` 값을 직접 고칩니다. 세 칸을 모두 채워 등록된 인프라라면 `infra add`로는 주소나 계정이 바뀌지 않습니다 |
 | 다른 인프라를 더 붙이려 함(레거시 vSphere 7/8 vCenter, 또 다른 VCF) | `brcm-setup infra add` |
+| Avi Load Balancer 를 연결하려 함 | `brcm-setup infra add` 에서 5번(Controller 주소·계정·비밀번호를 묻고, 저장하기 전에 로그인을 시험합니다) |
+| VCF Operations for Networks 를 연결하려 함 | `brcm-setup infra add` 에서 6번(플랫폼 주소·계정·비밀번호·LOCAL/LDAP 를 묻고, 저장하기 전에 로그인을 시험합니다) |
 
 **워크로드 도메인**: 배포 화면으로 연결한 VCF는 입력한 vCenter·NSX(보통 관리 도메인)만 조회합니다. 이 상태에서 같은 VCF의 SDDC Manager를 `infra add`로 입력해도 워크로드 도메인은 추가되지 않습니다(그 SDDC Manager 이름이 기록될 뿐입니다). 10장 "알려진 제한 사항"을 참고하십시오.
 
@@ -395,12 +397,15 @@ VCF Operations for Logs는 기본값(`LOGS_HOST=auto`)에서 Operations 계정�
 > **이 장에서 할 일** — 순서가 중요합니다. **① 주소·토큰 확인(6.1) → ② PAIS에 서버 등록(6.2) → ③ 에이전트 만들기(6.3) → ④ 시험(6.4)**. PAIS 연동만 확인하려면 6.4까지 하면 됩니다. 사용자가 채팅 화면(Open WebUI)에서 쓰려면 6.5까지 합니다.
 
 연결을 마친 MCP 서버를 VCF의 **Private AI Services(PAIS)** 에이전트에 붙이고, 사용자는 **Open WebUI**에서 그 에이전트와 대화합니다.
-Open WebUI pipe(6.5)는 **PAIS 앞에 Authentik이 있는 구성**을 전제로 합니다. 토큰은 Authentik의 OAuth2 password grant로 받습니다.
+Open WebUI pipe(6.5)는 두 구성을 지원합니다: **PAIS 앞에 Authentik이 있는 구성**(토큰을 Authentik의 OAuth2 password grant로 받음, 기본)과 **PAIS 3.0 built-in 계정 구성**(PAIS에서 발급한 API 토큰을 그대로 씀, `AUTH_MODE=api_token`).
 에이전트에 넣을 지시문과 Open WebUI에 올릴 pipe 코드는 이 저장소에 들어 있습니다.
 
 | 파일 | 쓰는 곳 |
 |---|---|
-| `pais/agent-instructions.txt` | PAIS 에이전트의 **Instructions** 칸(파일 내용 전체, 약 18,000자) |
+| `pais/agent-instructions.txt` | PAIS 에이전트의 **Instructions** 칸(파일 내용 전체, 약 20,000자). Avi 와 Operations for Networks 를 모두 연결하지 않은 설치 |
+| `pais/agent-instructions-avi.txt` | 위와 같은 칸(약 20,000자). Avi Load Balancer 를 연결하고(`AVI_HOST` 를 설정해 `avi_query` 가 있는 곳) Operations for Networks 는 없는 설치 |
+| `pais/agent-instructions-ni.txt` | 위와 같은 칸(약 21,000자). VCF Operations for Networks 를 연결한 설치(`NI_HOST` 를 설정해 `ni_query` 가 있는 곳)이고 Avi 는 없을 때 |
+| `pais/agent-instructions-avi-ni.txt` | 위와 같은 칸(약 21,000자). Avi 와 VCF Operations for Networks 를 함께 연결한 설치 |
 | `pais/agent-description.txt` | PAIS 에이전트의 **Description** 칸 |
 | `openwebui/pais_multi_agent_pipe.py` | Open WebUI의 **Function**(pipe). PAIS 에이전트를 Open WebUI 모델 목록에 보여 줍니다 |
 | `openwebui/update_function.py` | 이미 올린 pipe 코드를 새 버전으로 바꿀 때 사용(선택) |
@@ -442,11 +447,14 @@ PAIS가 실행되는 곳(Supervisor 네임스페이스)에서 VM의 8080 포트�
 
    토큰 헤더는 **반드시 넣어야 합니다.** OVA는 설치할 때 토큰을 만들어 켜 두기 때문에(`MCP_API_TOKEN`), 헤더 없이 등록하면 서버가 401을 돌려주고 도구 목록이 나오지 않습니다.
 
-4. 도구 목록이 나오면 **APPROVE ALL TOOLS**를 누릅니다. 네 제품(vCenter, NSX, Operations, Logs)을 모두 연결한 기본 설정에서는 도구 10개가 보입니다: `vcenter_query` · `vcenter_server_info` · `nsx_query` · `nsx_server_info` · `ops_query` · `ops_top_n` · `ops_get_metric` · `logs_query` · `logs_incident` · `logs_correlate`. 연결된 제품의 도구만 보이므로, vSphere만 등록했다면 `vcenter_*` 두 개만 나옵니다. 지금 어떤 도구가 있는지는 `brcm-setup selftest`로 확인할 수 있습니다.
+4. 도구 목록이 나오면 **APPROVE ALL TOOLS**를 누릅니다. 네 제품(vCenter, NSX, Operations, Logs)을 모두 연결한 기본 설정에서는 도구 10개가 보입니다: `vcenter_query` · `vcenter_server_info` · `nsx_query` · `nsx_server_info` · `ops_query` · `ops_top_n` · `ops_get_metric` · `logs_query` · `logs_incident` · `logs_correlate`. Avi(`brcm-setup infra add` 5)와 Operations for Networks(6)를 연결했다면 `avi_query` · `ni_query` 가 더해져 12개입니다(1.1 부터 포함). 목록은 한 쪽에 10개씩 나오므로 11번째부터는 다음 쪽에 있습니다. 연결된 제품의 도구만 보이므로, vSphere만 등록했다면 `vcenter_*` 두 개만 나옵니다. 지금 어떤 도구가 있는지는 `brcm-setup selftest`로 확인할 수 있습니다.
 
-- PAIS에서는 등록한 헤더를 수정할 수 없습니다. `brcm-setup token rotate`로 토큰을 바꿨다면 서버를 지우고 다시 등록합니다.
-- `brcm-setup update`로 받은 새 버전에서 도구가 늘거나 바뀌었다면(`brcm-setup selftest`의 도구 목록이 달라졌다면), 서버를 지우고 다시 등록한 뒤 **APPROVE ALL TOOLS**를 다시 누릅니다. PAIS는 처음 받은 도구 목록을 계속 기억하기 때문입니다.
-- **서버를 다시 등록했다면 에이전트에도 도구를 다시 붙여야 합니다.** 에이전트 편집 화면의 **Tools**에서 이전 도구를 빼고, **Add tools**로 새로 승인한 도구를 고른 뒤 저장합니다(6.3의 3단계). 이 작업을 하지 않으면 에이전트가 지워진 서버의 도구를 계속 가리킵니다.
+- 새 버전으로 업데이트했거나 Avi·Operations for Networks를 새로 연결해 도구가 **늘었다면**(`brcm-setup selftest`의 도구 목록에 새 이름이 생겼다면), 서버를 지울 필요 없이 다음 세 단계면 됩니다. PAIS는 저장해 둔 도구 목록을 쓰므로 그대로 두면 새 도구가 에이전트에 가지 않습니다 — 에이전트가 Avi·NI 질문을 다른 도구로 보내는 것이 그 증상입니다.
+  1. **MCP Servers**에서 그 서버를 열고 **REFRESH SERVER DETAILS**를 누른 뒤 화면을 새로 고칩니다. 도구 수가 늘어 있어야 합니다.
+  2. 새로 나타난 도구는 **Not approved**입니다(목록의 다음 쪽에 있을 수 있습니다). 그 도구의 스위치만 켭니다 — 기존 도구는 그대로 둡니다.
+  3. 에이전트 편집 화면의 **Tools** → **Add tools**에서 새 도구를 골라(MCP Server 열이 이 서버인지 확인) **ADD**하고 저장합니다. 도구 수가 맞는지 다시 열어 봅니다.
+  4. Avi나 Operations for Networks를 새로 연결했다면 에이전트의 **Instructions**도 그 구성의 판으로 바꿉니다(6.1 표의 `pais/agent-instructions-avi.txt`·`-ni.txt`·`-avi-ni.txt`). 도구만 붙이고 지시문이 기본 판이면 모델이 새 도구를 언제 쓸지 모릅니다.
+- 도구의 **이름이 바뀌거나 빠졌다면**, 또는 토큰을 바꿨거나(`brcm-setup token rotate` — PAIS에서는 등록한 헤더를 수정할 수 없습니다) 주소가 바뀌었다면, 서버를 지우고 다시 등록한 뒤 **APPROVE ALL TOOLS**를 누르고 에이전트에도 도구를 다시 붙입니다. 에이전트 편집 화면의 **Tools**에서 이전 도구를 빼고, **Add tools**로 새로 승인한 도구를 고른 뒤 저장합니다(6.3의 3단계). 이 작업을 하지 않으면 에이전트가 지워진 서버의 도구를 계속 가리킵니다.
 
 ### 6.3 PAIS 에이전트 만들기
 
@@ -458,7 +466,7 @@ PAIS가 실행되는 곳(Supervisor 네임스페이스)에서 VM의 8080 포트�
    | Name | 예: `vcf-ops-agent` |
    | Description | `pais/agent-description.txt`의 내용 |
    | Model Endpoint | **도구 호출(tool calling)을 지원하는** 모델 |
-   | Instructions | 켜고, `pais/agent-instructions.txt`의 내용을 **줄이지 말고 전체** 붙여 넣습니다 |
+   | Instructions | 켜고, `pais/agent-instructions.txt`(Avi·Operations for Networks 를 연결했으면 6.1 표에서 그 구성의 파일)의 내용을 **줄이지 말고 전체** 붙여 넣습니다 |
    | Knowledge base | 붙이지 않습니다. 문서와 KB 검색은 MCP 서버가 합니다 |
    | Session | **Use session은 Off**로 둡니다. 이어 보기("나머지 보여줘")는 서버가 기억합니다. 켜 두면 대화가 길어질수록 응답이 무거워집니다 |
    | Chat history max length | **비워 두지 말고 `8192`를 넣습니다.** 이 칸을 비워 두면 에이전트를 저장할 수 없고, Session을 Off로 둬도 값이 필요합니다. 이전 대화 길이의 상한이며 단위는 글자 수(characters)입니다 — 칸 아래에 기본값이 "1500 characters" 로 표시됩니다. `8192`는 아래 "시험한 구성"에서 문제없이 쓴 값입니다. 실제로 이전 대화를 보내고 줄이는 것은 Open WebUI pipe입니다(6.5의 대화 이력 Valve) |
@@ -470,7 +478,7 @@ PAIS가 실행되는 곳(Supervisor 네임스페이스)에서 VM의 8080 포트�
 | 시험한 구성 | 값 |
 |---|---|
 | 모델 | `gemma-4-26b-a4b-gptq` |
-| 서빙 | vLLM 0.30.0 — `--max-model-len 16384 --gpu-memory-utilization 0.85 --max-num-seqs 16 --enable-prefix-caching --enable-auto-tool-choice --tool-call-parser gemma4 --reasoning-parser gemma4 --language-model-only` |
+| 서빙 | vLLM 0.30.0 — `--max-model-len 17408 --gpu-memory-utilization 0.85 --max-num-seqs 16 --enable-prefix-caching --enable-auto-tool-choice --tool-call-parser gemma4 --reasoning-parser gemma4 --language-model-only` |
 | PAIS 모델 설정 | 응답 토큰 상한(`max_tokens`)을 **1,500 이상**으로. 너무 작으면 표가 있는 답이 중간에 잘립니다 |
 | 서버 답 크기 | `brcm-setup profile 16k`(OVA 기본값과 같음) |
 | PAIS 에이전트 설정 | Chat history max length `8192`, Use session Off |
@@ -494,7 +502,7 @@ Agent Builder의 **Playground**에서 새 세션을 열고 아래처럼 물어�
 ### 6.5 Open WebUI에 pipe 올리기
 
 pipe는 PAIS의 OpenAI 호환 API로 에이전트 목록을 읽어 Open WebUI의 모델로 보여 주고, 사용자의 질문을 해당 에이전트로 전달합니다.
-PAIS 토큰은 **Authentik의 OAuth2 password grant**로 받습니다(PAIS 앞에 Authentik이 있는 구성). 다른 IdP를 쓴다면 토큰을 받는 부분(`_fetch_token`)을 그 IdP에 맞게 고쳐야 합니다.
+PAIS 토큰은 기본으로 **Authentik의 OAuth2 password grant**로 받습니다(PAIS 앞에 Authentik이 있는 구성). PAIS 3.0을 built-in 계정(Authentik 없음)으로 세웠다면 3번 표 아래의 **API 토큰 모드**를 씁니다. 다른 IdP를 쓴다면 토큰을 받는 부분(`_fetch_token`)을 그 IdP에 맞게 고쳐야 합니다.
 
 1. Open WebUI에 관리자로 로그인해 **관리자 패널 → Functions → +** (새 Function)을 엽니다.
 2. 이름을 정하고(예: `PAIS Multi Agent Pipe`), 코드 칸을 `openwebui/pais_multi_agent_pipe.py`의 내용으로 바꾼 뒤 **저장**하고 **활성화**합니다.
@@ -511,6 +519,20 @@ PAIS 토큰은 **Authentik의 OAuth2 password grant**로 받습니다(PAIS 앞�
    | `VERIFY_SSL` | Open WebUI가 사설 CA를 신뢰하도록 설정하기 전까지는 `false`, 운영 환경에서는 `true`. `true`로 쓰려면 Open WebUI 컨테이너에 CA 묶음을 넣고 `SSL_CERT_FILE`로 지정합니다 |
 
    나머지 Valve(대화 이력 정리, 힌트, 칩)는 기본값을 그대로 둡니다.
+   응답 토큰 상한(`FORWARD_FALLBACK`, 기본 `max_tokens=8192`)도 그대로 둡니다. 앞 대화가 있거나 질문이 길면 pipe가 그 길이만큼 자동으로 줄여(3072까지) 보냅니다. `FORWARD_DEFAULTS`나 채팅의 Controls에 직접 넣은 값은 줄이지 않습니다.
+
+   **API 토큰 모드(PAIS 3.0 built-in 계정, Authentik 없음)** — 위 표의 Authentik·OIDC 칸은 비워 두고 다음만 넣습니다.
+
+   | Valve | 값 |
+   |---|---|
+   | `PAIS_API_BASE_URL` | `https://<PAIS 주소>/api/v1/compatibility/openai/v1` |
+   | `AUTH_MODE` | `api_token` (비워 두면 Authentik 구성. 그 밖의 값은 모델 목록에 "AUTH_MODE 값 … 을 알 수 없습니다" 오류로 보입니다) |
+   | `PAIS_API_TOKEN` | PAIS에 로컬 계정으로 로그인해 **사용자 메뉴 → API Tokens**에서 발급한 토큰. 파이프 전용 로컬 계정을 따로 두는 것을 권합니다(그 계정을 지우면 파이프가 멈춥니다). 앞뒤 공백은 지워지고, 줄바꿈 같은 문자가 섞여 들어가면 요청하기 전에 "허용되지 않는 문자" 오류로 알립니다 |
+   | `VERIFY_SSL` | 위와 같음 |
+
+   - PAIS를 UI로 활성화하면서 로컬 계정을 넣었다면 API 토큰이 꺼진 채로 만들어집니다. Broadcom 활성화 문서(*Activate Private AI Services 3.0 in an Organization Namespace by Using the UI*)의 활성화 뒤 단계대로 kubectl로 PAISConfiguration을 편집해 `spec.auth.providers`의 `staticCredentials`에 `apiTokens`(`expirationDefault: 720h`, `expirationMax: 8760h`)를 넣어 켠 뒤 발급합니다. PAIS 릴리스 노트에도 같은 내용이 알려진 문제로 적혀 있습니다.
+   - 이 토큰은 자동으로 갱신되지 않습니다(위 설정의 기본 만료 720h = 30일). 만료되거나 PAIS에서 폐기되면 모델 목록과 모든 질문에 "PAIS API 토큰이 만료되었거나 폐기되었습니다"가 보이므로, 만료 전에 새로 발급해 `PAIS_API_TOKEN`을 바꿉니다.
+   - Broadcom VCF 9.1 설계 가이드는 PAIS의 로컬 인증을 운영용으로 권하지 않습니다(PAIF-PL-RCMD-PAIS-010). VCF Automation이 있는 구성에서는 VCF Automation을 PAIS 인증 제공자로 쓰는 것을 권합니다(PAIF-PL-RCMD-PAIS-008).
 4. 모델 목록에 PAIS 에이전트 이름(6.3에서 정한 Name)이 보이면 연결된 것입니다. 목록에 오류 문구가 보인다면 그 문구가 원인입니다(토큰 발급 실패, 주소 오류 등).
 5. **관리자 패널 → 설정 → 인터페이스**에서 다음을 설정합니다.
    - **후속 질문 생성**(Follow Up Generation)을 켭니다. 답 끝의 "이어서 물어볼 만한 것"이 질문 칩으로 표시됩니다.
@@ -521,7 +543,8 @@ PAIS 토큰은 **Authentik의 OAuth2 password grant**로 받습니다(PAIS 앞�
 
 - **코드를 새 버전으로 바꾼 뒤에는 Valves를 다시 확인합니다.** 코드를 저장하면 Valves가 빈 기본값으로 돌아갈 수 있습니다. `invalid_client` 오류가 나면 이 경우입니다.
 - 코드만 바꿀 때는 스크립트를 쓸 수 있습니다: `OPENWEBUI_URL=https://<open webui> OPENWEBUI_KEY=<관리자 API 키> OPENWEBUI_FUNCTION_ID=<Function ID> python3 openwebui/update_function.py`(사설 CA라면 `--insecure`를 붙입니다). Function ID는 Functions 화면의 주소나, 모델 ID의 앞부분(`<Function ID>.<에이전트 ID>`)에서 확인할 수 있습니다.
-- pipe는 Open WebUI 0.10에서 시험했습니다. Function에는 `httpx`가 필요한데, Open WebUI 이미지에 기본으로 들어 있습니다.
+- MCP 서버를 다시 배포하는 동안(1분쯤)에는 질문에 "MCP 서버에 연결하지 못해 값을 읽지 못했습니다"라고 답하거나, 답 아래에 `All connection attempts failed`가 연결 실패 때도 나오는 문구라는 한 줄이 붙을 수 있습니다. 이때는 값이 0건이라는 뜻이 아니므로 잠시 뒤 다시 물어봅니다. 모델이 이 문구를 옮기지 않고 "정보가 없습니다"처럼 쓴 답은 pipe가 가리지 못합니다.
+- pipe는 Open WebUI 0.10(Authentik 구성)과 0.14.3(API 토큰 모드)에서 시험했습니다. Function에는 `httpx`가 필요한데, Open WebUI 이미지에 기본으로 들어 있습니다.
 
 ### 6.6 다른 MCP 클라이언트
 
@@ -534,6 +557,7 @@ PAIS가 아닌 MCP 클라이언트도 6.1의 URL과 헤더로 연결할 수 있�
 |---|---|
 | `brcm-setup status` | 서비스 상태, 버전(커밋), 연결된 제품 |
 | `brcm-setup update` | 이 저장소의 새 버전을 받아 시험한 뒤 다시 시작합니다. 특정 버전을 받으려면 `brcm-setup update v1.1`처럼 태그 이름을 붙입니다 |
+| `brcm-setup update --file <파일>` | 인터넷 없이 **업데이트 파일** 하나로 새 버전을 적용합니다(아래 7.1) |
 | `brcm-setup rollback` | 직전에 정상 동작하던 버전으로 되돌립니다 |
 | `brcm-setup kb` | `kb/`와 `/opt/brcm-mcp-data/kb/`에 넣은 묶음을 다시 읽어 들입니다 |
 | `brcm-setup calls` | 최근 10분 동안 게이트웨이가 받은 도구 호출 |
@@ -542,8 +566,41 @@ PAIS가 아닌 MCP 클라이언트도 6.1의 URL과 헤더로 연결할 수 있�
 
 - 새 버전은 한 달 주기로 나옵니다. 이미 배포한 VM은 **OVA를 다시 만들지 않고** `brcm-setup update`로 업데이트합니다.
 - VM 안의 파일을 직접 고치지 마십시오. 수정된 파일이 있으면 `update`가 거부합니다.
-- 인터넷이 없는 VM은 인터넷이 되는 VM에서 `deploy/airgap/make-kit.sh`로 키트를 만들어 옮긴 뒤 `apply-kit.sh`로 적용합니다.
+- 인터넷이 없는 VM은 릴리스의 **업데이트 파일**로 업데이트합니다(7.1).
 - 운영 환경에서는 `*_VERIFY_SSL=true`로 바꾸고 CA 묶음을 설정하십시오(템플릿의 기본값은 랩용인 `false`입니다).
+
+### 7.1 업데이트 파일로 업데이트 (인터넷 없이)
+
+릴리스마다 파일이 두 종류 올라옵니다.
+
+| 파일 | 쓰는 곳 |
+|---|---|
+| 소스(저장소 그대로) · 매뉴얼 · 런북 | **처음 구축**: 테스트 환경에서 OVA 를 만듭니다(3장) |
+| `brcm-mcp-update-<버전>.tar` · `.tar.sha256` | **업데이트**: 이미 배포한 VM 에 새 버전을 적용합니다 |
+
+업데이트 파일에는 그 버전의 코드(git 묶음)와 필요한 파이썬 패키지가 모두 들어 있어, VM 에 인터넷이 없어도 됩니다.
+적용 순서는 `brcm-setup update`와 같습니다: 패키지 설치 → 오프라인 시험 → 재시작 → 상태 확인. 어디서든 실패하면 이전 버전으로 자동으로 돌아가고, 나중에 `brcm-setup rollback`으로 되돌릴 수도 있습니다.
+
+1. 두 파일(`.tar`와 `.tar.sha256`)을 **같은 폴더**에 함께 VM 으로 옮깁니다(예: `/root`).
+2. VM 에서 실행합니다.
+   ```bash
+   brcm-setup update --file /root/brcm-mcp-update-1.1.tar
+   ```
+   `.sha256`과 맞지 않으면 아무것도 바꾸지 않고 멈춥니다(파일을 다시 옮기십시오). 끝나면 `brcm-setup status`의 커밋이 새 버전입니다.
+
+**v1.0 으로 배포한 VM 의 첫 업데이트**는 `--file` 옵션이 아직 없으므로 한 번만 아래처럼 합니다. 파일 안의 적용 스크립트가 같은 일을 합니다.
+```bash
+cd /root && sha256sum -c brcm-mcp-update-1.1.tar.sha256
+install -d /opt/brcm-mcp-data/airgap && tar -C /opt/brcm-mcp-data/airgap -xf brcm-mcp-update-1.1.tar
+/opt/brcm-mcp-data/airgap/brcm-mcp-update-1.1/apply-kit.sh
+```
+
+- 업데이트에 성공하면 그 VM 은 그 뒤로도 파일로 업데이트합니다(코드도 패키지도 파일 안의 묶음에서 받습니다). 업데이트가 거부되거나 실패해 되돌아가면 원래 받던 곳으로 되돌려 놓습니다. 성공하면 예전 업데이트 파일의 폴더는 지웁니다. 다시 인터넷으로 받으려면:
+  `git -C /opt/brcm-mcp remote set-url origin https://github.com/Heungryeol/VCF-MCP-server.git && rm /opt/brcm-mcp-data/wheels`
+- 업데이트 파일은 OVA 를 만드는 작업 PC(Photon OS 5)에서 만듭니다: 저장소 폴더에서 `./deploy/airgap/make-update.sh v1.1` → `dist/brcm-mcp-update-1.1.tar`(약 50MB). 릴리스에 이미 올라온 파일을 쓰면 직접 만들 필요는 없습니다.
+  - 패키지는 Python 버전마다 다르므로, 작업 PC 의 `python3 -V` 와 VM 의 `python3 -V` 가 같은 버전(예: 3.14)이어야 합니다. OVA 는 빌드 때 `tdnf update` 로 Python 을 올리므로 작업 PC 도 `tdnf -y update` 를 해 둡니다. 다르면 적용은 아무것도 바꾸기 전에 멈추고 두 버전을 알려 줍니다. Photon OS 5 가 아닌 곳에서는 만들기를 거부합니다.
+- 시험을 건너뛰려면 `brcm-setup update --file <파일> --skip-tests` 처럼 뒤에 붙입니다(대상은 그대로 파일의 버전입니다).
+- 새 버전에서 도구가 늘었으면(`brcm-setup selftest`의 도구 목록), PAIS에서 서버의 **REFRESH SERVER DETAILS** → 새 도구 승인 → 에이전트에 추가를 합니다. 도구 이름이 바뀌거나 빠졌으면 서버를 지우고 다시 등록합니다(6.2).
 
 ## 8. 동작 방식
 
@@ -558,7 +615,7 @@ PAIS가 아닌 MCP 클라이언트도 6.1의 URL과 헤더로 연결할 수 있�
 1. **질문 하나에 호출 하나.** 모델은 사용자의 문장을 `*_query` 도구에 그대로 넘깁니다. 어떤 API를 부를지는 모델이 아니라 서버가 문장을 읽고 정합니다. 작은 모델로도 쓸 수 있게 하려는 것입니다.
 2. **게이트웨이의 전달.** 모델이 다른 제품의 도구를 골라도(예: 알림 질문을 vCenter 도구로 보내도) 게이트웨이가 맞는 제품으로 넘겨 답합니다. 여러 제품의 값을 합쳐야 하는 질문(주요 이슈 정리, 원인 분석, 인프라 현황)은 게이트웨이가 여러 제품을 동시에 호출해 하나의 답으로 만듭니다.
 3. **모르는 것을 아는 척하지 않습니다.** 읽지 못한 값은 "확인 못 함"과 그 이유로 답합니다. 0건과 읽지 못한 것을 구분합니다.
-4. **답 크기 제한.** 답은 모델의 컨텍스트에 맞는 크기(기본값: vCenter·NSX·Logs 약 2,800자, Operations 약 1,500자) 안에서 만들고, 넘치는 부분은 "나머지 보여줘"로 이어서 봅니다.
+4. **답 크기 제한.** 답은 모델의 컨텍스트에 맞는 크기(기본값: vCenter·NSX·Logs 약 2,000자, Operations 약 1,500자) 안에서 만들고, 넘치는 부분은 "나머지 보여줘"로 이어서 봅니다.
 5. **문서 검색.** `kb/`의 묶음을 시작할 때 메모리 색인으로 읽어 들입니다. 방법·절차나 오류 문장에 관한 질문은 이 색인에서 해당 쪽을 찾아 출처(문서 이름과 쪽, KB 번호)와 함께 답합니다. 한국어 질문은 용어 사전으로 영어 낱말을 더해 검색합니다.
 6. **읽기 전용.** 제품 API는 조회만 호출합니다(`*_READ_ONLY=true`).
 7. **한 제품의 문제가 전체를 멈추지 않습니다.** 설정이 틀렸거나 접속되지 않는 제품은 로그를 남기고 빠지며, 나머지 제품은 계속 동작합니다.
@@ -579,7 +636,7 @@ PAIS가 아닌 MCP 클라이언트도 6.1의 URL과 헤더로 연결할 수 있�
 
 ## 10. 알려진 제한 사항
 
-이 버전(v1.0)에서 알고 있지만 아직 고치지 않은 동작입니다. 질문을 바꿔서 피할 수 있는 항목은 그 방법을 함께 적었고, 피할 방법이 없는 항목도 있습니다. 다음 버전부터 줄여 나갈 예정입니다.
+이 버전(v1.1)에서 알고 있지만 아직 고치지 않은 동작입니다. 질문을 바꿔서 피할 수 있는 항목은 그 방법을 함께 적었고, 피할 방법이 없는 항목도 있습니다. 다음 버전부터 줄여 나갈 예정입니다.
 
 ### 문서·KB 검색
 
@@ -594,17 +651,19 @@ PAIS가 아닌 MCP 클라이언트도 6.1의 URL과 헤더로 연결할 수 있�
 
 ### vCenter·NSX 조회
 
+- **IDS/IPS 의 이벤트·알람과 방화벽 규칙의 적중 횟수(히트 카운트)는 읽지 않습니다.** "IDS 이벤트 있어?"에는 IDS 와 상관없는 NSX 알람 표가, "app 정책에서 안 쓰는 규칙 있어?"에는 적중과 상관없이 그 정책의 규칙 전체가 나올 수 있습니다. 이 답을 보고 규칙을 지우지 말고, NSX Manager 화면에서 적중 횟수를 확인하십시오.
 - 목록의 다음 쪽은 "나머지 보여줘"나 "다음 20개"로 물어 주십시오. vCenter는 목록을 보여 준 바로 뒤에 "다음 …"으로 시작하는 질문("다음 알람", "다음 버전", "다음 단계", "next hop …")을 받으면 앞 목록의 다음 쪽으로 이해할 수 있습니다. 새 질문은 "다음" 없이 물어 주십시오.
 - vCenter의 알람, 스냅샷, 포트 그룹 표는 이어 보기를 지원하지 않습니다. 표가 잘렸다면 색, 종류, 이름으로 범위를 좁혀 다시 물어 주십시오. 호스트 버전 표는 "나머지 보여줘"로 다음 쪽을 볼 수 있습니다.
-- 문서를 보여 준 바로 뒤에 조회 질문을 하면(예: Tools 업그레이드 문서 다음에 "Tools 버전 올려야 하는 VM"), 앞 문서를 이어 읽는 것으로 이해할 수 있습니다. 대상(VM, 호스트)을 분명히 밝혀 다시 물어 주십시오.
+- 문서를 보여 준 바로 뒤에 조회 질문을 하면 앞 문서를 이어 읽는 것으로 이해할 수 있습니다. 대상(VM, 호스트)을 분명히 밝혀 다시 물어 주십시오.
 - 번호 없이 vmk, vmnic, 업링크를 묻는 질문이나, "T0"와 "Tier-0"처럼 같은 뜻을 다르게 쓴 질문은 조회로 갈 때도 있고 문서로 갈 때도 있습니다. "Tier-0 게이트웨이가 다운되면 어떤 영향이 있어?"에는 영향이 아니라 Tier-0 목록 표로 답합니다. 이 표를 "영향 없음"으로 읽지 마십시오. 이 문장으로는 영향이나 HA 문서가 열리지 않으니, "Tier-0 HA 모드 변경 방법"처럼 물어 주십시오.
-- NSX의 Edge 노드 "사양"을 물으면 노드 상태 표로 답합니다. 사양 문서는 따로 물어 주십시오.
+- NSX의 Edge 노드 "사양"만 물으면 노드 상태 표로 답합니다. 필요한 사양은 "엣지 노드 사양 요건 알려줘"로 물어 주십시오.
 - VM 업타임 표의 순서는 질문에서 요청한 정렬을 따릅니다. 첫 쪽 첫 줄의 VM 이름 뒤 괄호 안에 "— 표는 요청한 정렬 순서"라고 적혀 있으면, 그 VM은 표에서 켜져 있는 VM 중 첫 행입니다. 이 표시가 없으면 첫 줄의 VM은 목록 전체를 기준으로 고른 것(가장 오래 켜진 VM이나 가장 최근에 켜진 VM, 재부팅 질문이면 게스트 OS 가동 시간이 가장 짧은 VM)이라 표의 첫 행과 다를 수 있습니다. 답의 첫 줄과 표의 첫 행이 같은 VM인지 확인하십시오. 이 표시는 답 길이에 따라 첫 질문에서도, 같은 대화의 두 번째 질문부터도 빠질 수 있습니다. 순서를 바꾸려면 "최근 켜진 VM 순으로 보여줘" 또는 "오래 켜진 VM 순으로 보여줘"로 물어 주십시오. "적은 순", "최신순", "켜진 시각 순"은 방향으로 이해하지 못합니다("짧은 순", "최근"은 이해합니다).
+- GPU가 없는 VM은 "GPU 없는 VM", "esx08 의 GPU 없는 VM"처럼 물어 주십시오. 리소스 풀이나 게스트 OS를 함께 말하면("dev 리소스 풀의 GPU 없는 VM", "GPU 없는 Windows VM") GPU가 있는 VM이 나옵니다.
 - "지원 종료된 ESXi 호스트 있어?"는 일반 지원 종료(EoGS) 날짜로만 판단합니다(기술 안내 종료(EoTG)는 보지 않습니다). "호스트가 있어?", "보여주세요"처럼 조사나 어미를 바꾸면 지원 종료로 거르지 않은 호스트 목록이 나오니, 이 문장 그대로 물어 주십시오.
 - 클러스터 이름으로 VMkernel 표를 좁히는 것은 "<클러스터> vmk MTU 보여줘" 같은 짧은 형식에서만 됩니다. "ESXi 호스트"나 "모든 호스트"를 붙이면 전체 호스트의 표가 나옵니다. 데이터센터가 달라도 이름이 같은 클러스터 두 개는 한 표로 합쳐집니다.
 - "Tools 레벨 낮은 VM"은 업그레이드가 필요한 VM의 표입니다. "… VM 목록"만 쓰거나 "VMTools …"처럼 쓰면 업그레이드 필요 여부로 거르지 않은 목록이 나오니, "Tools 업그레이드 필요한 VM"으로 물어 주십시오.
 - NSX에서 "<노드 이름> 터널 상태"를 물으면, 그 이름(숫자나 점이 들어간 이름)에 맞는 트랜스포트 노드가 하나일 때는 그 노드의 행으로 답하고, 여럿이면 어느 노드인지 되묻습니다. 선택지는 최대 4개이며, 그 밖의 노드는 "<표시 이름> 터널 상태"로 직접 물어 주십시오. 다음 경우에는 노드 행 대신 문서나 안내로 답합니다: 표시 이름이 같은 노드가 둘인 경우, 표시 이름의 첫 점 앞에 공백이나 괄호가 있는 경우("esx01 (maint)"), 한 이름에 맞는 노드가 여럿이고 그중 표시 이름에 공백이나 괄호가 있는 경우. 이때는 "BFD 터널 상태 보여줘" 표를 보십시오. 이상이 있는 노드는 모두 나오고, 표에 없는 노드는 터널이 모두 UP인 노드로 셉니다.
-- `brcm-setup profile 4k`(상한 1,000자)나 상한을 1,200자 이하로 잡은 환경에서는 터널과 DFW 답의 "나머지 보여줘" 칩이 빠지거나, 첫 쪽이 상한을 넘을 수 있습니다. 16k 프로필과 기본값(2,800자·1,500자)에서는 생기지 않습니다.
+- `brcm-setup profile 4k`(상한 1,000자)나 상한을 1,200자 이하로 잡은 환경에서는 터널과 DFW 답의 "나머지 보여줘" 칩이 빠지거나, 첫 쪽이 상한을 넘을 수 있습니다. 16k 프로필과 기본값(2,000자·1,500자)에서는 생기지 않습니다.
 - NSX 단독 에이전트에서는 VM이 실행 중인 호스트처럼 vCenter가 가진 정보를 묻는 칩에 "vCenter가 가진 정보"라고만 답합니다. 게이트웨이를 거치면 vCenter가 답합니다.
 
 ### VCF Operations

@@ -28,7 +28,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from . import infra
+from . import askback, envswitch, infra
 from .vmtopo import wire_len
 
 # A name short enough that one letter is a sixth of it or more names too many neighbours ("ks-m01" / "ks-w01");
@@ -39,7 +39,7 @@ _TOKEN = re.compile(r"(?<![A-Za-z0-9_.-])[A-Za-z0-9][A-Za-z0-9_.-]{4,}[A-Za-z0-9
 
 def enabled() -> bool:
     """BRCM_INFRA_TYPO=off asks every sentence as it came (main before 2026-11-21)."""
-    return os.getenv("BRCM_INFRA_TYPO", "on").strip().lower() not in ("off", "0", "false", "no")
+    return envswitch.on("BRCM_INFRA_TYPO")
 
 
 def ask_back() -> bool:
@@ -97,6 +97,28 @@ def question(reading: Reading) -> Dict[str, Any]:
              f"아직 아무것도 조회하지 않았습니다 — 맞으면 아래 질문으로 다시 물어 주세요.")
     return {"status": "ok", "ok": True, "reply": reply, "next": [chip], "note": ASK_NOTE,
             "used": {"source": ASK_SOURCE, "view": "question", "said": reading.said, "registered": reading.label}}
+
+
+class NameAsked(askback.Asked):
+    """question() as the last answer the user got (#957 G-64 (3)); askback.py says what is held after it."""
+
+    __slots__ = ("said", "label")
+
+    def __init__(self, reading: Reading, chip: str, **before: Any) -> None:
+        super().__init__(f"'{reading.said}' 이 등록된 인프라 '{reading.label}' 를 뜻하는지", "조회",
+                         "맞으면 아래 첫 질문으로 다시 물어 주세요.", [chip], source=ASK_SOURCE, **before)
+        self.said, self.label = reading.said, reading.label
+
+    def names_before(self, request: str) -> bool:
+        """The question's own chip: it is itself a rest where the name stood beside one ("<이름> 나머지 보여줘"), and
+        pressing it is the answer to the question. Any other rest with the registered name in it is held -- vCenter reads
+        no name in it and would go on with the list from before the question."""
+        return (request or "").strip() in self.chips or self._names_document(request)
+
+    def _payload(self, none: str, returned: str) -> Dict[str, Any]:
+        out = super()._payload(none, returned)
+        out["used"].update(said=self.said, registered=self.label)
+        return out
 
 
 # The wire the read-as line and its `used` entry take, kept free in the merged answers' own cap (issues.cap, infra.cap)

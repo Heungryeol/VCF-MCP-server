@@ -46,6 +46,8 @@ class LabClient:
             "net|received_average": lambda d, t: workday_peak(d) * 10,
             "net|transmitted_average": lambda d, t: workday_peak(d) * 4}
 
+    STAMP = 0                                                    # added to a bucket's start in its timestamp
+
     def __init__(self, onset=ONSET, extra=None):
         self.calls = []
         self.bodies = []
@@ -76,7 +78,7 @@ class LabClient:
             t = begin - begin % step
             while t < end:
                 d = dt.datetime.fromtimestamp(t / 1000, KST)
-                ts.append(t)
+                ts.append(t + self.STAMP)
                 xs.append(fn(d, t))
                 t += step
             stats.append({"statKey": {"key": key}, "timestamps": ts, "data": xs})
@@ -310,8 +312,9 @@ class TestACompanionLineNeverHidesTheLead(unittest.TestCase):
 
         from product_mcp import slowchart, slowdown
         group = slowchart.groups_for("cpu|readyPct", slowdown.HOST_KEYS)[0]
+        # The host table's CPU key is Capacity Usage since #992.
         series = {"cpu|readyPct": [(1, 0.06), (2, 0.07), (3, 0.14)],
-                  "cpu|usage_average": [(1, 40.67), (2, 41.0), (3, 43.3)]}
+                  "cpu|capacity_usagepct_average": [(1, 40.67), (2, 41.0), (3, 43.3)]}
 
         async def fake(_svc, _id, _group, _begin, _end, _hours, minutes=0):
             return series
@@ -636,8 +639,219 @@ class TestOnsetSearch(unittest.TestCase):
         self.assertIn("지난 90일에도 변화점 없음", out3["reply"])
 
 
-if __name__ == "__main__":
-    unittest.main()
+class _CutClient(LabClient):
+    """Every series stops at `cut` (a collector that stopped)."""
+
+    def __init__(self, onset, cut):
+        super().__init__(onset)
+        self.cut = cut
+
+    async def send(self, prepared):
+        status, body, headers = await super().send(prepared)
+        for value in (body or {}).get("values", []):
+            for stat in value["stat-list"]["stat"]:
+                keep = [i for i, ts in enumerate(stat["timestamps"]) if ts <= self.cut]
+                stat["timestamps"] = [stat["timestamps"][i] for i in keep]
+                stat["data"] = [stat["data"][i] for i in keep]
+        return status, body, headers
+
+
+class TestOnsetMinutesAndTooRecent391(unittest.TestCase):
+    """#851 O-391a·b·c and the #924 review: the onset keeps the minutes said, in the usual neighbours; an onset too
+    recent for any hourly point is held -- but a collector that stopped before it is still a collection check."""
+
+    def test_the_minutes_said_are_kept(self):
+        svc = lab_service()
+        cases = (("db-01 오늘 11시 30분부터 느려", "10-27 11:30"), ("db-01 오늘 오전 11시 30분부터 느려졌어", "10-27 11:30"),
+                 ("db-01 어제 15:30부터 느려졌어", "10-26 15:30"), ("db-01 어제 오후 3시 반부터 느려졌어", "10-26 15:30"),
+                 # R924 P2-3: the neighbours an operator writes
+                 ("db-01 오늘 11:30분부터 느려", "10-27 11:30"), ("db-01 오늘 11시 30분경부터 느려", "10-27 11:30"),
+                 ("db-01 오늘 11시 반경부터 느려", "10-27 11:30"), ("db-01 오늘 11시 30분 무렵부터 느려", "10-27 11:30"),
+                 ("db-01 오늘 11시 30분부로 느려", "10-27 11:30"), ("db-01 오늘 11시 30분 넘어서부터 느려", "10-27 11:30"),
+                 # main's: on the hour, a date, and a clock that is not the onset (R924 P3-1) or a misread 낮 12시 (P3-3)
+                 ("db-01 어제 15시부터 느려졌어", "10-26 15:00"), ("db-01 10월 26일 15시부터 느려", "10-26 15:00"),
+                 ("db-01 어제 15시부터 느려졌고 15시 30분에 알림 왔어", "10-26 15:00"),
+                 ("db-01 어제부터 느려졌어 12시 30분에 알림", "10-26 00:00"),
+                 # R924r2: "N시간" is not a clock; the hour check keeps a misread hour from taking minutes; 낮·정오 12시
+                 ("db-01 지난 24시간 중 어제 15시 30분부터 느려졌어", "10-26 15:30"),
+                 ("db-01 오늘 낮 12시 30분부터 느려", "10-27 00:00"), ("db-01 오늘 정오 12시 30분부터 느려", "10-27 00:00"))
+        for q, want in cases:
+            with self.subTest(q=q):
+                self.assertEqual(slowdown.kst(slowdown.onset_ms(svc, q, NOW)), want)
+
+    def test_compound_ago_night_clocks_and_a_clock_with_approx_are_read_956(self):
+        # #956 O-391d: "3시간 30분 전부터" 는 30분 전, "어젯밤 11시 40분부터" 는 18:00, "11시 반쯤 느려졌어" 는 되묻기였다.
+        # #956 O-391d: those read 30 minutes ago, 18:00, and asked back.
+        svc = lab_service()
+        cases = (("db-01 3시간 30분 전부터 느려졌어", "10-27 09:30"), ("db-01 1시간 반 전부터 느려졌어", "10-27 11:30"),
+                 ("db-01 1일 2시간 전부터 느려졌어", "10-26 11:00"),
+                 ("db-01 어젯밤 11시 40분부터 느려졌어", "10-26 23:40"), ("db-01 어젯밤 2시부터 느려졌어", "10-27 02:00"),
+                 ("db-01 어제 밤 9시 반부터 느려졌어", "10-26 21:30"), ("db-01 간밤 12시쯤 느려졌어", "10-27 00:00"),
+                 ("db-01 오늘 새벽 3시부터 느려졌어", "10-27 03:00"), ("db-01 어제 새벽 4시부터 느려졌어", "10-26 04:00"),
+                 ("db-01 11시 반쯤 느려졌어", "10-27 11:30"), ("db-01 어제 11시 반쯤 느려졌어", "10-26 11:30"),
+                 ("db-01 오후 1시 반쯤 느려졌어", "10-27 13:30"), ("db-01 어제 15시경 느려졌어", "10-26 15:00"),
+                 # unchanged (one unit, main's readings)
+                 ("db-01 2시간 전부터 느려졌어", "10-27 11:00"), ("db-01 30분 전부터 느려졌어", "10-27 12:30"),
+                 ("db-01 어젯밤부터 느려졌어", "10-26 18:00"), ("db-01 어제 23시 40분부터 느려졌어", "10-26 23:40"))
+        for q, want in cases:
+            with self.subTest(q=q):
+                self.assertEqual(slowdown.kst(slowdown.onset_ms(svc, q, NOW)), want)
+        # Still asked back: nothing said, a clock with no slow word after it, a bare clock with an onset ending (main's).
+        for q in ("db-01 느려졌어", "db-01 11시 반쯤 알림 왔어", "esx08 2시부터 느려졌어"):
+            with self.subTest(q=q):
+                self.assertIsNone(slowdown.onset_ms(svc, q, NOW))
+
+    def test_r995_other_days_routines_and_the_clock_candidates(self):
+        svc = lab_service()
+        # P1: another day said with 새벽/어젯밤 is that day's (main's reading), not this early morning.
+        for q, want in (("db-01 그제 새벽 3시부터 느려졌어", "10-25 03:00"), ("db-01 10월 25일 새벽 3시부터 느려졌어", "10-25 03:00"),
+                        ("db-01 그저께 새벽 1시부터 느려졌어", "10-25 01:00")):
+            with self.subTest(q=q):
+                self.assertEqual(slowdown.kst(slowdown.onset_ms(svc, q, NOW)), want)
+        # P2: a routine, a future, a negation -- no onset from the clock (main asked back).
+        for q in ("db-01 매일 11시쯤 느려져", "db-01 11시쯤 느려진 건 아니야", "db-01 11시 반쯤 느려질까?", "db-01 평일 3시쯤 느려져",
+                  "db-01 보통 2시쯤 느려지는데 이유가 뭐야", "db-01 2시쯤 느려지는 경향 있어?", "db-01 매일 밤 11시쯤 느려져"):
+            with self.subTest(q=q):
+                self.assertIsNone(slowdown.onset_ms(svc, q, NOW))
+        # "오늘" holds 늘 but is no routine word.
+        self.assertEqual(slowdown.kst(slowdown.onset_ms(svc, "db-01 오늘 아침 9시쯤 느려졌어", NOW)), "10-27 09:00")
+        # P3-2: the two 12-hour candidates and yesterday, the nearest before now.
+        h = 3600000
+        self.assertEqual(slowdown.kst(slowdown.onset_ms(svc, "db-01 3시쯤 느려졌어", NOW + 3 * h)), "10-27 15:00")  # at 16:00
+        self.assertEqual(slowdown.kst(slowdown.onset_ms(svc, "db-01 3시쯤 느려졌어", NOW)), "10-27 03:00")          # at 13:00
+        self.assertEqual(slowdown.kst(slowdown.onset_ms(svc, "db-01 11시쯤 느려졌어", NOW - 12 * h)), "10-26 23:00")  # at 01:00
+        self.assertEqual(slowdown.kst(slowdown.onset_ms(svc, "db-01 어젯밤 7시부터 느려졌어", NOW)), "10-26 19:00")
+        self.assertEqual(slowdown.kst(slowdown.onset_ms(svc, "db-01 어젯밤 6시부터 느려졌어", NOW)), "10-27 06:00")
+        # 새벽 7시 is not this route's (main's reading stays); a night clock not yet come is not taken here.
+        self.assertIsNone(slowdown._clock_onset("db-01 오늘 새벽 7시부터 느려졌어", NOW))
+        self.assertIsNone(slowdown._clock_onset("db-01 오늘 새벽 3시부터 느려졌어", NOW - 12 * h))           # 03:00 is after 01:00
+
+    def test_r995b_week_words_hour_check_wider_forms_and_local_negation(self):
+        svc = lab_service()
+        # P1·P2-1: a week word with a clock -- no onset (the period reader drops the hour); a date or 그제 stays read.
+        for q in ("db-01 지난주 11시쯤 느려졌어", "db-01 이번주 새벽 3시쯤 느려졌어"):
+            with self.subTest(q=q):
+                self.assertIsNone(slowdown.onset_ms(svc, q, NOW))
+        # The hour beside a weekday of a named week is read since 2026-12-24 (weekuntil._one_end); it was the hour the reader dropped.
+        for q, want in (("db-01 지난주 화요일 11시쯤 느려졌어", "10-20 11:00"), ("db-01 10월 25일 새벽 3시쯤 느려졌어", "10-25 03:00"), ("db-01 그저께 오후 3시쯤 느려졌어", "10-25 15:00"),
+                        ("db-01 어제 저녁 8시쯤 느려졌어", "10-26 20:00"),
+                        # P2-2: the common forms of "it slowed down"
+                        ("db-01 11시 반쯤 느려진 것 같아", "10-27 11:30"), ("db-01 어젯밤 11시쯤 느려짐", "10-26 23:00"),
+                        ("db-01 어제 11시 반쯤 느려진 것 같아", "10-26 11:30"), ("db-01 11시쯤 느려지더라", "10-27 11:00"),
+                        # P3-1·2: a later clause neither negates nor makes a routine
+                        ("db-01 11시 반쯤 느려졌는데 CPU 문제 아니야?", "10-27 11:30"),
+                        ("db-01 11시쯤 느려졌어, 보통 때보다 심해", "10-27 11:00")):
+            with self.subTest(q=q):
+                self.assertEqual(slowdown.kst(slowdown.onset_ms(svc, q, NOW)), want)
+        for q in ("db-01 11시쯤 느려진 건 아니야", "db-01 11시쯤 안 느려졌어", "db-01 11시쯤 느려진 게 아니라 1시부터야"):
+            with self.subTest(q=q):
+                self.assertNotEqual(slowdown.kst(slowdown.onset_ms(svc, q, NOW) or 0)[-5:], "11:00")
+
+    def test_r995c_other_negations_hearsay_present_and_routines_give_no_onset(self):
+        svc = lab_service()
+        # P2-a: 아냐·아님·아닌 deny the clock as much as 아니; P2-b: present, hearsay, asking to check, a trailing routine.
+        for q in ("db-01 11시쯤 느려진 거 아냐", "db-01 11시쯤 느려진 건 아님", "db-01 11시쯤 느려진 건 아닌 것 같아",
+                  "db-01 11시쯤 느려진 게 아냐", "db-01 11시쯤 느려진다", "db-01 11시쯤 느려진대",
+                  "db-01 11시쯤 느려진다고 하던데", "db-01 11시쯤 느려지고 있는지 확인해줘",
+                  "db-01 11시쯤 느려졌다고 하던데 아니래", "db-01 11시쯤 느려지더라, 매일",
+                  # P3-1: a routine word before the clock with a past verb (the routine check itself, not _HAPPENED)
+                  "db-01 매일 11시쯤 느려졌어", "db-01 늘 11시쯤 느려졌어", "db-01 평일 새벽 2시쯤 느려졌어"):
+            with self.subTest(q=q):
+                self.assertIsNone(slowdown._clock_onset(q, NOW))
+        # Still read: 아까 is no negation, a later "매일 쓰는 앱" is no routine of that clock, "느려지고 있어" is happening.
+        for q, want in (("db-01 11시쯤 느려진 건 아까부터", "10-27 11:00"), ("db-01 11시쯤 느려졌어 매일 쓰는 앱이", "10-27 11:00"),
+                        ("db-01 11시쯤 느려지고 있어", "10-27 11:00"), ("db-01 11시쯤 느려진 듯", "10-27 11:00")):
+            with self.subTest(q=q):
+                self.assertEqual(slowdown.kst(slowdown._clock_onset(q, NOW)), want)
+
+    def test_r995d_a_reported_past_is_an_onset_and_wider_negations_and_routines_are_not(self):
+        # P2-c: a reported past ("느려졌다는 알림이 왔어") happened -- the commonest alert-driven sentence asked back.
+        for q, want in (("db-01 11시쯤 느려졌다는 알림이 왔어", "10-27 11:00"), ("db-01 11시쯤 느려졌다는데 원인 봐줘", "10-27 11:00"),
+                        ("db-01 11시쯤 느려졌대서 확인 중이야", "10-27 11:00"),
+                        ("db-01 어젯밤 11시쯤 느려졌다는 알림이 왔어", "10-26 23:00"),
+                        ("db-01 11시쯤 느려졌다고 사용자가 그러는데 원인 봐줘", "10-27 11:00"),
+                        ("db-01 11시쯤 늦어졌다는 알림", "10-27 11:00"),
+                        ("db-01 11시쯤 느려진대로 그대로야", "10-27 11:00"), ("db-01 11시쯤 느려지고 있나 봐", "10-27 11:00")):
+            with self.subTest(q=q):
+                self.assertEqual(slowdown.kst(slowdown._clock_onset(q, NOW)), want)
+        # P3-2·P3-3: a denied report, more negation and routine shapes, and each word of the lists.
+        for q in ("db-01 11시쯤 느려졌다고 하던데 아니래", "db-01 11시쯤 느려진 거는 아냐", "db-01 11시쯤 느려진 것은 아니야",
+                  "db-01 11시쯤 느려진 거 아녀", "db-01 11시쯤 늦어진다", "db-01 11시쯤 늦어진대",
+                  "db-01 11시쯤 느려졌어 거의 매일", "db-01 11시쯤 느려졌어 매일같이", "db-01 11시쯤 느려졌어 매일 그러네",
+                  "db-01 11시쯤 느려진 것 같아 늘", "db-01 11시쯤 느려졌어요 요즘 자주", "db-01 11시쯤 느려졌어 맨날"):
+            with self.subTest(q=q):
+                self.assertIsNone(slowdown._clock_onset(q, NOW))
+
+    def test_r995e_a_cause_ruled_out_keeps_the_onset_and_routine_tails_stay_in_their_clause(self):
+        svc = lab_service()
+        # P2: a cause ruled out after the report is no denial; P3-b: another clause's adverb; P3-c: "하늘"; a manner adverb.
+        for q, want in (("db-01 11시쯤 느려졌다는 알림이 왔는데 네트워크 문제는 아니라고 하네", "10-27 11:00"),
+                        ("db-01 11시쯤 느려졌다고 하는데 디스크는 아니라던데 원인 봐줘", "10-27 11:00"),
+                        ("db-01 11시쯤 느려졌다는데 CPU 때문은 아니래", "10-27 11:00"),
+                        ("db-01 11시쯤 갑자기 느려졌어 평소엔 빨라 항상", "10-27 11:00"),
+                        ("db-01 11시쯤 처음 느려졌어 전엔 괜찮았어 항상", "10-27 11:00"),
+                        ("db-01 11시쯤 느려졌어 하늘", "10-27 11:00"), ("db-01 어제 11시쯤 갑자기 느려졌어", "10-26 11:00"),
+                        ("db-01 새벽 3시쯤 갑자기 느려졌어", "10-27 03:00"), ("db-01 11시쯤 늦어진대로 그대로야", "10-27 11:00")):
+            with self.subTest(q=q):
+                self.assertEqual(slowdown.kst(slowdown.onset_ms(svc, q, NOW)), want)
+        # A report denied right away (each ending), the wider routine endings, and the list words the mutants showed.
+        for q in ("db-01 11시쯤 느려졌대 아니라던데", "db-01 11시쯤 느려졌다는데 아니라고", "db-01 11시쯤 느려졌다던데 아니래요",
+                  "db-01 11시쯤 느려졌어 매일 이래", "db-01 11시쯤 느려졌어 매번 이러네", "db-01 11시쯤 느려졌어 매일 반복돼",
+                  "db-01 11시쯤 느려졌어 항상 그런다", "db-01 11시쯤 느려졌어 매일 아침마다", "db-01 11시쯤 느려졌어 매주 월요일",
+                  "db-01 11시쯤 느려졌어 매일 그러더라", "db-01 11시쯤 느려졌어 날마다", "db-01 11시쯤 느려졌어 평일마다",
+                  "db-01 11시쯤 느려진 것도 아니야", "db-01 11시쯤 느려진 거도 아님", "db-01 11시쯤 느려졌어요 요즘 들어 자주",
+                  "db-01 11시쯤 갑자기 느려졌어 매일", "db-01 11시쯤 좀 느려진 건 아니야"):
+            with self.subTest(q=q):
+                self.assertIsNone(slowdown.onset_ms(svc, q, NOW))
+
+    def test_an_onset_with_no_hourly_point_yet_is_held(self):
+        for q in ("db-01 30분 전부터 느려졌어", "db-01 오늘 12시 30분부터 느려"):
+            with self.subTest(q=q):
+                reply = run(lab(onset=NOW - 30 * 60000).query(q))["reply"]
+                self.assertIn("판정 보류(held)", reply)
+                self.assertIn("1시간 평균 점이 아직 없음", reply)
+                self.assertNotIn("수집 상태부터", reply)
+                self.assertIn("예문의 시각으로 다시 물을 것", reply)
+
+    def test_a_collector_that_stopped_is_still_a_collection_check(self):
+        # R924 P2-1: series cut hours before a recent onset, and a cut before an older onset, are main's answer.
+        for q, cut in (("db-01 2시간 전부터 느려졌어", NOW - 5 * HOUR), ("db-01 30분 전부터 느려졌어", NOW - 5 * HOUR - 30 * 60000),
+                       ("db-01 4시간 전부터 느려졌어", NOW - 5 * HOUR)):
+            with self.subTest(q=q):
+                svc = lab_service(_CutClient(NOW, cut))
+                reply = run(svc.query(q))["reply"]
+                self.assertIn("수집 상태부터", reply)
+                self.assertNotIn("1시간 평균 점이 아직 없음", reply)
+
+    def test_a_misread_hour_does_not_take_the_minutes(self):
+        # R924r2 n10: "어젯밤 11시 40분" was read 18:00 by the period reader and the minutes were kept off that hour.
+        # Since #956 O-391d the night clock is read itself: 23:40 yesterday.
+        svc = lab_service()
+        self.assertEqual(slowdown.kst(slowdown.onset_ms(svc, "db-01 어젯밤 11시 40분부터 느려졌어", NOW)), "10-26 23:40")
+
+    def test_an_onset_within_the_clock_skew_is_held_not_refused(self):
+        # R924r2 P3-d: 3 minutes ahead is clock skew -- held, not a collection check.
+        reply = run(lab(onset=NOW).query("db-01 오늘 13시 3분부터 느려"))["reply"]
+        self.assertIn("1시간 평균 점이 아직 없음", reply)
+
+    def test_an_onset_still_to_come_is_refused(self):
+        # R924 P3-2: 15:00 at 13:00 is another day or a typo, not "too recent".
+        out = run(lab().query("db-01 오늘 15시부터 느려"))
+        text = out.get("suggested_reply") or out.get("reply") or ""
+        self.assertTrue(text.startswith("10-27 15:00 KST 는 아직 오지 않은 시각"), text)   # R924r2 P3-e: no prefix
+        self.assertNotIn("판정 보류", text)
+
+    def test_the_chart_chip_keeps_the_minutes(self):
+        # R924 P2-2: the chip of an 09:30 onset asked again at 09:00 and found no change point.
+        self.assertEqual(slowchart.onset_ko(int(dt.datetime(2026, 10, 27, 9, 30, tzinfo=KST).timestamp() * 1000)),
+                         "10월 27일 9시 30분")
+        self.assertEqual(slowchart.onset_ko(int(dt.datetime(2026, 10, 27, 9, 0, tzinfo=KST).timestamp() * 1000)),
+                         "10월 27일 9시")
+        svc = lab_service()
+        self.assertEqual(slowdown.kst(slowdown.onset_ms(svc, "db-01 10월 27일 9시 30분부터 변화 시점 그래프 보여줘", NOW)),
+                         "10-27 09:30")
+
+
 
 
 class TestPerfResourceKindHint(unittest.TestCase):
@@ -828,6 +1042,120 @@ class TestUnreadableMetricsAreSaidSo20261106(unittest.TestCase):
         # 읽은 층의 판정은 "읽은 지표 기준" 으로 한정된다. / The verdict is scoped to what was read.
         self.assertIn("읽은 지표 중", out["reply"])
 
+    def test_a_blind_suspected_layer_asks_nothing_more_and_offers_no_unreadable_chip(self):
+        # #391 M8: 의심 층을 하나도 못 읽었는데 7일 그래프를 그리려고 같은 지표를 한 번 더 물었고(POST 하나 더),
+        # "지난 7일 디스크 지연 추이" 칩이 못 읽는 지표를 또 묻게 했다.
+        # #391 M8: a layer nothing was read for got a second stats query for its 7-day chart and a trend chip
+        # that would only ask the unreadable metric again.
+        client = self.NoDisk()
+        out = run(lab_service(client).query("db-01 데이터스토어 레이턴시 때문에 느려진 것 같아. 어제 15시부터."))
+        self.assertIn("그 층 지표를 읽지 못함", out["reply"])
+        chips = " ".join(out.get("next") or [])
+        self.assertNotIn("지난 7일 디스크 지연 추이", chips)
+        self.assertNotIn("지난 7일 디스크 지연 추이", out["reply"])
+        week_reads = [u for m, u in client.calls if m == "POST" and "stats/query" in u]
+        base = self.NoDisk()
+        run(lab_service(base).query("db-01 어제 15시부터 느려졌어"))
+        same = [u for m, u in base.calls if m == "POST" and "stats/query" in u]
+        # 의심 층이 없을 때와 같은 수의 stats/query 만 / no more stats queries than without a suspected layer
+        self.assertLessEqual(len(week_reads), len(same))
+
+    def test_a_datastore_row_read_from_the_physical_disk_name_says_so(self):
+        # #391 M10: 호스트의 "disk:" 값(물리 디스크 LUN 지연)이 "데이터스토어 읽기 지연" 라벨로 나갔다.
+        # #391 M10: a host's physical-disk ("disk:") value went out under the "datastore read latency" label.
+        from product_mcp import slowdown as S
+
+        class Svc:
+            def __init__(self, key):
+                self.key = key
+
+            async def invoke_api(self, op_id, **kw):
+                return {"data": {"values": [{"stat-list": {"stat": [
+                    {"statKey": {"key": self.key}, "timestamps": [1, 2], "data": [3.0, 4.0]}]}}]}}
+
+        key = "datastore|totalReadLatency_average"
+        keys = [(key, "데이터스토어 읽기 지연", "ms", True)]
+        async def label_after(answering):
+            # 같은 작업(task) 안에서 읽고 라벨을 붙인다 -- 실제 비교도 그렇다 / read and label in one task, as the compare does
+            got = await S._series(Svc(answering), "h", keys, 0, 9, 1)
+            self.assertIn(key, got)
+            return S.row_label(key, "데이터스토어 읽기 지연")
+
+        self.assertEqual(asyncio.run(label_after("disk:Aggregate of all instances|totalReadLatency_average")),
+                         "데이터스토어 읽기 지연 (물리 디스크 기준)")
+        self.assertEqual(asyncio.run(label_after("datastore:Aggregate of all instances|totalReadLatency_average")),
+                         "데이터스토어 읽기 지연")
+        self.assertEqual(asyncio.run(label_after(key)), "데이터스토어 읽기 지연")
+
+    class PhysicalDiskHost(LabClient):
+        # 데이터스토어 지연을 "disk:" 대체 이름으로만 주는 호스트 esx09 / a host answering datastore latency only
+        # under the physical-disk alternate names (QA repro on #872)
+        KEYS = {"cpu|usage_average": lambda d, t: workday_peak(d), "mem|usage_average": lambda d, t: 40.0,
+                "disk:Aggregate of all instances|totalReadLatency_average": None,
+                "disk:Aggregate of all instances|totalWriteLatency_average": lambda d, t: 4.0}
+
+        def __init__(self, onset=ONSET):
+            super().__init__(onset=onset)
+            self.keys["disk:Aggregate of all instances|totalReadLatency_average"] = (
+                lambda d, t: (3.0 + (d.hour % 2)) * (14 if t >= self.onset else 1))
+
+        async def send(self, prepared):
+            if prepared.method == "GET" and any("esx09" in n for n in (prepared.query or {}).get("name") or []):
+                return 200, {"resourceList": [{"identifier": "h1", "resourceKey": {
+                    "name": "esx09.rainbow.lab", "resourceKindKey": "HostSystem", "adapterKindKey": "VMWARE"}}]}, {}
+            return await super().send(prepared)
+
+    def test_the_answer_names_a_physical_disk_row_and_its_chart_alike(self):
+        # #391 M10 (QA on #872): 표 행만 "(물리 디스크 기준)" 이고 같은 답의 7일 그래프 제목·용어 풀이는
+        # "데이터스토어 읽기 지연 = 데이터스토어에서 읽기 한 번에 걸린 시간" 이었다 -- 같은 값을 두 이름으로.
+        # Only the table row said so; the same answer's chart title and glossary named it the datastore's time.
+        reply = run(lab_service(self.PhysicalDiskHost()).query(
+            "esx09 데이터스토어 지연 때문에 느려진 것 같아. 어제 15시부터."))["reply"]
+        self.assertIn("| 데이터스토어 읽기 지연 (물리 디스크 기준) |", reply)        # the table row
+        self.assertIn("달라진 지표(changed): 데이터스토어 읽기 지연 (물리 디스크 기준)", reply)
+        title = next(ln for ln in reply.splitlines() if ln.strip().startswith("title "))
+        self.assertIn("데이터스토어 읽기 지연 (물리 디스크 기준)(", title)
+        self.assertNotIn("데이터스토어에서 읽기 한 번에 걸린 시간", reply)
+
+    def test_a_physical_disk_lead_line_is_still_the_lead_of_its_chart(self):
+        # QA on #872 round 2: the chart names the lead line anew, so the scale check must look for the new name --
+        # with the old one it finds no lead and keeps a companion ten times larger that flattens the lead.
+        from product_mcp import slowchart as SC
+
+        class Svc:
+            async def invoke_api(self, op_id, **kw):
+                stamps = [1000 * i for i in range(1, 6)]
+                return {"data": {"values": [{"stat-list": {"stat": [
+                    {"statKey": {"key": "disk:Aggregate of all instances|totalReadLatency_average"},
+                     "timestamps": stamps, "data": [3.0, 4.0, 3.5, 30.0, 31.0]},
+                    {"statKey": {"key": "datastore|totalWriteLatency_average"},
+                     "timestamps": stamps, "data": [900.0, 950.0, 990.0, 980.0, 970.0]}]}}]}}
+
+        group = SC.Group([("datastore|totalReadLatency_average", "데이터스토어 읽기 지연", "ms", True),
+                          ("datastore|totalWriteLatency_average", "데이터스토어 쓰기 지연", "ms", True)])
+        group.lead = "데이터스토어 읽기 지연"
+        lines, dropped = asyncio.run(SC._span_lines(Svc(), {"id": "h", "name": "esx09"}, group, 0, 10000))
+        self.assertEqual([label for label, _pts in lines], ["데이터스토어 읽기 지연 (물리 디스크 기준)"])
+        self.assertTrue(dropped and dropped[0].startswith("데이터스토어 쓰기 지연("), dropped)
+
+    def test_the_onset_answer_names_a_physical_disk_row_too(self):
+        # 변화점 찾기(_find_onset)의 행도 같은 라벨 / the onset search's rows carry the same label
+        # 변화가 마지막 24시간 밖이어야 30일 탐색이 찾는다 / the search skips the last 24 hours
+        reply = run(lab_service(self.PhysicalDiskHost(onset=ONSET - 3 * 24 * HOUR)).query(
+            "esx09 언제부터 느려졌는지 모르겠어"))["reply"]
+        self.assertIn("데이터스토어 읽기 지연 (물리 디스크 기준)", reply)
+        self.assertNotRegex(reply, r"데이터스토어 읽기 지연(?! \(물리 디스크 기준\))")
+
+    def test_a_blind_suspected_layer_in_the_onset_search_asks_nothing_more(self):
+        # #391 M8 의 변화점 찾기 쪽 / the onset-search side of #391 M8
+        client = self.NoDisk()
+        out = run(lab_service(client).query("db-01 디스크 문제로 느려진 것 같아. 언제부터인지 모르겠어"))
+        self.assertNotIn("지난 7일 디스크 지연 추이", " ".join(out.get("next") or []))
+        base = self.NoDisk()
+        run(lab_service(base).query("db-01 언제부터 느려졌는지 모르겠어"))
+        posts = lambda c: [u for m, u in c.calls if m == "POST" and "stats/query" in u]
+        self.assertLessEqual(len(posts(client)), len(posts(base)))
+
     class IopsOnly(LabClient):
         # 디스크 층에서 IOPS 만 읽힌다 / only the disk layer's IOPS are readable
         KEYS = dict({k: v for k, v in LabClient.KEYS.items()
@@ -1007,7 +1335,124 @@ class TestFlatBaselineIsNotAChange389(unittest.TestCase):
 
     def test_one_point_after_t_says_so(self):
         out = run(lab().query("db-01 1시간 전부터 느려졌어"))
-        self.assertRegex(out["reply"], r"점 [12]개 기준")
+        self.assertRegex(out["reply"], r"판정 보류\(점 [12]개, 3개 이상 필요\)")
+
+    def test_one_or_two_points_after_t_hold_the_verdict(self):
+        # #391 M11: "(점 1개 기준)" 을 붙여도 점 1개로 "달라짐, 항상(80% 이상)" 판정이 나갔다 -- 판정하지 않는다.
+        # 값은 읽었으니 "읽지 못함"·"수집 상태부터 볼 것" 이 아니다(QA on #873) -- 행·그래프·다시 묻는 칩이 남는다.
+        # #391 M11: one point still went out as "changed, always". The value was read, so it is not "not read" nor
+        # "check collection first" (QA on #873): the row, the chart and a chip to ask again stay.
+        for hours, q in ((1, "db-01 1시간 전부터 느려졌어"), (2, "db-01 2시간 전부터 느려졌어"),
+                         (1, "db-01 디스크가 1시간 전부터 느려")):
+            with self.subTest(q=q):
+                out = run(lab(onset=NOW - hours * HOUR).query(q))
+                reply = out["reply"]
+                self.assertRegex(reply, r"\| 디스크 읽기 지연 \|[^\n]*\| 판정 보류\(점 [12]개")
+                self.assertNotIn("달라진 지표(changed)", reply)
+                self.assertNotIn("수집 상태부터", reply)
+                self.assertNotIn("그 층 지표를 읽지 못함", reply)
+                self.assertNotIn("디스크 읽기 지연(", reply.split("읽지 못함(not read)")[-1] if "읽지 못함(not read)" in reply else "")
+                self.assertIn("판정 보류(held)", reply)
+                self.assertIn("```mermaid", reply)                     # the T±2h chart stays
+                self.assertIn("이후 예문의 시각으로 다시 물을 것", reply)
+                self.assertRegex(reply, r'예: "db-01 10월 27일 1[12]시부터 느려"')   # QA round 4: an absolute sentence
+                self.assertNotIn("6시간 전부터", " ".join(out.get("next") or []) + reply)   # QA round 3: not earlier
+                self.assertIn("디스크 지연", " ".join(out["next"]))
+        # 점이 셋이면 판정한다 / three points are judged
+        reply = run(lab(onset=NOW - 4 * HOUR).query("db-01 4시간 전부터 느려졌어"))["reply"]
+        self.assertIn("달라진 지표(changed): 디스크 읽기 지연", reply)
+
+    class OneGap(LabClient):
+        # T+1시간 점이 빠진 키들 -- 같은 onset 에서 일부 지표만 점 2개(판정 보류) / some keys miss T+1h: held beside judged
+        def __init__(self, drop, **kw):
+            super().__init__(**kw)
+            self.drop = drop
+
+        async def send(self, prepared):
+            status, body, head = await super().send(prepared)
+            for value in (body.get("values") or []) if isinstance(body, dict) else []:
+                for stat in value["stat-list"]["stat"]:
+                    stamps = stat["timestamps"]
+                    if stat["statKey"]["key"] in self.drop and len(stamps) > 1 and stamps[1] - stamps[0] == HOUR:
+                        pairs = [(t, x) for t, x in zip(stamps, stat["data"]) if t != self.onset + HOUR]
+                        stat["timestamps"], stat["data"] = [t for t, _ in pairs], [x for _, x in pairs]
+            return status, body, head
+
+    READ = ("virtualDisk:Aggregate of all instances|totalReadLatency_average", READ_LATENCY)
+
+    def test_a_partly_held_suspected_layer_does_not_say_no_change(self):
+        # QA 2회차 on #873: 디스크 읽기 지연만 보류인데 층 줄이 "변화 없음" 이라 하고 7일 그래프 쪽으로 갔다.
+        # Round 2: with only the read latency held the layer line said "no change" and took the 7-day path.
+        reply = run(lab_service(self.OneGap(self.READ, onset=NOW - 3 * HOUR)).query(
+            "db-01 디스크가 3시간 전부터 느려"))["reply"]
+        line = next(ln for ln in reply.splitlines() if ln.startswith("의심한"))
+        self.assertIn("판정 보류(held) -- 디스크 읽기 지연", line)
+        self.assertNotIn("읽은 디스크·데이터스토어 지표만 변화 없음", line)
+        self.assertNotIn("최근 7일", line)
+
+    def test_held_rows_beside_a_change_stay_under_the_smallest_cap(self):
+        # QA 2회차: 의심 층 보류 행 둘을 지켰더니 상한 1,000 에서 1,002 / keeping the layer's two held rows gave 1,002
+        from product_mcp.tools import wire_len
+        svc = lab_service(self.OneGap(("cpu|readyPct", "cpu|usage_average"), onset=NOW - 3 * HOUR))
+        svc.config.max_response_chars = 1000
+        out = run(svc.query("db-01 CPU 가 3시간 전부터 느려"))
+        self.assertLessEqual(wire_len(out), 1000)
+        self.assertIn("판정 보류(held) -- CPU ready, CPU 사용률", out["reply"])
+
+    def test_a_held_metric_outside_the_suspected_layer_is_named(self):
+        # QA 3회차 P3: CPU 를 의심했는데 디스크 지연이 보류면 그 이름이 판정 줄·요약 어디에도 없었다.
+        # Round 3 P3: with CPU suspected and disk latency held, the held name was nowhere in the verdict lines.
+        drop = self.READ + ("virtualDisk|totalWriteLatency_average",
+                            "virtualDisk:Aggregate of all instances|totalWriteLatency_average")
+        reply = run(lab_service(self.OneGap(drop, onset=NOW - 3 * HOUR)).query("db-01 CPU 가 3시간 전부터 느려"))["reply"]
+        self.assertIn("판정 보류(점 부족): 디스크 읽기 지연", reply)
+
+    def test_a_held_answer_stays_under_the_smallest_cap(self):
+        # QA 4회차: 다시 묻는 예문이 붙은 요약이 상한 1,000 을 넘었다(1,018) / the summary with its example broke 1,000
+        from product_mcp.tools import wire_len
+        for hours, q in ((1, "db-01 디스크가 1시간 전부터 느려"), (2, "db-01 CPU 가 2시간 전부터 느려"),
+                         (1, "db-01 1시간 전부터 느려졌어")):
+            for cap in (1000, 1500):
+                with self.subTest(q=q, cap=cap):
+                    out = run(lab(onset=NOW - hours * HOUR, cap=cap).query(q))
+                    self.assertLessEqual(wire_len(out), cap)
+                    self.assertIn("예문의 시각으로 다시 물을 것", out["reply"])
+
+    def test_the_held_example_asked_later_is_judged_even_off_the_hour(self):
+        # QA 5회차: 11:30 시작에 예문이 "11시부터" 라 3시간 뒤 그대로 물으면 10배가 "평소 범위" 였다 -- 다음 정시로 올린다.
+        # Round 5: an 11:30 onset got "11시부터", which three hours later read a 10x change as baseline: round up.
+        import re
+        for onset in (NOW - HOUR, NOW - 90 * 60000):
+            with self.subTest(onset=onset):
+                reply = run(lab(onset=onset).query("db-01 90분 전부터 느려졌어" if onset % HOUR else
+                                                    "db-01 1시간 전부터 느려졌어"))["reply"]
+                example = re.search(r'예: "(db-01 [^"]+)"', reply).group(1)
+                later = NOW + 3 * HOUR                   # after the "ready" time the answer names
+                with mock.patch("product_mcp.slowdown.time.time", return_value=later / 1000.0), \
+                        mock.patch("product_mcp.slowchart.time.time", return_value=later / 1000.0):
+                    again = asyncio.run(lab(onset=onset).query(example))["reply"]
+                self.assertIn("달라진 지표(changed): 디스크 읽기 지연", again, example)
+
+    def test_a_held_suspected_layer_is_neither_quiet_nor_unread(self):
+        reply = run(lab(onset=NOW - HOUR).query("db-01 디스크가 1시간 전부터 느려"))["reply"]
+        first = next(ln for ln in reply.splitlines() if ln.startswith("의심한"))
+        self.assertIn("판정 보류", first)
+        self.assertNotIn("변화 없음", first)
+
+    def test_no_alternate_name_the_lab_never_answered_is_asked(self):
+        # #391 M10: 근거 없던 둘째 대체 이름 -- 159(11-07)에서 대체 이름을 다 물어도 읽히지 않았다.
+        # #391 M10: guessed second alternates that 159 never answered (11-07).
+        from product_mcp import slowdown as S
+        asked = {name for names in S.ALT_KEYS.values() for name in names}
+        self.assertNotIn("mem|balloon_average", asked)
+        self.assertNotIn("net|droppedRx", asked)
+
+    def test_the_onset_ask_back_offers_no_sentence_it_cannot_judge(self):
+        # 되묻기 칩이 "1시간 전부터"(점 1개)를 권했다(#391 M11) / the ask-back chip offered a one-point sentence
+        out = run(lab().query("db-01 느려졌어"))
+        said = " ".join(out.get("next") or []) + out.get("suggested_reply", "")
+        self.assertNotIn("1시간 전부터", said)
+        self.assertNotIn("2시간 전부터", said)
 
     def test_a_hair_step_in_a_flat_month_is_no_change_point(self):
         class Hair(LabClient):
@@ -1015,3 +1460,107 @@ class TestFlatBaselineIsNotAChange389(unittest.TestCase):
         out = run(lab_service(Hair()).query("db-01 언제부터 느려졌는지 모르겠어"))
         self.assertIn("변화점 없음", out["reply"])
         self.assertNotIn("달라진 것으로 보입니다", out["reply"])
+
+
+class TestTheLastRungs956(unittest.TestCase):
+    """#956 O-35: with many changed metrics the answer broke the cap after every rung. The text rungs come after the
+    chips; changed rows are never folded away (#975 review P1: a folded changed row lost its verdict)."""
+
+    @staticmethod
+    def answer(n=12):
+        reply = ("head\n\nverdict\n\n지표(Metrics):\n\n| 지표(Metric) | a | b |\n|---|---|---|\n"
+                 + "\n".join(f"| metric-{i} 사용률 | 1 | {'x' * 40} |" for i in range(n))
+                 + "\n\n" + slowdown.DEFINITION + " " + slowdown.FLOOR_REMARK)
+        return {"status": "ok", "reply": reply, "note": "long " * 40, "data": {"a": 1},
+                "next": ["esx08 느려진 원인 분석 아주 긴 칩 문장입니다 정말로", "esx08 알림 보여줘"]}
+
+    def test_after_the_chips_the_definition_goes_short_then_the_remark_goes(self):
+        from product_mcp.tools import wire_len
+        whole = self.answer()
+        no_chips = dict(whole, data=None, note=slowdown.SHORT_NOTE)
+        no_chips.pop("data")
+        no_chips.pop("next")
+        short = dict(no_chips, reply=no_chips["reply"].replace(slowdown.DEFINITION, slowdown.SHORT_DEFINITION))
+        out = slowdown.tighten(json.loads(json.dumps(whole)), wire_len(short))
+        self.assertNotIn("next", out)
+        self.assertIn(slowdown.SHORT_DEFINITION, out["reply"])
+        self.assertIn(slowdown.FLOOR_REMARK, out["reply"])               # stopped as soon as it fit
+        out = slowdown.tighten(json.loads(json.dumps(whole)), wire_len(short) - 10)
+        self.assertNotIn(slowdown.FLOOR_REMARK, out["reply"])
+
+    def test_no_row_is_ever_taken_out_of_the_table(self):
+        out = slowdown.tighten(self.answer(), 300)
+        for i in range(12):
+            self.assertIn(f"| metric-{i} 사용률 |", out["reply"])
+        self.assertNotIn("표에 싣지 못한", out["reply"])
+
+
+class TestTheLadderTakesOnlyWhatItMust956(unittest.TestCase):
+    """#956 O-37: nothing held the slowdown ladder to minimality -- an answer that fits keeps its data, note and chips."""
+
+    def test_an_answer_that_fits_is_not_touched(self):
+        out = TestTheLastRungs956.answer(3)
+        before = json.loads(json.dumps(out))
+        self.assertEqual(slowdown.tighten(out, 10_000), before)
+
+    def test_each_rung_stops_as_soon_as_the_answer_fits(self):
+        from product_mcp.tools import wire_len
+        whole = TestTheLastRungs956.answer(3)
+        no_data = dict(whole)
+        no_data.pop("data")
+        out = slowdown.tighten(json.loads(json.dumps(whole)), wire_len(no_data))
+        self.assertNotIn("data", out)
+        self.assertEqual(out["note"], whole["note"])                  # the note rung did not run
+        self.assertEqual(out["next"], whole["next"])                  # nor the chip rung
+        self.assertIn(slowdown.DEFINITION, out["reply"])               # nor the text rung
+
+
+class TestTheHostCpuRowReadsCapacityUsage992(unittest.TestCase):
+    """#992 (admin decision 12-09, O-33): the slowdown table read host CPU as (DEP) Usage while trend, heatmap and
+    capacity read Capacity Usage -- esx09 on 158 was 33% here and 66% there."""
+
+    def _read(self, answered):
+        import asyncio
+
+        from product_mcp import slowdown
+        asked = []
+
+        class Svc:
+            async def invoke_api(self, _op, body=None, budget=0):
+                asked.extend(body["statKey"])
+                return {"data": {"values": [{"stat-list": {"stat": [
+                    {"statKey": {"key": k}, "timestamps": [1, 2], "data": v} for k, v in answered.items()]}}]}}
+        got = asyncio.run(slowdown._series(Svc(), "h", slowdown.HOST_KEYS, 0, 9, 1))
+        return asked, got
+
+    def test_the_host_row_is_capacity_usage_with_dep_as_the_alternate(self):
+        from product_mcp import slowdown
+        self.assertEqual(slowdown.HOST_KEYS[0][:2], ("cpu|capacity_usagepct_average", "CPU 사용률"))
+        self.assertEqual(slowdown.VM_KEYS[2][0], "cpu|usage_average")          # VMs keep (DEP) Usage
+        asked, got = self._read({"cpu|capacity_usagepct_average": [66.0, 67.0], "cpu|usage_average": [33.0, 34.0]})
+        self.assertIn("cpu|usage_average", asked)
+        self.assertEqual([v for _t, v in got["cpu|capacity_usagepct_average"]], [66.0, 67.0])
+        self.assertNotIn("cpu|usage_average", got)
+
+    def test_a_host_without_capacity_usage_reads_dep_in_its_place(self):
+        _asked, got = self._read({"cpu|usage_average": [33.0, 34.0]})
+        self.assertEqual([v for _t, v in got["cpu|capacity_usagepct_average"]], [33.0, 34.0])
+
+    def test_an_alternate_asked_as_a_primary_is_not_folded(self):
+        # The heatmap asks both CPU keys itself and picks one by kind.
+        import asyncio
+
+        from product_mcp import slowdown
+
+        class Svc:
+            async def invoke_api(self, _op, body=None, budget=0):
+                return {"data": {"values": [{"stat-list": {"stat": [
+                    {"statKey": {"key": "cpu|usage_average"}, "timestamps": [1], "data": [33.0]}]}}]}}
+        keys = [("cpu|usage_average", "CPU 사용률", "%", True), ("cpu|capacity_usagepct_average", "CPU 사용률", "%", True)]
+        got = asyncio.run(slowdown._series(Svc(), "v", keys, 0, 9, 1))
+        self.assertIn("cpu|usage_average", got)
+        self.assertNotIn("cpu|capacity_usagepct_average", got)
+
+
+if __name__ == "__main__":
+    unittest.main()

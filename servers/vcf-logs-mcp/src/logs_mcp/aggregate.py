@@ -37,10 +37,21 @@ _FIELD_BY = re.compile(r"(?P<f>" + _FIELD.pattern + r")\s*(?:값\s*)?(?:별|마�
 _HAS = re.compile(r"찍힌|있는|들어\s*있는|추출(?:된|돼)|채워진|값이\s*있는", re.I)
 
 
+# "어제 에러 로그 많이 낸 호스트": which hosts have the most error lines. The lines view groups by pattern and puts the ESXi
+# hosts in one row, so no host came out of it (159, 12-23); the store's count by host does. The whole sentence only.
+_MOST_ERRORS = re.compile(
+    r"^\s*(?:(?:(?:지난|최근)\s*\d+\s*(?:분|시간|일|주)|(?:지난|최근)\s*(?:하루|일주일)|오늘|어제|그제|그저께|이번\s*주|지난\s*주)\s*(?:동안|간|에|의)?\s*)?(?:로그에서\s*)?"
+    r"(?:에러|오류|errors?)\s*(?:로그|줄|메시지)?\s*(?:가|이|를|을)?\s*(?:가장|제일)?\s*"
+    r"(?:많이\s*(?:낸|내는|난|나는|나온|나오는|찍은|찍힌|찍히는|남긴|발생한|발생하는|보낸)|많은)\s*(?:호스트|서버|장비|hosts?)(?:들)?\s*(?:상위\s*)?(?:(?P<top>\d{1,2})\s*(?:개|대|곳)(?!\s*(?:이상|이하|초과|미만)))?\s*(?:은|는|이|가|을|를|만)?"
+    r"(?:\s*(?:목록|순위|어디(?:야|지|인가요)?|뭐야|알려\s*줘요?|알려\s*주세요|보여\s*줘요?|보여\s*주세요|찾아\s*줘))*\s*[?.!~]*\s*$", re.I)
+
+
 @dataclass(frozen=True)
 class CountAsk:
     kind: str           # "time" | "host" | "field" | "has"
     field: str = ""     # the field named, as the sentence spells it ("ServerTime")
+    most_errors: bool = False   # "에러 로그 많이 낸 호스트": the count is how it is answered, not what was asked for
+    top: int = 0        # "호스트 5개": the rows asked for
 
 
 def asks_counts(request: str, quoted: bool = False) -> Optional[CountAsk]:
@@ -51,6 +62,9 @@ def asks_counts(request: str, quoted: bool = False) -> Optional[CountAsk]:
     answered: counting every line by the hour would read as the count of the lines that hold it.
     """
     r = request or ""
+    most = _MOST_ERRORS.search(r)
+    if most and not quoted:
+        return CountAsk("host", most_errors=True, top=int(most["top"] or 0))
     if not _COUNT.search(r) or THRESHOLD.search(r):
         return None
     by = _FIELD_BY.search(r)

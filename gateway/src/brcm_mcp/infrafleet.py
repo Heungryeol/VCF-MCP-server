@@ -22,12 +22,11 @@ read (rule 4).
 """
 from __future__ import annotations
 
-import os
 import re
 from dataclasses import dataclass, field
 from typing import Any, List, Optional, Tuple
 
-from . import issues
+from . import envswitch, issues
 from .incident import FAILED, SLOW, Asker
 from .vmtopo import wire_len
 
@@ -60,7 +59,7 @@ def enabled() -> bool:
     """BRCM_INFRA_FLEET=off leaves a VCF infrastructure's answer and "VCF 인프라 현황" as they were before 11-17 (five
     tables with no picture; Operations' fleet answer) while a legacy vCenter keeps its topology -- the switch for a
     site whose Operations is not the fleet's. BRCM_INFRA_TOPOLOGY=off switches both off (infra.has_fleet)."""
-    return os.getenv("BRCM_INFRA_FLEET", "on").strip().lower() not in ("off", "0", "false", "no")
+    return envswitch.on("BRCM_INFRA_FLEET")
 
 
 _CHART = re.compile(r"```mermaid\n.*?\n```(?:\n[^\n]+)*", re.S)

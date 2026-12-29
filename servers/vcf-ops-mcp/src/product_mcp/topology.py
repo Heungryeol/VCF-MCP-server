@@ -23,6 +23,7 @@ import asyncio
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+from .objname import first_label
 from .trend import CAPTION_MARK, TITLE_CLOSE, TITLE_OPEN
 
 # 사람이 읽는 종류 이름. 없는 종류는 Operations 이름 그대로.
@@ -377,7 +378,7 @@ async def _pick(svc, request: str, name: str):
     if not exact:
         # "esx08" 로 esx08.rainbow.lab 을: 운영자는 짧은 이름을 쓰고 다른 Ops 경로도 받는다(tools.py
         # split(".")[0], QA 95299d7 H4). 짧은 이름이 객체 하나만 가리킬 때만.
-        short = [r for r in recs if str(r.get("name") or "").lower().split(".")[0] == low]
+        short = [r for r in recs if first_label(r.get("name")) == low]
         # 호스트의 vSAN 디스크는 이름이 "<호스트 FQDN>_EUI.…" 라 첫 라벨이 같다 -- 그 때문에 "esx08" 이 둘을 가리키는 것으로
         # 읽혀 "esx08 VMkernel 관계 보여줘" 가 "'esx08' 이름의 객체 0개" 였다(159 11-15, #658 O-31). 관계도가 먼저 고르는
         # 종류(_PREFER: VM·호스트·클러스터·데이터스토어·K8s) 가운데 이름이 하나면 그것이다.

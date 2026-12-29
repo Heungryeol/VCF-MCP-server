@@ -22,6 +22,7 @@ import os
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+from . import envswitch
 from .incident import _chars, _rows, _trim
 from .vmtopo import first_fitting, wire_len
 
@@ -146,7 +147,7 @@ PIE_SLICES = 8                                                           # the r
 
 
 def enabled() -> bool:
-    return os.getenv("BRCM_CHARTS", "on").strip().lower() not in ("off", "0", "false", "no")
+    return envswitch.on("BRCM_CHARTS")
 
 
 # The gateway's env file spells Operations' cap OPS_MAX_RESPONSE_CHARS (backends maps it onto API_*): read
@@ -939,7 +940,7 @@ def charts_of(payload: Optional[Dict[str, Any]], tool: str, request: str = "") -
     if product == "logs" and head.startswith("로그(Logs)"):
         got = issues.read_logs_fleet(payload)
         if got.get("patterns"):
-            period = issues.period_of(request) if request else issues.period_of(head)
+            period = issues.period_read(issues.period_of(request) if request else issues.period_of(head), got)
             who = re.match(r"로그\(Logs\)\s+(\S+)\s+\d{2}-\d{2}", head)
             host = who.group(1) if who and not who.group(1).startswith("전체") else ""
             return logs_pattern_charts(period, got["patterns"], host=host)
