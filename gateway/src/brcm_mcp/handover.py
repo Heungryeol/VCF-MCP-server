@@ -5605,6 +5605,20 @@ def follow_call(tool: str):
         outer.epoch += 1                                # its writes may be dropped: the product reads its groups again
 
 
+# vCenter's own words for the same reading (vcenter_mcp.tools._ASSUMED_VM; test_legacy_targets compares them): the conversation is one for every
+# user until the ids come, so the VM may be another user's.
+ASSUMED_VM = "직전에 다룬 {} 에 대한 질문으로 보고 답했습니다. 다른 대상이면 이름을 알려주세요."
+
+
+def vm_just_shown(turn: "Turn", tool: str, request: str, args: Dict[str, Any]) -> str:
+    """The VM "이 VM CPU 사용률은?" is about, "" where Operations goes on asking which (158, 12-29): the one of vCenter's answer right before it (Turn.one_vm), by the
+    rule and the switches "스냅샷은?" follows there. The mounted vCenter's alone, and no longer than vCenter itself remembers; nothing new is kept for it."""
+    if tool not in ("ops_query", "ops_get_metric") or turn.one_vm is None or turn.one_vm[0] or turn.unread is not None or "object" not in ledger.follow_groups():
+        return ""
+    at = float((turn.follow.get("") or {}).get("ts") or 0)
+    return turn.one_vm[1] if time.time() - at <= askback.ttl() and backends.ops_points_at_a_vm(request, str(args.get("name") or "")) else ""
+
+
 def vm_shown(box, answered_by: Optional[str]) -> Optional[Tuple[str, str]]:
     """(target, VM name) when the answer the user got is vCenter's and about one VM (Turn.one_vm), else None. What vCenter was
     asked for and another product or the gateway itself answered is not what the user saw."""
@@ -6120,6 +6134,11 @@ def make_middleware(mounted_tools: Set[str]):
                     args["name"] = typo.name
                 context = context.copy(message=CallToolRequestParams(name=context.message.name, arguments=args))
                 read_as = typo
+            pointed = vm_just_shown(turn, context.message.name or "", request, dict(context.message.arguments or {})) if name_ask is None else ""
+            if pointed:
+                log.info("handover: %r asked of %s is about %s, the VM the last answer was about", request, context.message.name, pointed)
+                note_route(f"the VM pointed at is the one just shown: {pointed!r}")
+                context = context.copy(message=CallToolRequestParams(name=context.message.name, arguments=dict(context.message.arguments or {}, name=pointed)))
             # Read as the routing reads it: 159 asks with the sheet's question number ("Q4 나머지 보여줘", round-2 review).
             # Not where the name is asked about: the question is the answer, whatever the sentence it stands in would continue.
             rest = name_ask is None and asks_for_rest(strip_question_label(fold_blank_runs(request)))
@@ -6237,6 +6256,8 @@ def make_middleware(mounted_tools: Set[str]):
                 went_on = result_payload(result) if rest and aside_before else None
                 if isinstance(went_on, dict) and answered(went_on) and not went_on.get("error") and turn.answers != before:
                     result = as_result(rowpick.headed(went_on, FUTURE_ASIDE, turn.last_product or "vcenter"))
+                if pointed:
+                    result = as_result(rowpick.headed(result_payload(result), ASSUMED_VM.format(pointed), (turn.last_product if turn.answers != before else None) or "ops"))
                 result = self._read_only(result, context, turn, request, turn.answers != before)
                 half = halfanswer.line(strip_question_label(fold_blank_runs(request)), result_payload(result)) if row is None else ("", "")
                 if half[0]:
@@ -7185,7 +7206,8 @@ def make_middleware(mounted_tools: Set[str]):
             answered: vCenter says it itself (readonlyask.py)."""
             payload = result_payload(result)
             product = (turn.last_product if product_answered else None) or starter.FROM.get() or product_of(context.message.name or "")
-            if product == "vcenter" or not isinstance(payload, dict) or payload.get("redirect") or readonlyask.says_so(payload):
+            # Of a firewall rule vCenter knows nothing, and its "nothing matched" said nothing of the order either ("규칙 1005 삭제해줘").
+            if not isinstance(payload, dict) or product == "vcenter" and not payload.get("error") or payload.get("redirect") or readonlyask.says_so(payload):
                 return result
             line = readonlyask.line(strip_question_label(fold_blank_runs(request)), _target_name(dict(context.message.arguments or {})), product)
             if not line:
@@ -7240,18 +7262,20 @@ def make_middleware(mounted_tools: Set[str]):
 
         async def _vcenter_of_version(self, context, call_next, request, turn):
             """(the sentence with the vCenter's name in place of its version, "") for "8.0 vCenter 에 VM 몇 대 있어" where one registered legacy
-            vCenter alone is of that version; ("", a line saying whose values the answer holds) where which one is meant is not certain; else ("", "")."""
+            vCenter alone is of that version; ("", a line saying whose values the answer holds) where which one is meant is not certain or none is of it; else ("", "")."""
             asked = infra.vcenter_by_version(strip_question_label(fold_blank_runs(request))) \
                 if context.message.name == "vcenter_query" and infra.enabled() and not _target_name(dict(context.message.arguments or {})) else None
-            others = [t for t in targets_mod.configured() if t.domain.legacy and not t.primary] if asked is not None else []
-            if not others:
+            if asked is None:
                 return "", ""
+            others = [t for t in targets_mod.configured() if t.domain.legacy and not t.primary]
             try:
                 call = self._caller(context, call_next, "version", vcenter_ok=_vcenter_reads_ledger(turn))      # vcenter_server_info alone is asked
                 hits, sure = await infra.of_version(asked, infra.infras(call))
             except Exception:  # noqa: BLE001 - the versions are a help: without them the sentence is asked as it came
                 log.exception("handover: the vCenters' versions for %r failed", request)
                 return "", ""
+            if not hits:
+                return "", infra.none_of_version(asked, infra.infras(call), sure)
             hosts = {s.host.strip().lower() for one in hits for s in one.sites}
             meant = [t for t in others if t.domain.vcenter and t.domain.vcenter.host.strip().lower() in hosts]
             if not meant or len(meant) != len(hits):

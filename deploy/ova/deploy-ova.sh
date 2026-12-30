@@ -152,6 +152,22 @@ ok "deployed and powered on: ${VM_NAME}"
 # ---------- wait for the endpoint ----------
 HOST="${IP:-${FQDN}}"
 WAIT_SECS="${WAIT_SECS:-300}"
+port_open() { timeout 3 bash -c "</dev/tcp/${HOST}/$1" 2>/dev/null; }
+# With no product there is nothing to serve and /healthz never answers: five minutes went by and a warning came up on a good VM.
+if [[ -z "${PRODUCT_VC_HOST:-}${PRODUCT_NSX_HOST:-}${PRODUCT_OPS_HOST:-}" ]]; then
+  log "no product was given: the MCP service starts when one is registered"
+  if [[ "$(b "${SSH_ENABLED:-true}")" == True ]]; then
+    log "waiting for SSH (up to ${WAIT_SECS}s): ${HOST}"
+    for _ in $(seq 1 $(( WAIT_SECS / 5 ))); do
+      if port_open 22; then ok "SSH answers"; break; fi
+      sleep 5
+    done
+    port_open 22 || { warn "SSH (22) does not answer at ${HOST}: open the VM console in vCenter, then: ip -4 addr; journalctl -u brcm-firstboot --no-pager | tail -30"; exit 1; }
+  fi
+  if [[ "$(b "${SSH_ENABLED:-true}")" == True ]]; then echo "  Next: ssh -t root@${HOST} brcm-setup infra add"
+  else echo "  Next: SSH is off -- log in as root on the VM console in vCenter and run: brcm-setup infra add"; fi
+  exit 0
+fi
 log "waiting for first boot and the gateway (up to ${WAIT_SECS}s): http://${HOST}:8080/healthz"
 for _ in $(seq 1 $(( WAIT_SECS / 5 ))); do
   if grep -q '"ok"' < <(curl -s --noproxy '*' --max-time 3 "http://${HOST}:8080/healthz" 2>/dev/null); then
@@ -170,7 +186,6 @@ EOF
 done
 # Say which half failed. Photon drops ping unless the image allows it, so
 # probe the ports instead: SSH answering means network and first boot worked.
-port_open() { timeout 3 bash -c "</dev/tcp/${HOST}/$1" 2>/dev/null; }
 if port_open 22; then
   warn "no MCP answer in ${WAIT_SECS}s, but SSH (22) answers: the network is up, the service is not."
   warn "  ssh root@${HOST} brcm-setup status        # then: journalctl -u brcm-mcp -n 80"

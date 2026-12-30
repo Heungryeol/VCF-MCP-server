@@ -10,7 +10,7 @@ import re
 from contextvars import ContextVar
 from typing import Callable, List, Optional, Tuple
 
-from .timewin import _host_like, object_name, other_words, without_periods
+from .timewin import _NO_DATE, _host_like, object_name, other_words, without_periods
 
 # The hosts the question being answered leaves out: every search body and every line kept reads it (service._body, .kept).
 EXCLUDED: ContextVar[Tuple[str, ...]] = ContextVar("logs_excluded_hosts", default=())
@@ -33,7 +33,9 @@ _KO = re.compile(rf"(?P<hosts>{_HOSTS}){_THING}{_ALL}{_TURN}", re.I)
 _EN = re.compile(rf"(?<![a-z])(?:except(?:\s+for)?|excluding|without|other\s+than|but\s+not)\s+(?:both\s+)?(?P<hosts>{_HOSTS})", re.I)
 _TOGETHER = re.compile(rf"(?P<hosts>{_HOST}(?:{_AND}{_HOST})+)", re.I)
 # Words beside the plain ones that may be left: the others, and a Latin topic word ("NTP", "vMotion").
-_BESIDE = re.compile(r"(?:다|모두|전부|다른|나머지|그|밖의?|외|이외|둘|비교|비교해줘|상관|호스트별|서버별|시간별|시간대별|많은|많이|상위|나는|나온|들어간|포함된|들어\s*있는|[a-z][a-z-]*)(?:은|는|이|가|을|를|의|에서|에|만|도)?|(?:로그인|인증|시간|동기화|재동기화|인증서|업링크|스위치|드라이브|이중화|단절|손실)", re.I)
+_BESIDE = re.compile(r"(?:다|모두|전부|다른|나머지|그|밖의?|외|이외|둘|비교|비교해줘|상관|호스트별|서버별|시간별|시간대별|많은|많이|상위|나는|나온|들어간|포함된|들어\s*있는|[a-z][a-z-]*)(?:은|는|이|가|을|를|의|에서|에|만|도)?|(?:로그인|인증|시간|동기화|재동기화|인증서|업링크|스위치|드라이브|이중화|단절|손실|하드웨어|고장|결함|부족|공간|패닉|격리|플랩|부팅|펌웨어|전원|온도|배터리|컨트롤러|격리된|고장난|죽은|들어오는|들어온|보내는|보낸|수집되는|오는)", re.I)
+# "로그 안 들어오는 호스트", "몇 대": plain only so said. "안" by itself turns the rest round ("제외 안 해도 돼").
+_SENDING = re.compile(r"(?<![가-힣])안\s+(?=들어오는|들어온|오는|보내는|보낸|수집되는)|몇\s*(?:대|곳)(?![가-힣]*\s*(?:알림|빼|말고))")
 
 
 def _hosts(text: str) -> List[str]:
@@ -42,7 +44,7 @@ def _hosts(text: str) -> List[str]:
 
 
 def _plain(rest: str, more: Optional["re.Pattern[str]"] = None) -> bool:
-    return all(_BESIDE.fullmatch(w) or more and more.fullmatch(w) for w in other_words(without_periods(rest)))
+    return all(_BESIDE.fullmatch(w) or more and more.fullmatch(w) for w in other_words(_SENDING.sub(" ", _NO_DATE.sub(" ", without_periods(rest)))))
 
 
 def _beside(text: str, start: int, end: int, hosts: List[str]) -> Tuple[int, int, List[str]]:

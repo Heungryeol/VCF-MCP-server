@@ -5221,6 +5221,7 @@ class ToolService:
         filter_note = ""
         filtered_on: List[str] = []
         power_unread = 0
+        whole = len(payload) if isinstance(payload, list) else 0
         if request and isinstance(payload, list):
             before = len(payload)
             notes: List[str] = []
@@ -5238,8 +5239,9 @@ class ToolService:
                 notes.append(f"power: {len(kept)} of {len(payload)}")
                 payload = without_constant_power(kept, request, int(self.config.max_response_chars))
             columns_now = list(payload[0]) if payload and isinstance(payload[0], dict) else []
-            for spec in (infer_threshold(request),
-                         infer_numeric_threshold(request, columns_now)):
+            both = op.full_path == "/api/vcenter/datastore" and asked_plainly.reads_share(request)      # room_bounds has them, or neither
+            for spec in () if both else (infer_threshold(request),
+                                         infer_numeric_threshold(request, columns_now)):
                 if spec and payload:
                     payload, note = apply_threshold(payload, spec)
                     if note:
@@ -5260,12 +5262,22 @@ class ToolService:
                           and isinstance(payload, list))
         fullest = reach_note = ""
         local = asked_plainly.local_asked(request) if datastore_list and payload else None
-        if local is not None:
+        if local is not None:                              # before the bound: a list it left one datastore of, on no host, read as "no mounts"
             before_reach = len(payload)
             payload, reach_note = await self._by_reach(payload, local)
             if len(payload) != before_reach:
-                matched = f"{len(payload)} of {before_reach}"
-        by_figure, largest_first = asked_plainly.datastore_order(request) if datastore_list else ("", False)
+                matched = f"{len(payload)} of {whole}"
+        bounds = asked_plainly.room_bounds(request) if datastore_list and whole else ()
+        if bounds:
+            unsized = max(asked_plainly.within_room(payload, b)[1] for b in bounds)
+            for b in bounds:
+                payload = asked_plainly.within_room(payload, b)[0]
+            matched, filter_note = f"{len(payload)} of {whole}", "; ".join(f"{b.of}{'' if b.of.endswith('_pct') else '_GB'} {b.op} {b.gib:g}" for b in bounds)
+            filtered_on += [b.of for b in bounds if b.of == "free_pct"]
+            reach_note = " ".join(filter(None, (reach_note, f"{unsized}개는 용량을 읽지 못해 조건에 견주지 못했습니다." if unsized else "", asked_plainly.share_read_as(request))))
+        elif datastore_list and payload:
+            reach_note = " ".join(filter(None, (reach_note, asked_plainly.not_applied_line(request))))
+        by_figure, largest_first = asked_plainly.order_asked(request) if datastore_list else ("", False)
         if by_figure:
             sort = ""                                      # the sentence says it all; the sort read off it was the id column
         if datastore_list and sort:
@@ -6408,6 +6420,7 @@ class ToolService:
                 return self._finish_place({"ok": True, "status": 200, "data": [], "headline": gone, "used": {"source": "vcenter"},
                                            "note": "Reply with `headline` only. No list was read."}, request)
         plainly = await self._asked_plainly(request, name)
+        plainly = plainly or await self._added_up(request, name)
         if plainly is not None:
             return plainly
         if not (sort or top):
@@ -6662,6 +6675,70 @@ class ToolService:
         show("host", there)
         return self._finish_place({"ok": True, "status": 200, "data": [], "resolved_name": there[0], "headline": asked_plainly.sum_line(there[0], kind, on_it),
                                    "note": "Reply with `headline` only.", "used": used}, request)
+
+    async def _added_up(self, request: str, name: str) -> Optional[Dict[str, Any]]:
+        """The sum over all VMs or hosts, or a place's, and vCPUs against cores (asked_plainly.sum_asked); None for any other sentence, a place that is neither a host
+        nor a cluster here, and where it could not be read."""
+        name = (name or "").strip()
+        per, what = asked_plainly.sums_by(request) if not name else ("", "")
+        asked = asked_plainly.Sum("ratio" if per and (what == "ratio" or what.startswith("vm_")) else what, per) if per else asked_plainly.sum_asked(request)
+        if asked is None or name and asked.place and first_label(name) != first_label(asked.place):
+            return None
+        place, power, wants_vms = asked.place or name, asked.power, asked.of == "vm" or asked.what in ("ratio", "vcpu")
+        try:
+            hosts = await self.vim.collect_map(self.vim_type("HostSystem"), ["name", "parent", "hardware.memorySize", "hardware.cpuInfo", "runtime.connectionState"]) or {}
+            vms = await self.vim.collect(self.vim_type("VirtualMachine"), ["name", "runtime.host", "runtime.powerState", "config.hardware.numCPU", "config.hardware.memoryMB",
+                                                                          "config.template"]) or [] if wants_vms else []
+        except Exception as exc:                           # noqa: BLE001
+            log.warning("sums of VMs and hosts: SDK read failed (%s)", scrub_text(exc, self.config.vc_user, self.config.vc_password))
+            return None
+        every = []
+        for moid, h in hosts.items():
+            up, size = str(h.get("_cluster") or ""), h.get("hardware.memorySize")
+            every.append({"id": moid, "name": str(h.get("name") or ""), "cluster": "" if up == h.get("name") else up,      # a host alone is in a compute resource of its own name
+                          "cpu": getattr(h.get("hardware.cpuInfo"), "numCpuCores", None), "memory": size / 1024 ** 2 if isinstance(size, (int, float)) else None,
+                          "lost": str(h.get("runtime.connectionState") or "connected") != "connected"})
+        clusters = sorted({h["cluster"] for h in every if h["cluster"]})
+        where, mine = "", every
+        if place:
+            one = [c for c in clusters if c.lower() == place.lower()] if asked.of != "host" else []
+            its = [h for h in every if first_label(h["name"]) == first_label(place)] if asked.of != "cluster" and not one else []
+            if len(one) + len(its) != 1:
+                return None
+            where = one[0] if one else its[0]["name"]
+            mine = [h for h in every if h["cluster"] == where] if one else its
+        elif asked.of == "cluster":
+            mine = [h for h in every if h["cluster"]]
+            where = clusters[0] if len(clusters) == 1 else ""
+        if not every or not mine:
+            return None
+        def of(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+            ids = {h["id"] for h in rows}
+            return [r for r in vms if getattr(r.get("runtime.host"), "_moId", None) in ids]
+        def sizes(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+            return [{"on": str(r.get("runtime.powerState") or "") == "poweredOn", "off": str(r.get("runtime.powerState") or "") == "poweredOff",
+                     "cpu": r.get("config.hardware.numCPU"), "memory": r.get("config.hardware.memoryMB")} for r in rows if not r.get("config.template")]
+        if per:
+            groups = [(h["name"], [h]) for h in mine] if per == "host" else [(c, [h for h in mine if h["cluster"] == c]) for c in clusters]
+            line, table = asked_plainly.sums_table(per, what, [(n, sizes(of(at)), at) for n, at in groups], int(self.config.max_response_chars) - 900)
+            return self._finish_place({"ok": True, "status": 200, "headline": line, "data": {"_format": "markdown", "table": table}, "note": "Reply with `headline`, then paste `table` as-is.",
+                                       "used": {"source": "vsphere-sdk", "query": "sizes_by_place"}}, request)
+        apart = [(c, [h for h in mine if h["cluster"] == c]) for c in clusters] if asked.of == "cluster" and not where else []
+        more = [f"나머지 클러스터 {len(apart) - 8}개는 이름을 붙여 물어 주세요."] if len(apart) > 8 else []
+        if asked.what == "ratio":
+            lines = [asked_plainly.ratio_line(c, sizes(of(at)), at) for c, at in apart[:8]] if apart else [asked_plainly.ratio_line(where or "이 vCenter", sizes(of(mine)), mine)]
+            line = " ".join([*lines, *more, asked_plainly.RATIO_BASIS])
+        elif wants_vms:
+            kind = "cpu" if asked.what == "vcpu" else asked.what
+            rows = of(mine) if place or asked.of == "cluster" else vms
+            line = " ".join([asked_plainly.vms_total_line(kind, sizes(r), sum(1 for v in r if v.get("config.template")), power, at)
+                             for at, r in ([(c, of(h)) for c, h in apart[:8]] if len(apart) > 1 else [(where, rows)])] + more)
+        else:
+            line = asked_plainly.hosts_total_line(asked.what, mine, [c for c, _ in apart], where)
+        if where:
+            show("host" if len(mine) == 1 and mine[0]["name"] == where else "cluster", [where])
+        out = {"ok": True, "status": 200, "data": [], "headline": line, "note": "Reply with `headline` only.", "used": {"source": "vsphere-sdk", "query": "sizes_total"}}
+        return self._finish_place(dict(out, resolved_name=where) if where else out, request)
 
     def _say_which_host(self, result: Any, request: str) -> None:
         """"bvx-testvm01 이 떠 있는 호스트 뭐야?": the first line of its one row was "전체 188대 중 1대가 해당합니다.", and named no host."""

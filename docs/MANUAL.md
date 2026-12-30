@@ -1,4 +1,4 @@
-# VCF MCP Server 매뉴얼 (v1.1.1)
+# VCF MCP Server 매뉴얼 (v1.1.2)
 
 1. [개요](#1-개요)
 2. [준비](#2-준비)
@@ -262,7 +262,7 @@ read -rs PKR_VAR_vcenter_password && export PKR_VAR_vcenter_password   # 입력�
 1. 지금 체크아웃된 커밋을 git bundle로 묶습니다. 커밋하지 않은 수정 사항이 있으면 멈춥니다.
 2. Packer가 Photon 5 VM을 무인 설치하고, 코드를 `/opt/brcm-mcp`에 clone한 뒤 `install.sh`를 실행합니다.
 3. VM 안에서 **오프라인 시험**(게이트웨이, 제품 서버 네 개, 설치 도구)을 돌리고 서비스가 제대로 뜨는지 확인합니다. 하나라도 실패하면 OVA를 만들지 않습니다.
-4. 배포 화면에 나올 입력 칸(vApp 속성)을 추가해 `dist/brcm-mcp-<버전>-<커밋>.ova`(예: `brcm-mcp-1.1.1-1a2b3c4.ova`)와 `.sha256` 파일을 만듭니다.
+4. 배포 화면에 나올 입력 칸(vApp 속성)을 추가해 `dist/brcm-mcp-<버전>-<커밋>.ova`(예: `brcm-mcp-1.1.2-1a2b3c4.ova`)와 `.sha256` 파일을 만듭니다.
 
 **시간과 화면 — 멈춘 것처럼 보여도 정상입니다**
 
@@ -561,7 +561,7 @@ PAIS가 아닌 MCP 클라이언트도 6.1의 URL과 헤더로 연결할 수 있�
 | 명령 | 하는 일 |
 |---|---|
 | `brcm-setup status` | 서비스 상태, 버전(커밋), 연결된 제품 |
-| `brcm-setup update` | 이 저장소의 새 버전을 받아 시험한 뒤 다시 시작합니다. 특정 버전을 받으려면 `brcm-setup update v1.1`처럼 태그 이름을 붙입니다 |
+| `brcm-setup update` | 이 저장소의 새 버전을 받아 시험한 뒤 다시 시작합니다. 특정 버전을 받으려면 `brcm-setup update v1.1.2`처럼 태그 이름을 붙입니다 |
 | `brcm-setup update --file <파일>` | 인터넷 없이 **업데이트 파일** 하나로 새 버전을 적용합니다(아래 7.1) |
 | `brcm-setup rollback` | 직전에 정상 동작하던 버전으로 되돌립니다 |
 | `brcm-setup kb` | `kb/`와 `/opt/brcm-mcp-data/kb/`에 넣은 묶음을 다시 읽어 들입니다 |
@@ -589,20 +589,20 @@ PAIS가 아닌 MCP 클라이언트도 6.1의 URL과 헤더로 연결할 수 있�
 1. 두 파일(`.tar`와 `.tar.sha256`)을 **같은 폴더**에 함께 VM 으로 옮깁니다(예: `/root`).
 2. VM 에서 실행합니다.
    ```bash
-   brcm-setup update --file /root/brcm-mcp-update-1.1.tar
+   brcm-setup update --file /root/brcm-mcp-update-1.1.2.tar
    ```
    `.sha256`과 맞지 않으면 아무것도 바꾸지 않고 멈춥니다(파일을 다시 옮기십시오). 끝나면 `brcm-setup status`의 커밋이 새 버전입니다.
 
 **v1.0 으로 배포한 VM 의 첫 업데이트**는 `--file` 옵션이 아직 없으므로 한 번만 아래처럼 합니다. 파일 안의 적용 스크립트가 같은 일을 합니다.
 ```bash
-cd /root && sha256sum -c brcm-mcp-update-1.1.tar.sha256
-install -d /opt/brcm-mcp-data/airgap && tar -C /opt/brcm-mcp-data/airgap -xf brcm-mcp-update-1.1.tar
-/opt/brcm-mcp-data/airgap/brcm-mcp-update-1.1/apply-kit.sh
+cd /root && sha256sum -c brcm-mcp-update-1.1.2.tar.sha256
+install -d /opt/brcm-mcp-data/airgap && tar -C /opt/brcm-mcp-data/airgap -xf brcm-mcp-update-1.1.2.tar
+/opt/brcm-mcp-data/airgap/brcm-mcp-update-1.1.2/apply-kit.sh
 ```
 
 - 업데이트에 성공하면 그 VM 은 그 뒤로도 파일로 업데이트합니다(코드도 패키지도 파일 안의 묶음에서 받습니다). 업데이트가 거부되거나 실패해 되돌아가면 원래 받던 곳으로 되돌려 놓습니다. 성공하면 예전 업데이트 파일의 폴더는 지웁니다. 다시 인터넷으로 받으려면:
   `git -C /opt/brcm-mcp remote set-url origin https://github.com/Heungryeol/VCF-MCP-server.git && rm /opt/brcm-mcp-data/wheels`
-- 업데이트 파일은 OVA 를 만드는 작업 PC(Photon OS 5)에서 만듭니다: 저장소 폴더에서 `./deploy/airgap/make-update.sh v1.1` → `dist/brcm-mcp-update-1.1.tar`(약 50MB). 릴리스에 이미 올라온 파일을 쓰면 직접 만들 필요는 없습니다.
+- 업데이트 파일은 OVA 를 만드는 작업 PC(Photon OS 5)에서 만듭니다: 저장소 폴더에서 `./deploy/airgap/make-update.sh v1.1.2` → `dist/brcm-mcp-update-1.1.2.tar`(약 50MB). 릴리스에 이미 올라온 파일을 쓰면 직접 만들 필요는 없습니다.
   - 패키지는 Python 버전마다 다르므로, 작업 PC 의 `python3 -V` 와 VM 의 `python3 -V` 가 같은 버전(예: 3.14)이어야 합니다. OVA 는 빌드 때 `tdnf update` 로 Python 을 올리므로 작업 PC 도 `tdnf -y update` 를 해 둡니다. 다르면 적용은 아무것도 바꾸기 전에 멈추고 두 버전을 알려 줍니다. Photon OS 5 가 아닌 곳에서는 만들기를 거부합니다.
 - 시험을 건너뛰려면 `brcm-setup update --file <파일> --skip-tests` 처럼 뒤에 붙입니다(대상은 그대로 파일의 버전입니다).
 - 새 버전에서 도구가 늘었으면(`brcm-setup selftest`의 도구 목록), PAIS에서 서버의 **REFRESH SERVER DETAILS** → 새 도구 승인 → 에이전트에 추가를 합니다. 도구 이름이 바뀌거나 빠졌으면 서버를 지우고 다시 등록합니다(6.2).
@@ -641,7 +641,7 @@ install -d /opt/brcm-mcp-data/airgap && tar -C /opt/brcm-mcp-data/airgap -xf brc
 
 ## 10. 알려진 제한 사항
 
-이 버전(v1.1.1)에서 알고 있지만 아직 고치지 않은 동작입니다. 질문을 바꿔서 피할 수 있는 항목은 그 방법을 함께 적었고, 피할 방법이 없는 항목도 있습니다. 다음 버전부터 줄여 나갈 예정입니다.
+이 버전(v1.1.2)에서 알고 있지만 아직 고치지 않은 동작입니다. 질문을 바꿔서 피할 수 있는 항목은 그 방법을 함께 적었고, 피할 방법이 없는 항목도 있습니다. 다음 버전부터 줄여 나갈 예정입니다.
 
 ### 문서·KB 검색
 
@@ -656,7 +656,7 @@ install -d /opt/brcm-mcp-data/airgap && tar -C /opt/brcm-mcp-data/airgap -xf brc
 
 ### vCenter·NSX 조회
 
-- **IDS/IPS 의 이벤트·알람과 방화벽 규칙의 적중 횟수(히트 카운트)는 읽지 않습니다.** "IDS 이벤트 있어?"에는 IDS 와 상관없는 NSX 알람 표가, "app 정책에서 안 쓰는 규칙 있어?"에는 적중과 상관없이 그 정책의 규칙 전체가 나올 수 있습니다. 이 답을 보고 규칙을 지우지 말고, NSX Manager 화면에서 적중 횟수를 확인하십시오.
+- **IDS/IPS 의 이벤트·알람과 방화벽 규칙의 적중 횟수(히트 카운트)는 읽지 않습니다.** "IDS 이벤트 있어?"나 "app 정책에서 안 쓰는 규칙 있어?"에는 읽지 않는다고 답하고, NSX 알람 가운데 IDS/IPS 의 것과 비활성화된 규칙만 보여 줍니다. 묻는 말에 따라 규칙 전체가 나올 수도 있으니, 이 답을 보고 규칙을 지우지 말고 NSX Manager 화면에서 적중 횟수를 확인하십시오.
 - 목록의 다음 쪽은 "나머지 보여줘"나 "다음 20개"로 물어 주십시오. vCenter는 목록을 보여 준 바로 뒤에 "다음 …"으로 시작하는 질문("다음 알람", "다음 버전", "다음 단계", "next hop …")을 받으면 앞 목록의 다음 쪽으로 이해할 수 있습니다. 새 질문은 "다음" 없이 물어 주십시오.
 - vCenter의 알람, 스냅샷, 포트 그룹 표는 이어 보기를 지원하지 않습니다. 표가 잘렸다면 색, 종류, 이름으로 범위를 좁혀 다시 물어 주십시오. 호스트 버전 표는 "나머지 보여줘"로 다음 쪽을 볼 수 있습니다.
 - 문서를 보여 준 바로 뒤에 조회 질문을 하면 앞 문서를 이어 읽는 것으로 이해할 수 있습니다. 대상(VM, 호스트)을 분명히 밝혀 다시 물어 주십시오.

@@ -6,7 +6,8 @@ import unittest
 from unittest import mock
 
 import demo_dryrun as D
-from labdays import FULL, made
+from labdays import FULL
+from labdays import made
 from test_applied_1195 import NOT, page
 from test_beside_pool_and_version_1228 import of
 from test_older_rules_1226 import names, named
@@ -71,7 +72,7 @@ class TestThePoolThatIsNamed(unittest.TestCase):
     """T-25, T-07."""
     NEW = [{"moid": "resgroup-7", "name": "prod2"}, {"moid": "resgroup-8", "name": "empty-01"}]
 
-    ASKED = ("prod2 리소스 풀의 VM 목록", "prod2 풀의 VM", "리소스 풀 prod2 의 VM", "리소스 풀이 prod2 인 VM", "VMs in the prod2 resource pool", "prod2 리소스 풀의 vmx-15 VM", "prod2 리소스 풀의 올해 만든 VM")
+    ASKED = ("prod2 리소스 풀의 VM 목록", "prod2 풀의 VM", "리소스 풀 prod2 의 VM", "리소스 풀이 prod2 인 VM", "VMs in the prod2 resource pool", "prod2 리소스 풀의 vmx-15 VM", f"prod2 리소스 풀의 {FULL} 만든 VM")
 
     def test_one_with_no_vm_is_not_another_with_the_start_of_its_name(self):
         with mock.patch.object(D, "POOLS", D.POOLS + self.NEW):
@@ -103,7 +104,7 @@ class TestThePoolThatIsNamed(unittest.TestCase):
         self.assertNotIn(NOT, head(ask("prod 풀 VM 들의 전원 상태")))
 
     def test_applied_is_not_said_to_be_left_out(self):
-        for q in ("리소스 풀 prod 의 올해 만든 VM", "prod 리소스 풀 안의 올해 만든 VM", "리소스 풀 prod 에 있는 올해 만든 VM", "prod 리소스 풀의 올해 만든 VM"):
+        for q in (f"리소스 풀 prod 의 {FULL} 만든 VM", f"prod 리소스 풀 안의 {FULL} 만든 VM", f"리소스 풀 prod 에 있는 {FULL} 만든 VM", f"prod 리소스 풀의 {FULL} 만든 VM"):
             out = ask(q)
             self.assertLessEqual(set(names(out)), of(pools={"prod"}), q)
             self.assertNotIn(NOT, head(out), q)
@@ -127,7 +128,7 @@ class TestThePoolThatIsNamed(unittest.TestCase):
 class TestAfterAPoolOfTemplatesAlone(unittest.TestCase):
     """T-26."""
     def test_what_comes_next_is_of_that_pool(self):
-        for first in ("tmplpool 리소스 풀의 VM", "tmplpool 리소스 풀의 올해 만든 VM"):
+        for first in ("tmplpool 리소스 풀의 VM", f"tmplpool 리소스 풀의 {FULL} 만든 VM"):
             for then in ("5개만", "꺼진 것만"):
                 out = with_templates(first, then)
                 self.assertFalse(names(out), (first, then))
@@ -273,7 +274,7 @@ class TestTheFirstReview(unittest.TestCase):
     def test_a_pool_whose_name_has_a_space(self):
         for name in ("Workload RP", "Prod Pool 01"):
             with mock.patch.dict(D.POOLS[0], name=name):
-                for q in (f"{name} 풀의 VM", f"{name} 리소스 풀의 꺼진 VM", f"리소스 풀 {name} 의 VM", f"{name} 풀 VM 들의 전원 상태", f"{name} 리소스 풀의 올해 만든 VM"):
+                for q in (f"{name} 풀의 VM", f"{name} 리소스 풀의 꺼진 VM", f"리소스 풀 {name} 의 VM", f"{name} 풀 VM 들의 전원 상태", f"{name} 리소스 풀의 {FULL} 만든 VM"):
                     out = ask(q)
                     self.assertTrue(names(out) and set(names(out)) <= of(pools={"prod"}), q)
                     self.assertNotIn(NOT, head(out), q)

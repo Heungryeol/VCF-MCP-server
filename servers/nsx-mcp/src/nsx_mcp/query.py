@@ -21,7 +21,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import httpx
 
-from . import asked_short, leftout, rulesweep, turn_context, uplinks
+from . import asked_short, leftout, rulesweep, ruleuse, turn_context, uplinks
 from .api_client import failure_text, scrub_text
 from .config import Config
 from .invoker import PreparedRequest
@@ -1111,6 +1111,15 @@ class NsxQuery:
         if route.key == "alarms" and re.fullmatch(
                 r"(?:non-)?(?:critical|high|medium|low)(?:-(?:severity|priority|level))?", name.lower()):
             name = ""
+        if name and leftout.condition_word(route.key, request, name):
+            given = name = ""                # name="DHCP" of "DHCP 설정된 세그먼트": "'DHCP' 이름의 세그먼트는 없습니다"
+        secure = asked_short.security_alarms(request) if route.key == "alarms" else None
+        if secure is not None and secure.word.fullmatch(name):
+            given = name = ""
+        of_rules = route.key == "security_rules" and bool(ruleuse.asks_hits(request) or ruleuse.asks_port(request))
+        if of_rules:
+            name = "" if re.fullmatch(r"(?:(?:tcp|udp)\W*)?\d+\W*(?:번|포트|port|tcp|udp|\s)*", name, re.I) else name
+            name = name or ruleuse.policy_said(request)
         if route.key != "dfw_between":
             self._pair = []                  # another subject: a later bare "DFW 룰" is not about those two
         used = {"source": "nsx", "query": route.key, "path": route.path}
@@ -1196,6 +1205,18 @@ class NsxQuery:
         elif route.key == "ip_pools" and leftout.POOL_USE.search(request or ""):
             if not any("available" in r or "allocated" in r for r in rows):
                 skipped += " NSX 가 이 목록에 사용량(남은·할당된 IP 수)을 주지 않아 답하지 못합니다."
+        if secure is not None and kept is None and not too:
+            of = [r for r in rows if secure.features.search(f"{r.get('feature_id')} {r.get('feature')}")]
+            if not of:
+                closed_too = asked_short.closed_too(request)
+                others = len(rows) if closed_too else len(route.refine(rows, "")) if route.refine else len(rows)
+                return {"ok": True, "status": 200, "data": [], "used": used,
+                        "headline": asked_short.alarms_of(request) + asked_short.no_security_alarm(secure, others, closed_too),
+                        "note": "Reply with `headline` only. Do not say that no intrusion was detected: that is not read.",
+                        "next": ["열린 알람 보여줘"]}
+            rows = unrefined = of
+            matched = len(of)
+            skipped = f" {secure.label} 기능의 알람만 골랐습니다."
         if route.key == "alarms":
             certs, without_certs = leftout.certificate_alarms(request)
             if certs:
@@ -1443,11 +1464,11 @@ class NsxQuery:
         lead = (NAT_NOT_IN_TABLE.format(subject=route.subject)
                 if route.key in ("tier0s", "tier1s", "gateways", "gateways_segments") and nat_asked(request) else "")
         if route.key == "alarms":
-            lead = asked_short.alarms_of(request)
+            lead = asked_short.alarms_of(request) + (f"{secure.not_read} 아래는 NSX 알람입니다. " if secure is not None and secure.not_read else "")
         if headline_extra:
             envelope["headline"] = headline_extra + (" ·" + skipped if kept is not None and skipped
                                                      else " ·" + unapplied if route.key == "groups" and unapplied else "")
-            if (route.key == "licenses" or sweep is not None) and len(page) < len(rows):
+            if (route.key == "licenses" or sweep is not None or of_rules) and len(page) < len(rows):
                 # 40 licences, 15 rows and the headline said "40개" only (review on #52 M3).
                 envelope["headline"] = headline_extra.rstrip() + f" 표에는 1~{len(page)}번째."
         else:
@@ -3491,6 +3512,10 @@ class NsxQuery:
         sweep = rulesweep.read(request) if route.key == "security_rules" and not name else None
         if sweep is not None and 0 < len(parents) <= rulesweep.MAX_SWEPT:
             return await self._every_rule(route, parent_path, parents, sweep)
+        if route.key == "security_rules":
+            special = await self._hits_or_port(route, parent_path, parents, request, name)
+            if special is not None:
+                return special
         subject = "정책" if route.key == "security_rules" else "그룹"
         if not name and route.key == "security_rules" and nat_asked(request):
             # "No-SNAT 규칙 있어?" asked which DFW policy (#656 N-12): a NAT rule is no firewall rule, and this server
@@ -3569,6 +3594,61 @@ class NsxQuery:
             rows.sort(key=lambda r: (r.get("seq") is None, r.get("seq") or 0))
             head = f"{label} 정책의 규칙 {len(rows)}개 (평가 순서대로)"
         return rows, route.note, head
+
+    async def _hits_or_port(self, route: Route, path: str, policies: List[Dict[str, Any]], request: str, name: str):
+        """The answer of "안 쓰는 규칙", "히트 카운트" and "22번 포트 여는 규칙" (ruleuse.py), None for another sentence or a policy that
+        is not there."""
+        hits, port = ruleuse.asks_hits(request), ruleuse.asks_port(request)
+        if not hits and port is None:
+            return None
+        if hits == "hits":
+            raise _RouteError({"ok": True, "status": 200, "data": [], "used": {"source": "nsx", "query": route.key},
+                               "headline": ruleuse.hits_line("분산 방화벽"),
+                               "note": "Hit counts are not read by this server. Reply with `headline` only; do not call any rule used or unused.",
+                               "next": ["비활성화된 방화벽 규칙 보여줘", "분산 방화벽 정책 목록 보여줘"]})
+        wanted = name.strip().lower()
+        if not wanted and ruleuse.policy_unknown(request):
+            return None
+        if wanted:
+            def called(p: Dict[str, Any]) -> List[str]:
+                return [str(p.get("display_name") or "").lower(), str(p.get("id") or "").lower()]
+            policies = ([p for p in policies if wanted in called(p)] or [p for p in policies if any(wanted in c for c in called(p))])
+            if not policies:
+                return None
+        names = [str(p.get("display_name") or p.get("id")) for p in policies]
+        # "web 정책" of web-front and web-back: both are read and both are said; the first one alone answered "0개".
+        where = (f"분산 방화벽 정책 {len(policies)}개" if not wanted else f"{names[0]} 정책" if len(names) == 1 else
+                 f"이름에 '{name.strip()}' 이(가) 든 정책 {len(names)}개({', '.join(names[:4])}{' 등' if len(names) > 4 else ''})")
+        if len(policies) > rulesweep.MAX_SWEPT:
+            raise _RouteError({"ok": True, "status": 200, "data": [], "used": {"source": "nsx", "query": route.key},
+                               "headline": ((ruleuse.NOT_READ + ". ") if hits else "") + f"어느 정책의 규칙인지 이름을 알려 주세요. {'이름에 그 말이 든 ' if wanted else ''}정책이 {len(policies)}개라 "
+                                           f"한 번에 모두 읽지 않았습니다({rulesweep.MAX_SWEPT}개까지 읽음).",
+                               "note": "The question names no single policy. Reply with `headline` and list `candidates` as the choices.",
+                               "candidates": names[:12], "next": ["분산 방화벽 정책 목록 보여줘"]})
+        if not policies:
+            return None
+        policies = sorted(policies, key=_policy_order)
+        answers = await self._rules_of_policies(path, [str(p.get("id")) for p in policies])
+        failed = {str(p.get("display_name") or p.get("id")) if len(policies) == 1 else f"{p.get('display_name') or p.get('id')}[{p.get('id')}]": answers[str(p.get("id"))]
+                  for p in policies if not isinstance(answers.get(str(p.get("id"))), list)}
+        if len(failed) == len(policies):
+            return next(a for a in failed.values() if not _not_asked(a)), "", ""
+        if failed:
+            where = f"{'분산 방화벽 ' if not wanted else ''}정책 {len(policies)}개 중 읽은 {len(policies) - len(failed)}개"
+        if hits:
+            rows, read, _ = rulesweep.rows(ruleuse.OFF, policies, answers, route.shape, _user_tz())
+            head = ruleuse.unused_line(len(rows), read, where)
+        else:
+            services = await self.get_all(f"{POLICY}/infra/services")
+            known = {str(s.get("path") or f"/infra/services/{s.get('id')}"): s for s in services} if isinstance(services, list) else {}
+            rows, seen = ruleuse.port_rows(port, policies, answers, known, route.shape)
+            head = ruleuse.port_line(port, len(rows), seen, where)
+            if not isinstance(services, list):
+                head += " 서비스 정의 목록을 읽지 못했습니다."
+        if failed:
+            first = dict(sorted(failed.items(), key=lambda kv: not kv[1].get("ended")))
+            head += f" 규칙을 읽지 못한 정책: {_unread(first, self.config.max_response_chars)}."
+        return rows, "Rules of the distributed firewall; `policy` is the one each is in. Reply with `headline` first and keep the order.", head
 
     async def _rules_called(self, route: Route, path: str, policies: List[Dict[str, Any]], name: str):
         """(the answer with the rules of that name, of whichever policy; None and what to say of the reading where there is none): "sc-deny-http

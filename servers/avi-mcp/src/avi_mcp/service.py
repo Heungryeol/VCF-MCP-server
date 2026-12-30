@@ -780,7 +780,7 @@ class AviService:
         asked, one = named.lone_ask(request or "") if not (name or lone or out_names or kind == "alert" or check.ips_in(request or "")) else ("", "")
         lone = [one] if one else lone
         if lone:
-            found_kind, exact, missing, broken = await self._objects_named(lone, kind, request or "")
+            found_kind, exact, missing, broken = await self._objects_named(lone, kind, request or "", any_case=bool(asked))
             if broken and (broken.kind == "login" or (kind != "alert" and not broken.status and path in broken.detail)):
                 return self._failed(broken, path)      # the table's own read is this one again: not a second timeout
             if broken:
@@ -1080,7 +1080,7 @@ class AviService:
         return {"reply": " ".join(said), "kind": "out_of_scope", "source": "avi", "used": used,
                 "next": next_questions("out_of_scope", "")}
 
-    async def _objects_named(self, lone: List[str], kind: str, request: str
+    async def _objects_named(self, lone: List[str], kind: str, request: str, any_case: bool = False
                              ) -> Tuple[str, List[Dict[str, Any]], List[str], Optional[AviError]]:
         """(kind, its objects whose names are exactly `lone`, the names that are in no inventory, the read that failed).
         The kind the sentence says is the only one that may answer; with none said ("ks-avi-se2 상태") the one that has
@@ -1103,12 +1103,14 @@ class AviService:
             nonlocal sure
             items, count = await self._read(KINDS[k][0], {"include_name": "true", "page_size": PAGE_SIZE, "name.icontains": n})
             sure = sure and len(items) >= count
-            for i in items:
-                have = str(_g(i, "config", "name") or "")
-                if n.lower() in have.lower():
-                    seen.add(n)
-                if have == n:
-                    same.setdefault((k, n), []).append(i)
+            named_so = [(str(_g(i, "config", "name") or ""), i) for i in items]
+            if any(n.lower() in have.lower() for have, _ in named_so):
+                seen.add(n)
+            hits = [i for have, i in named_so if have == n]
+            if any_case and not hits:                                          # "WEB-VS 이상 없어?" showed the service that is down
+                hits = [i for have, i in named_so if have.lower() == n.lower()]
+            if hits:
+                same[(k, n)] = hits
 
         def found(k: str) -> List[Dict[str, Any]]:
             return [i for n in lone for i in same[(k, n)]] if all((k, n) in same for n in lone) else []

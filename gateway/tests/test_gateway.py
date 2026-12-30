@@ -2559,6 +2559,7 @@ class TestRoutingFunctions(unittest.TestCase):
             ("logs_mcp", lambda: backends.logs_period_how("어제 9시부터 2시간 오류 로그 보여줘"), ""),
             ("product_mcp", lambda: (backends.ops_alert_topics(), backends.ops_detail_topics()), (((), ()), ())),
             ("product_mcp", lambda: backends.ops_capacity_words(), ((), (), None)),
+            ("product_mcp", lambda: backends.ops_points_at_a_vm("이 VM CPU 사용률은?"), False),
             ("product_mcp", lambda: backends.ops_asks_packet_drop("sc-fill01 VM 에서 패킷드롭이 있는지 확인해 봐."), False),
             ("vcenter_mcp", lambda: backends.vcenter_pnic_drop_window("esx10 NIC 패킷 드롭"), ""),
             ("vcenter_mcp", lambda: backends.vcenter_pnic_drop_minutes("최근 7일 esx10 물리 NIC 드롭"), 0),
@@ -8618,7 +8619,8 @@ class TestDocumentQuestionsAskedOfLogs(unittest.TestCase):
             with self.subTest(q=q):
                 self.assertFalse(backends.logs_reads_period(q))
         # A month beside a how-to: Logs reads the month since 12-29, and the question is the documents' still.
-        for q in ("작년 vCenter 로그 번들 수집 방법", "12월 패치 후 로그 번들 수집 방법", "11월 로그 번들 수집 방법", "다음 달부터 syslog 전송 설정 방법"):
+        for q in ("작년 vCenter 로그 번들 수집 방법", "12월 패치 후 로그 번들 수집 방법", "11월 로그 번들 수집 방법", "다음 달부터 syslog 전송 설정 방법", "크리스마스 패치 후 로그 번들 수집 방법", "크리스마스 이후 로그 번들 수집 방법", "작년 크리스마스 로그 번들 수집 방법",
+                  "11월 한 달 로그 번들 수집 방법", "추석 연휴 로그 번들 수집 방법"):
             with self.subTest(q):
                 self.assertFalse(backends.logs_reads_period(q))
                 self.assertEqual([t for t, _ in handover.pre_route("logs_query", q, {}, None, {"vcenter_query", "logs_query"})], ["vcenter_query"])

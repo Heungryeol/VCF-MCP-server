@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import re
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, NamedTuple, Optional
 
 from . import asked_shapes as shapes
 from . import paging, scope
+from .objname import first_label
 
 DAY = 86_400_000
 _LEVELS = ("CRITICAL", "IMMEDIATE", "WARNING", "INFORMATION")
@@ -225,3 +226,160 @@ async def iops(svc, ko: str, objs, items, n: int, values, unused: str = "") -> O
 def names_said(request: str):
     """문장에 있는 이름들. / The names in the sentence."""
     return list(dict.fromkeys(sum(scope.candidates(request or ""), [])))
+
+
+# ---- the password of one node or account (159, 12-29) ------------------------------------------------------------------------------------------------
+# 문장 전체가 아는 낱말일 때만 읽는다: 모르는 낱말이 하나라도 남으면("Avi admin", "윈도우 서버", "30일 안에", "만료된", "esx01~esx05") 전의 요약이다.
+# Read only where every word is known. With one left over (another product, a state, a period, a range) the summary stays as it was.
+_ACCOUNT_WORDS = re.compile(
+    r"(?:비밀번호|패스워드|비번|암호|passwords?)(?:들)?|만료(?:일|일자|날짜|시점|기한)?|언제(?:까지|야|예요|인지|인가요)?|의|은|는|이|가|을|를|며칠|남았(?:어요?|나요?|니|지)|계정|유저|사용자|노드|장비|accounts?|users?|날짜|정보|vcf"
+    r"|(?:좀|알려줘요?|알려주세요|알려|보여줘요?|보여주세요|보여|줘요?|주세요|확인|확인해|조회|조회해)|뭐야|expiry|expires?|expiration|dates?|for|of|on|the|when|does|do|will|show|me|what|is", re.I)
+_DUE_ASKED = re.compile(r"만료(?:돼요?|되나요?|되니|되지|되는지|됩니까|될까)", re.I)
+_JOSA = re.compile(r"(?<=.)(?:이랑|에서|은|는|이|가|을|를|의|과|와|랑|하고|도)$")
+_IP = re.compile(r"\d{1,3}(?:\.\d{1,3}){3}")
+_HOST_SHAPED = re.compile(r"(?=[a-z0-9.-]*[0-9-])[a-z][a-z0-9-]*[a-z0-9](?:\.[a-z0-9-]+)*", re.A)
+_NO_HOST = re.compile(r"(?:d|top|day|days)-?\d+|(?:vcf|nsx|nsx-t|esxi|vsphere|v)-?\d[\d.]*|[a-z]+-?\d+\.\d[\d.]*|.*(?:cl|cluster|dc|ds)-?\d+(?:-.*)?|.*datastore.*", re.I)
+_A_SPAN = re.compile(r"([a-z][a-z-]*?)\d+-(?:\1)?\d+")          # "esx01-esx05", "esx01-05": 이름 하나인지 범위인지 모른다 / one name or a range, it is not known
+_FQDN_SPAN = re.compile(r"([a-z][a-z-]*?)\d+(?:\.[a-z0-9-]+)+-\1\d+(?:\.[a-z0-9-]+)*")          # "esx01.lab.example-esx05.lab.example"
+# 앞에 쓴 비밀번호일 수 있는 꼴("summer-2026", "hello1234", "passw0rd-1"): 목록에 없으면 되풀이하지 않는다. / May be the password itself: in no row, it is not repeated.
+_LIKE_A_PASSWORD = re.compile(r"[a-z]+[-_]?\d{4,}|.*(?:passw|p[a4@]ss|secret|qwer|asdf).*|.*[a-z]{3}\d[a-z]{2}.*")
+_LOGIN = re.compile(r"root|admin|administrator|audit|consoleuser|maintenanceadmin", re.I)
+# (문장의 말, 구성 요소의 이름). 표에 그런 이름이 없으면 이 랩이 어떻게 적는지 모르므로 요약으로. / With no row so labelled, how it is written here is not known: the summary.
+_COMPONENTS = ((r"operations\s+for\s+logs", r"logs?\b"), (r"nsx(?:-t)?\s+(?:edge|엣지)", r"nsx.*edge"), (r"nsx(?:-t)?\s+(?:manager|매니저)", r"nsx.*manager"), (r"(?:vcf\s+)?operations(?!\s+for)", r"(?:vcf )?operations"),
+               (r"sddc[\s-]*(?:manager|매니저)", r"sddc.*"), (r"vcenter(?:\s+server)?|브이센터|vcsa", r"vcenter.*"), (r"nsx(?:-t)?", r"nsx.*"), (r"esxi?(?:\s*호스트)?", r"esxi?.*"))
+
+
+class Accounts(NamedTuple):
+    """물은 노드·계정과 그에 맞는 줄, 목록에 없는 말. / The rows of the nodes and accounts asked, and the words found in none."""
+    said: List[str]
+    rows: List[Dict[str, Any]]
+    missing: List[str]
+    near: List[str]
+    hidden: str = ""                # 되풀이하지 않는 이름이 목록에 없다는 한 줄 / the line for a name that is in no row and is not repeated
+    unknown: List[str] = []         # 노드로 읽었으나 목록에 없는 이름 / read as nodes, in no row
+
+
+def _login(a: Dict[str, Any]) -> set:
+    user = str(a.get("userName") or "").lower()
+    return {user, user.split("@")[0]} - {""}
+
+
+def _component(a: Dict[str, Any]) -> str:
+    return str(a.get("displayApplianceType") or a.get("appliance") or "").lower().replace("_", " ").strip()
+
+
+def _on_node(a: Dict[str, Any], word: str) -> bool:
+    fqdn = str(a.get("applianceFqdn") or "").lower()
+    return bool(fqdn) and word in (fqdn, fqdn if _IP.fullmatch(fqdn) else first_label(fqdn))
+
+
+def accounts_asked(request: str, name: str, accts: List[Dict[str, Any]]) -> Optional[Accounts]:
+    """"ks-ops root 비밀번호 만료일" 의 노드와 계정. 문장 전체를 읽지 못했으면 None(전의 요약). 만료가 가까운 5개만 보여 물은 노드가 없는데 그렇다는 말이 없었다.
+    The nodes and accounts asked, None unless the whole sentence is read: the summary as before. Its five nearest rows left the node asked out with no word of it."""
+    said = (request or "").strip()
+    if len(said) > shapes.LONGEST or not re.search(r"만료|expir", said, re.I):
+        return None
+    text = re.sub(r"[?？!~.]+\s*$", "", said) if not re.search(r"[!~]\S", said) else said
+    if re.search(r"언제", text):
+        text = _DUE_ASKED.sub(" ", text)
+    part = next(((label, m[0]) for pattern, label in _COMPONENTS if (m := re.search(rf"(?<![\w가-힣.-]){pattern}(?:의)?(?![\w.-])", text, re.I))), None)
+    if part:
+        text = text.replace(part[1], " ", 1)
+    words = [w for w in ([] if kind_argument(name) else name.split()) + re.split(r"[\s,]+", text) if w]
+    nodes: List[str] = []
+    users, missing = [], []
+    logins = set().union(*(_login(a) for a in accts)) if accts else set()
+    asked_of_password = False
+    for n, raw in enumerate(words):
+        word = next((w for w in (raw, _JOSA.sub("", raw)) if _ACCOUNT_WORDS.fullmatch(w)), None)
+        if word is not None:
+            asked_of_password = asked_of_password or bool(re.match(r"비밀|패스|비번|암호|pass", word, re.I))
+            continue
+        raw = _JOSA.sub("", raw)
+        word = raw.lower()
+        after = n + 1 < len(words) and bool(re.match(r"계정|유저|사용자|account|user", words[n + 1], re.I))
+        if word == "호스트" and (nodes or missing):
+            continue
+        if any(_on_node(a, word) for a in accts):
+            nodes.append(word)
+        elif _LOGIN.fullmatch(word) or word in logins or after and re.fullmatch(r"(?=.*[-_@\d])[a-z][\w.@-]*", word, re.A) and raw in (word, raw.upper()):
+            users.append(word)
+        elif (_IP.fullmatch(word) or _HOST_SHAPED.fullmatch(word) and not _NO_HOST.fullmatch(first_label(word)) and not _A_SPAN.fullmatch(first_label(word)) and not _NO_HOST.fullmatch(word)) and raw in (word, raw.upper()) and not asked_of_password:
+            missing.append(word)        # 비밀번호라는 말 뒤의 것은 사용자가 친 비밀번호일 수 있어 되풀이하지 않는다 / behind the password word it may be the password itself: never repeated
+        else:
+            return None
+    if not nodes and not users and not missing:
+        return None
+    if any(_FQDN_SPAN.fullmatch(w) for w in missing):
+        return None
+    nowhere = [*missing, *(u for u in users if u not in logins and not _LOGIN.fullmatch(u))]
+    secret = [w for w in nowhere if _LIKE_A_PASSWORD.fullmatch(w)]
+    if secret and not nodes:
+        some = "이름들은" if len(nowhere) > 1 else "이름은"
+        return Accounts([], [], [], [], hidden=f"말씀하신 {some} 비밀번호 관리 목록에 없습니다(not found).")
+    missing, users = [w for w in missing if w not in secret], [u for u in users if u not in secret]
+    # The node that was found is still answered; the other word is only counted, it may be a password.
+    absent = missing + ([f"말씀하신 다른 이름 {len(secret)}개의"] if secret else [])
+    if nodes or missing:
+        rows = [a for a in accts if any(_on_node(a, w) for w in nodes)]
+        if part and any(not re.search(part[0], _component(a)) for a in rows):
+            return None                 # "ks-ops NSX admin": 노드와 제품이 어긋난다 / the node is not of that product
+    elif part:
+        rows = [a for a in accts if re.fullmatch(part[0], _component(a)) or part[0].startswith("logs") and re.search(part[0], _component(a))]
+        if not rows:
+            return None
+        absent += [f"{part[1].strip().lower()} 의 {u}" for u in users if not any(u in _login(a) for a in rows)]
+    else:
+        rows = list(accts)
+        absent += [u for u in users if u not in logins]
+    for w in nodes:
+        absent += [f"{w} 의 {u}" for u in users if not any(_on_node(a, w) and u in _login(a) for a in accts)]
+    if users:
+        rows = [a for a in rows if _login(a) & set(users)]
+
+    def close(word: str) -> List[str]:
+        """"esx5" 와 "esx05", "ks-vcs9" 와 "ks-vcs9-mgmt". / Written nearly so."""
+        def plain(w: str) -> str:
+            return re.sub(r"0+(?=\d)", "", re.sub(r"[-_]", "", first_label(w)))
+        names = dict.fromkeys(str(a.get("applianceFqdn") or "") for a in accts)
+        return [] if _IP.fullmatch(word) else [f for f in names if f and not _IP.fullmatch(f) and (plain(f.lower()) == plain(word) or f.lower().startswith(first_label(word)))]
+    return Accounts([*nodes, *users], rows, absent, list(dict.fromkeys(sum(map(close, missing), [])))[:3], unknown=missing)
+
+
+def accounts(svc, asked: Accounts, accts: List[Dict[str, Any]], now: int, budget: Optional[int], op_id: str, whole: bool = True) -> Dict[str, Any]:
+    from .tools import wire_len
+    rows = sorted(asked.rows, key=lambda a: a["expiryDate"] if isinstance(a.get("expiryDate"), (int, float)) and a["expiryDate"] > 0 else float("inf"))
+    there = f"VCF 비밀번호 계정 {len(accts)}개" + ("" if whole else "까지만 읽은 목록")
+    absent = (f"{scope.few(asked.missing)} 계정은 Operations 의 Fleet 비밀번호 관리에 없습니다(not found, {there})." if asked.missing else "")
+    if asked.near:
+        absent += f" 비슷한 이름: {', '.join(asked.near)}."
+    who = " ".join(asked.said)
+    if not rows:
+        return _reply(absent or f"{who} 계정은 {there} 가운데 없습니다(not found).", op_id=op_id, accounts=0)
+
+    def when(a) -> str:
+        due = a.get("expiryDate")
+        return svc._kst(due)[:10] if isinstance(due, (int, float)) and due > 0 else "미설정(no expiry)"
+
+    def left(a) -> str:
+        due = a.get("expiryDate")
+        if not isinstance(due, (int, float)) or due <= 0:
+            return "-"
+        days = (due - now) // DAY
+        if days == 0:
+            return "오늘 만료됨" if str(a.get("status") or "").upper() == "EXPIRED" else "1일 미만"
+        return f"{days}일"
+    one = rows[0]
+    head = (f"{one.get('applianceFqdn') or '-'} {one.get('userName') or '-'} 의 비밀번호 만료일은 {when(one)} 입니다" + (f"(남은 일수 {left(one)})." if left(one) != "-" else ".")
+            if len(rows) == 1 else f"{who} 의 비밀번호 계정 {len(rows)}개입니다. 만료일이 가까운 순서입니다(soonest first).")
+
+    def render(n: int) -> Dict[str, Any]:
+        cut = f" 표시 {n}개 / 전체 {len(rows)}개." if n < len(rows) else ""
+        table = ["| 만료일(Expiry) | 남은 일수(Days) | 구성 요소(Component) | FQDN | 계정(Account) | 상태(Status) |", "|---|---|---|---|---|---|"]
+        return _reply("\n\n".join([" ".join(w for w in (head + cut, absent) if w), "\n".join(table + [
+            f"| {when(a)} | {left(a)} | {a.get('displayApplianceType') or a.get('appliance') or '-'} | {a.get('applianceFqdn') or '-'} | {a.get('userName') or '-'} | {a.get('status') or '-'} |"
+            for a in rows[:n]])]), op_id=op_id, accounts=len(rows))
+    n, cap = len(rows), budget or svc.config.max_response_chars
+    while n > 1 and wire_len(render(n)) > cap:
+        n -= 1
+    return render(n)

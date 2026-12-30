@@ -589,7 +589,8 @@ class TestTheNumberSaid(unittest.TestCase):
         """No VM fits the first table and the templates do: they are named only where they fit the second table and the bounds as well (Codex on #1246: "vmx-21 인 최근 7일 만든 VM" with
         twelve templates of vmx-15). What the templates have is taken away one condition at a time."""
         ref, days = lambda m: types.SimpleNamespace(_moId=m), lambda n: D.NOW - datetime.timedelta(days=n)                                  # noqa: E731
-        fits = {"config.createDate": days(3), "config.version": "vmx-21", "guest.toolsVersionStatus2": "guestToolsCurrent", "guest.toolsVersionStatus": "guestToolsCurrent", "guest.toolsRunningStatus": "guestToolsRunning",
+        # Made today: three days ago was the year before on January 1st to 3rd, and "올해 만든 VM" had none.
+        fits = {"config.createDate": days(0), "config.version": "vmx-21", "guest.toolsVersionStatus2": "guestToolsCurrent", "guest.toolsVersionStatus": "guestToolsCurrent", "guest.toolsRunningStatus": "guestToolsRunning",
                 "guest.toolsStatus": "toolsOk", "runtime.powerState": "poweredOn", "resourcePool": ref("resgroup-0"), "config.hardware.memoryMB": 65536}
         old = {"config.createDate": days(800), "config.version": "vmx-15", "guest.toolsVersionStatus2": "guestToolsNotInstalled", "guest.toolsVersionStatus": "guestToolsNotInstalled",
                "guest.toolsRunningStatus": "guestToolsNotRunning", "guest.toolsStatus": "toolsNotInstalled", "runtime.powerState": "poweredOff", "resourcePool": ref("resgroup-1"), "config.hardware.memoryMB": 2048}

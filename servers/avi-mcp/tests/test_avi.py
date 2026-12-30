@@ -532,6 +532,21 @@ class TestOneObjectAskedByItsNameAlone(unittest.TestCase):
             out = run(self.two().query(q))
             self.assertEqual((out["kind"], len(out["rows"])), (kind, 1), q)
 
+    def test_its_state_and_the_check_in_other_words(self):
+        # "web-vs 이상 없어?" was answered with app-vs, the one that is down (12-29).
+        for q in ("web-vs 이상 없어?", "web-vs 이상 있어?", "web-vs 이상한 거 없어?", "web-vs 장애 있어?", "web-vs 잘 되고 있어?", "web-vs 잘 돌아가?", "web-vs 정상 동작 중이야?", "web-vs 좀 봐줘",
+                  "Avi web-vs 괜찮은지 봐줘", "지금 web-vs 괜찮아?", "WEB-VS 이상 없어?", "web-vs ok?"):
+            self.assertEqual([r["name"] for r in run(self.two().query(q))["rows"]], ["web-vs"], q)
+        # Two names that differ in case only: the one written as asked, both where neither is.
+        rows = [dict(VS["results"][0], uuid=f"virtualservice-{k}", config=dict(VS["results"][0]["config"], name=n)) for k, n in enumerate(("Web-VS", "web-vs"))]
+        for name, want in (("web-vs", ["web-vs"]), ("Web-VS", ["Web-VS"]), ("WEB-VS", ["Web-VS", "web-vs"])):
+            out = run(service(answers=dict(ANSWERS, **{"/api/virtualservice-inventory": {"count": 2, "results": rows}})).query(f"{name} 이상 없어?"))
+            self.assertEqual(sorted(r["name"] for r in out["rows"]), want, name)
+        for q in ("web-vs 한번 점검해줘", "web-vs 점검 부탁드려요", "web-vs 점검해 주실래요?"):
+            self.assertEqual(run(self.two().query(q))["kind"], "check", q)
+        for q, n in (("이상 없는 VS", 1), ("이상 있는 VS 있어?", 3), ("web-vs 말고 이상 없어?", 3), ("web-vs 이상 있으면 어떻게 돼?", 3)):
+            self.assertEqual(len(run(self.two().query(q))["rows"]), n, q)
+
     def test_a_name_no_object_has_is_said(self):
         for q in ("zz-vs 점검해줘", "zz-vs 다운됐어?"):
             out = run(self.two().query(q))

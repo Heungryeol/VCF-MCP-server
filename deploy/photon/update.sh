@@ -190,9 +190,15 @@ own_state
 systemctl restart "$SERVICE"
 # /healthz answers before the token check and the MCP app, so also open an
 # MCP session the way Private AI Services does.
+# --- health (test_lib.TestNoProductYet runs this block) ---
 if wait_healthy && "$VENV/bin/python" "$APP_DIR/deploy/photon/selftest.py" --env "$ENV_FILE"; then
   log_deploy ok
   say "Serving $NEW -- products: $(loaded_products || echo '?')"
+# A VM deployed with the product fields blank: its gateway exits 2 with nothing to serve, and every update of it went back
+# to the old version (1.1.1 on a new VM, 12-30). Decided after the start, so a gateway that does come up is never passed over.
+elif no_product && [[ $(systemctl show -p ExecMainStatus --value "$SERVICE" 2>/dev/null) == 2 ]]; then
+  log_deploy ok
+  say "Updated to $NEW. No product is registered yet, so the service has nothing to serve -- register one: brcm-setup infra add"
 else
   journalctl -u "$SERVICE" -n 40 --no-pager -o cat || true
   log_deploy "failed-health"

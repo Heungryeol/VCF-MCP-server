@@ -128,6 +128,11 @@ COLLECTION = re.compile(r"(?:수집|전송|전달|forward)[^.?!]{0,8}?(?:안\s*(
                         r"|로그(?:가|를)?\s*안\s*(?:보내|오|와|들어|들어오)|로그\s*수집\s*(?:상태|현황|확인)"
                         r"|(?:silent|not sending|no logs from)"
                         r"|" + BUSIEST.pattern, re.I)
+# "로그 들어오는 호스트 몇 대": who sends, counted; it was the analysis of the errors (159, 12-29). The whole sentence only: "… 호스트 몇 대인지 확인하는 방법" is a how-to.
+SENDERS = re.compile(r"\s*(?:(?:지금|현재|오늘|어제|(?:최근|지난)\s*\d{1,3}\s*(?:분|시간|일))\s*(?:동안|간|에)?\s*)?(?:logs?\s*(?:에|로)\s*)?로그\s*(?:를|가|이)?\s*(?:정상적?으로\s*|제대로\s*|잘\s*)?"
+                     r"(?:들어오(?:는|고\s*있는)|들어온|오는|오고\s*있는|보내(?:는|고\s*있는|온|오는)|보낸|(?:수집|전송|전달|수신)\s*(?:되는|하는|되고\s*있는|하고\s*있는|중인|된))\s*(?:esxi?\s*)?(?:호스트|서버|장비)(?:들)?\s*(?:은|는|이|가|의)?\s*"
+                     r"(?:(?:총|모두|전부|다\s*해서)\s*)?(?:몇\s*(?:대|개|곳)(?:\s*(?:야|이야|예요|이에요|인가요?|인지|나\s*(?:돼|되나요?)|있어요?|있나요?))?|수|개수|대수|숫자|목록|리스트|어디(?:야|인가요?|예요)?|뭐야|누구야)?\s*(?:은|는|이|가|를|을)?"
+                     r"\s*(?:(?:알려|보여|세어|말해)\s*(?:줘요?|주세요|줄래요?))?\s*[?.!~]*\s*", re.I)
 # "오류가 가장 많은 호스트" is about errors, not volume: sent to the busiest-sender table it
 # read as "esx09 has the most errors" (QA 2026-10-17). Such a sentence stays a log query.
 ERROR_WORD = re.compile(r"오류|에러|error|장애|실패|fail", re.I)
@@ -2421,6 +2426,8 @@ class LogsService:
         if (not name and not lead and COLLECTION.search(request or "")
                 and not (BUSIEST.search(request or "") and ERROR_WORD.search(request or ""))):
             return await self._collection(request, start, end, how)
+        if not name and not lead and SENDERS.fullmatch(request or ""):
+            return await self._collection(request, start, end, how, senders=True)
         side_by_side = leftout.together(request) if not supervisor_first else []
         if side_by_side and name and not any(same_host(name, h) for h in side_by_side):
             side_by_side = []
@@ -3544,7 +3551,7 @@ class LogsService:
                 return True
         return False
 
-    async def _collection(self, request: str, start: int, end: int, how: str) -> Dict[str, Any]:
+    async def _collection(self, request: str, start: int, end: int, how: str, senders: bool = False) -> Dict[str, Any]:
         """Which hosts sent lines in the window: Operations' ESXi hosts and the
         product appliances in the env file, each counted on its own (one
         count-only search per host, exact names only -- a prefix would give
@@ -3561,7 +3568,7 @@ class LogsService:
                  if (r.get("resourceKey") or {}).get("resourceKindKey", "HostSystem") == "HostSystem"]
         products = {h.strip().lower() for h in cfg.product_hosts.values() if h and h.strip()}
         names += sorted(products)
-        names = list(dict.fromkeys(n.strip().lower() for n in names if n and n.strip()))
+        names = [n for n in dict.fromkeys(n.strip().lower() for n in names if n and n.strip()) if not _left_out(n)]
         cut = len(names) > MAX_COLLECTION_HOSTS
         rows: List[Dict[str, Any]] = []
         for h in names[:MAX_COLLECTION_HOSTS]:
@@ -3583,6 +3590,15 @@ class LogsService:
         head = (("보낸 줄 수 순(busiest first). " if busiest else "") + f"로그 수집 확인(Collection) {kst(start, True)} ~ {kst(end, True)} KST ({how}): 대상 {len(rows)}개"
                 f"(Operations ESXi 호스트 + env 의 제품 주소{', 처음 ' + str(MAX_COLLECTION_HOSTS) + '개만' if cut else ''}), "
                 f"0줄 {len(silent)}개{': ' + ', '.join(short_host(x) for x in silent[:8]) if silent else ''}.")
+        if senders:
+            sent = [r["호스트(Host)"] for r in rows if isinstance(r["줄 수(Lines)"], int) and r["줄 수(Lines)"]]
+            unsure = sum(1 for r in rows if not isinstance(r["줄 수(Lines)"], int))
+            own = sum(1 for h in sent if h in products)
+            rows.sort(key=lambda r: (not (isinstance(r["줄 수(Lines)"], int) and r["줄 수(Lines)"]), r["호스트(Host)"]))
+            head = (f"로그가 들어온 호스트 {len(sent)}대 (ESXi 호스트 {len(sent) - own}대, 제품 장비 {own}대)" + (f", 세지 못한 {unsure}대는 모름" if unsure else "")
+                    + ". 아래 대상 밖의 장비가 보낸 로그는 세지 않음. " + head)
+        if leftout.EXCLUDED.get():
+            head = f"{', '.join(leftout.EXCLUDED.get())} 은(는) 빼고 셈(left out). " + head
         if not names:
             head = "VCF Operations 에 HostSystem 객체 0개, env 에 제품 주소도 없음 -- 수집을 확인할 대상이 없음."
         if drops:

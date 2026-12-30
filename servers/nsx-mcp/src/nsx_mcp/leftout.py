@@ -268,7 +268,7 @@ NEXT_HOP_REPLY = ("이 서버는 라우팅·포워딩 테이블을 읽지 않아
 # A NIC in words: "VM 안 붙은 세그먼트", "VM 없는 세그먼트".
 _NO_VM = (r"(?<![a-z])(?:vms?|가상\s*머신)(?![a-z])\s*(?:이|가|은|는)?\s*(?:하나도\s*|한\s*대도\s*)?"
           r"(?:안\s*(?:붙은|붙어\s*있는|연결된|물린)|(?:붙지|연결되지|붙어\s*있지)\s*않은|없는)")
-_UNUSED = (r"(?:안\s*(?:쓰는|쓰이는|쓰고\s*있는|사용하는|사용되는|사용\s*중인)|(?:쓰지|쓰이지|사용하지|사용되지|사용\s*중이지|쓰고\s*있지)\s*않(?:은|는)"
+_UNUSED = (r"(?:안\s*(?:쓰는|쓰이는|쓰고\s*있는|사용하는|사용되는|사용\s*중인)|사용\s*안\s*(?:하는|되는|된)|(?:쓰지|쓰이지|사용하지|사용되지|사용\s*중이지|쓰고\s*있지)\s*않(?:은|는)"
            r"|(?<![가-힣])미사용(?:\s*중인|인)?|(?<![a-z])unused)")
 _STATE = r"(?:(?<![A-Za-z0-9_.-])down|다운|비정상|(?<!비)정상)\s*(?:상태)?\s*(?:인|된|의|적인)?"
 _DHCP = (r"(?<![A-Za-z0-9_.-])dhcp\s*(?:서버)?\s*(?:가|이|를|을)?\s*(?:(?:설정|구성|활성화|사용|적용|연결)\s*(?:이|가)?\s*)?"
@@ -298,6 +298,12 @@ def not_applied(route: str, request: str) -> str:
         # "172.30.0.2 가 들어 있는 그룹" was the first 15 of 464 (159, 12-29).
         return f" 그 IP({', '.join(said)})로는 거르지 못했습니다(그룹에 실제로 속한 IP 는 이 표에 없어 아래는 전체입니다)."
     return ""
+
+
+def condition_word(route: str, request: str, name: str) -> bool:
+    """Whether the `name` of the call is the word of a condition this table cannot apply ("DHCP"), and no object's name."""
+    m = re.search(r"'(.+?)' 조건은", not_applied(route, request))
+    return bool(m and re.fullmatch(r"[A-Za-z가-힣]+", name) and name.lower() in re.split(r"[^a-z가-힣]+", m[1].lower()))
 
 
 def no_gateway_only(request: str) -> bool:

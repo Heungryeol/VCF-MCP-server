@@ -19,6 +19,8 @@ _EDGE_DOWN = re.compile(rf"{_FIRST}(?:엣지|에지|edge)\s*(?:노드|nodes?)?\s
                         rf"(?:거|것|게|곳|애|노드)?\s*(?:이|가)?\s*{_HAVE}{_TELL}", _I)
 _TEP = re.compile(rf"{_FIRST}tep\s*(?:간|끼리|사이)?\s*(?:의\s*)?(?:연결|통신|터널)\s*(?:에|이|은|는|상태(?:에|가|는)?)?\s*"
                   rf"(?:(?:문제|이상|장애)\s*(?:가|는|이|은)?\s*(?:{_HAVE}|없(?:어|나|는지)요?)|(?:끊긴|안\s*되는|다운된)\s*(?:거|것|게|곳|데)\s*{_HAVE}|상태|괜찮(?:아|나|은지)요?|정상(?:이야|인가|인지)?요?){_TELL}", _I)
+# "정상인 노드만": the transport nodes, whose table says that this condition is not applied. Without the kind it matched nothing.
+_FINE_NODES = re.compile(rf"{_FIRST}(?P<state>비정상|정상)\s*(?:인|적인)?\s*(?:(?P<edge>엣지|에지|edges?)|노드|nodes?)\s*(?:들)?\s*(?:만|은|을|를|이|가)?\s*(?:목록|리스트)?\s*(?:{_HAVE}|몇\s*[개대](?:야|\s*{_HAVE})?)?{_TELL}", _I)
 _PRODUCT = re.compile(r"\s*nsx\s*[?？.!~]*\s*", _I)
 
 
@@ -34,6 +36,10 @@ def known_as(request: str) -> Optional[Known]:
         return None
     if _PRODUCT.fullmatch(text):
         return Known("NSX 상태")
+    m = _FINE_NODES.fullmatch(text)
+    if m:
+        return (Known(f"{m['state']}인 엣지 노드 보여줘") if m["edge"] else
+                Known(f"{m['state']}인 트랜스포트 노드 보여줘", "노드는 NSX 의 트랜스포트 노드(호스트·엣지)로 읽었습니다. "))
     if _EDGE_DOWN.fullmatch(text):
         return Known("다운된 엣지 노드 있어?")
     if _TEP.fullmatch(text) and not tunnel_status_lookup(text):      # "TEP 터널 상태" has its answer
@@ -109,6 +115,64 @@ def alarms_of(request: str) -> str:
     if _CLOSED_TOO.search(request):
         return f"'{said}' 기간으로는 거르지 않았습니다 — last_reported 는 마지막으로 보고된 때이고, 발생한 때는 이 표에 없습니다. "
     return f"지금 열린 알람만 읽습니다 — '{said}' 기간으로는 거르지 않았고, 그사이 해결된 알람은 이 표에 없습니다(last_reported 는 마지막으로 보고된 때). "
+
+
+def closed_too(request: str) -> bool:
+    return bool(_CLOSED_TOO.search(request or ""))
+
+
+# ---- "IDS 이벤트 있어?", "vDefend 알람" --------------------------------------------------------------------------------
+# The table of every NSX alarm answered these as "해당합니다". The alarms of those features are here; what IDS detected is not read.
+class Security(NamedTuple):
+    label: str
+    word: "re.Pattern[str]"                                # what the sentence, or `name`, calls it by
+    features: "re.Pattern[str]"                            # feature_name of the alarms, as NSX's alarm catalogue has them
+    not_read: str = ""                                     # what the sentence asks for beside the alarms, which this server does not read
+
+
+_IDS = r"(?:ids\s*/\s*ips|idps|ids|침입\s*(?:탐지|방지|차단)?|intrusions?(?:\s*detections?)?)"
+_IDS_FEATURE = r"intrusion|(?<![a-z])(?:ids|ips)(?![a-z])|idps"
+_SECURITY = (
+    Security("vDefend(IDS/IPS·방화벽·멀웨어 방지)", re.compile(r"(?<![\w.-])vdefend(?![a-z0-9_-])|브이\s*디펜드|v\s*디펜드", _I),
+             re.compile(_IDS_FEATURE + r"|firewall|malware|service_insertion", _I)),
+    Security("IDS/IPS", re.compile(rf"(?<![\w.-]){_IDS}(?![a-z0-9_-])", _I), re.compile(_IDS_FEATURE, _I)),
+    Security("멀웨어 방지", re.compile(r"멀웨어|악성\s*코드|(?<![\w.-])malware(?![a-z0-9_-])", _I), re.compile(r"malware", _I)),
+)
+_ALARM_SAID = re.compile(r"알람|알림|경보|alarms?|alerts?", _I)
+_EVENT_SAID = re.compile(r"이벤트|탐지|침입|공격|시도|건수|몇\s*건|(?<![a-z])(?:events?|intrusions?|detected)(?![a-z])", _I)
+_EVENTS = "탐지된 침입·위협 이벤트는 이 도구가 읽지 않아 있었는지 답할 수 없습니다."
+_STATE = "IDS/IPS·멀웨어 방지가 켜져 있는지, 정상인지는 이 도구가 읽지 않아 답할 수 없습니다."
+
+
+_NOT_ONLY = re.compile(r"말고|빼고|뺀|제외|아닌|아니면|포함|다른|나머지|그\s*밖|없으면|없을|(?<![가-힣])이?외(?=\s|에|의|$)|(?:전체|모든|전부)\s*(?:nsx\s*)?(?:열린\s*)?(?:알람|알림|경보)|끄고|(?<![a-z])(?:except|excluding|without|not|other|including)(?![a-z])", _I)
+_JOINED = re.compile(r"(?:(?<=알람)|(?<=알림)|(?<=경보)|(?<=이벤트)|(?<=[a-z])|(?<=탐지)|(?<=멀웨어)|(?<=\s))\s*(?:이랑|랑|와|과|하고|이나|나|및|또는|그리고|[,·+&]|(?<![a-z])(?:and|or)(?![a-z]))(?=\s|$)", _I)
+_BESIDE = re.compile(r"알람|알림|경보|이벤트|(?<![a-z])(?:alarms?|alerts?|events?|nsx|show|list|me|the|and|or)(?![a-z])|탐지(?:된)?|(?:보여|알려)\s*(?:줘|주세요|줄래)요?|있(?:어|나|었어|었나|는지)요?|몇\s*건(?:이야)?|둘\s*다|모두|같이|함께|목록|좀"
+                     r"|(?<![가-힣])(?:은|는|이|가|을|를|의|도|만|들)(?![가-힣])", _I)
+
+
+def security_alarms(request: str) -> Optional[Security]:
+    """The security feature whose alarms the sentence asks for, None where it names none or turns it down. Two of them are vDefend's."""
+    text = request or ""
+    found = [s for s in _SECURITY if s.word.search(text)]
+    if not found or _NOT_ONLY.search(text):
+        return None
+    if _JOINED.search(text) or len(_ALARM_SAID.findall(text)) > 1:
+        # "IDS 알람이랑 인증서 알람": another topic beside it, and the table of that feature alone would leave it out.
+        rest = _JOINED.sub(" ", text)
+        for s in _SECURITY:
+            rest = s.word.sub(" ", rest)
+        if re.search(r"[A-Za-z0-9가-힣]", _BESIDE.sub(" ", rest)):
+            return None
+    return (found[0] if len(found) == 1 else _SECURITY[0])._replace(
+        not_read="" if _ALARM_SAID.search(text) else _EVENTS if _EVENT_SAID.search(text) else _STATE)
+
+
+def no_security_alarm(of: Security, others: int, closed: bool) -> str:
+    said = "NSX 알람(해결된 것 포함)" if closed else "지금 열린 NSX 알람"
+    line = f"{said} {others}건 중 {of.label} 기능의 것은 0건입니다."
+    if of.not_read:
+        return f"{of.not_read} {line} NSX Manager 의 보안 화면에서 확인하세요."
+    return f"{line} 탐지된 침입·위협 이벤트는 알람과 다른 것으로, 이 도구가 읽지 않습니다."
 
 
 # ---- "esx08 nsx 상태" --------------------------------------------------------------------------------------------

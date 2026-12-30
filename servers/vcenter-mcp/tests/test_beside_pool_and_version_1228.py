@@ -7,6 +7,7 @@ import unittest
 from unittest import mock
 
 import demo_dryrun as D
+from labdays import FULL
 from test_applied_1195 import NOT, page
 from test_older_rules_1226 import names
 from test_period_scope_1195 import ask, head
@@ -70,7 +71,7 @@ class TestAPoolLeftOut(unittest.TestCase):
 
     def test_not_applied_is_not_said_of_rows_that_are(self):
         # Beside a period the line says that it was not applied: over every pool's then, and it stood over prod's alone.
-        for q in ("올해 만든 VM 중 dev 리소스 풀에 없는 것", "dev 리소스 풀에 없는 올해 만든 VM", "dev 리소스 풀을 제외한 올해 만든 VM"):
+        for q in (f"{FULL} 만든 VM 중 dev 리소스 풀에 없는 것", f"dev 리소스 풀에 없는 {FULL} 만든 VM", f"dev 리소스 풀을 제외한 {FULL} 만든 VM"):
             out = ask(q)
             noted = re.search(rf"'[^']*풀[^']*' 은\(는\)[^.]*{NOT}", head(out)) is not None
             self.assertEqual(bool(set(names(out)) & of(pools={"dev"})), noted, (q, head(out)))
@@ -166,7 +167,7 @@ class TestBesideAVersion(unittest.TestCase):
 
 class TestAPeriodAndAVersion(unittest.TestCase):
     def test_the_version_beside_a_size(self):
-        for q, want in (("올해 만든 VM 메모리 16GB 이상 vmx-15", dict(hw="vmx-15", memory=16)), ("올해 만든 VM 중 vmx-15 이고 메모리 16GB 이상인 것", dict(hw="vmx-15", memory=16)), ("esx08 의 올해 만든 vmx-15 VM 중 메모리 16GB 이상인 것", dict(hw="vmx-15", host="esx08", memory=16))):
+        for q, want in ((f"{FULL} 만든 VM 메모리 16GB 이상 vmx-15", dict(hw="vmx-15", memory=16)), (f"{FULL} 만든 VM 중 vmx-15 이고 메모리 16GB 이상인 것", dict(hw="vmx-15", memory=16)), (f"esx08 의 {FULL} 만든 vmx-15 VM 중 메모리 16GB 이상인 것", dict(hw="vmx-15", host="esx08", memory=16))):
             for then in ((), ("꺼진 것만",), ("메모리 큰 순으로",)):
                 out = ask(q, *then)
                 self.assertLessEqual(set(names(out)), of(**want, **({"off": True} if then == ("꺼진 것만",) else {})), (q, then))
@@ -176,11 +177,11 @@ class TestAPeriodAndAVersion(unittest.TestCase):
         self.assertEqual(set(names(ask("최근 7일 만든 VM 메모리 4GB 이상 vmx-15"))), of(hw="vmx-15", days=7))
 
     def test_a_word_beside_the_version_is_still_said(self):
-        for q in ("esx08 에서 올해 만든 web vmx-15 VM", "esx08 에서 올해 만든 vmx-15 VM"):          # and the version with no size beside it, as it was
+        for q in (f"esx08 에서 {FULL} 만든 web vmx-15 VM", f"esx08 에서 {FULL} 만든 vmx-15 VM"):          # and the version with no size beside it, as it was
             self.assertIn(NOT, head(ask(q)), q)
 
     def test_a_template_of_another_version(self):
-        out = with_templates("올해 만든 VM 메모리 4GB 이상 vmx-11")
+        out = with_templates(f"{FULL} 만든 VM 메모리 4GB 이상 vmx-11")
         self.assertNotIn("templates", out, head(out))
 
 

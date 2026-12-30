@@ -285,6 +285,7 @@ GUARDED = (
     "vcenter_mcp.ip_owner.asked",               # whose address, or its uptime: vCenter's vmks and guests (admin, 12-24)
     "vcenter_mcp.kb.alert_symptom",             # an alarm name told as a symptom is the documents' (#393)
     "product_mcp.topology.KIND_WORD",           # the kinds Operations writes before a name in its not-GREEN list (#1144)
+    "product_mcp.asked_shapes.names_no_vm",     # "이 VM CPU 사용률은?" with no name: the VM just shown is the gateway's to give (158, 12-29)
     "product_mcp.netdrop.asks",                 # a VM's packet drops are Operations' counters (#418)
     "vcenter_mcp.pnic_health.drop_window",      # a host NIC's drops: the last hour is vCenter's table, longer Operations' (G-62)
     "vcenter_mcp.pnic_health.asked_minutes",    # ... the length vCenter read, to compare with Operations' (R786-2)
@@ -462,8 +463,8 @@ def logs_reads_period(request: str) -> bool:
         from logs_mcp.timewin import parse_window
         how = str(parse_window(request or "")[2])
         # Its default may go on with what it could not read ("(default); '작년' 은(는) 읽지 못함"), and a whole month is a period of the
-        # lines only: "12월 패치 후 로그 번들 수집 방법" is the documents', as it was before Logs read a month (QA 12-29).
-        return "(default)" not in how and not re.search(r"\d{4}년 \d{1,2}월 (?:한 달|1일부터 지금까지)", how)
+        # lines only: "12월 패치 후 로그 번들 수집 방법" is the documents', as it was before Logs read a month (QA 12-29), and so is a holiday's.
+        return "(default)" not in how and not re.search(r"\d{4}년 \d{1,2}월 (?:한 달|1일부터 지금까지)|[^\s\d(]\((?:\d{4}년 )?\d{1,2}월 \d{1,2}일\)", how)
     return _guarded("logs_mcp.timewin.parse_window", load, True,
                     "logs_mcp.timewin.parse_window unavailable; logs_query's document questions stay with Logs (main)")
 
@@ -673,6 +674,15 @@ def ops_asks_packet_drop(request: str) -> bool:
         return bool(asks(request))
     return _guarded("product_mcp.netdrop.asks", load, False,
                     "product_mcp.netdrop.asks unavailable; packet-drop sentences stay put")
+
+
+def ops_points_at_a_vm(request: str, name: str = "") -> bool:
+    """Would Operations ask back which VM "이 VM" is (asked_shapes.names_no_vm)? False without product_mcp: it is asked as it came."""
+    def load():
+        from product_mcp.asked_shapes import names_no_vm
+        return bool(names_no_vm(request, name))
+    return _guarded("product_mcp.asked_shapes.names_no_vm", load, False,
+                    "product_mcp.asked_shapes.names_no_vm unavailable; a VM pointed at is asked back")
 
 
 def vcenter_pnic_drop_window(request: str) -> str:

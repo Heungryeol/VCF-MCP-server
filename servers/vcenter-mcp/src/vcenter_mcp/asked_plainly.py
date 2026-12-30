@@ -11,6 +11,8 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
+from . import vm_counts
+
 Row = Dict[str, Any]
 
 _TELL = r"(?:\s*(?:좀\s*)?(?:(?:알려|보여|찾아|뽑아)\s*(?:줘요?|주세요|줄래요?)|(?:확인|조회|정리)\s*(?:해\s*(?:줘요?|주세요))?))?\s*[?.!~]*"
@@ -357,12 +359,13 @@ def not_read(request: Any, name: Any = "") -> str:
 
 # ---- the second sweep of 12-29 ------------------------------------------------------------------------
 _THAT = r"(?:그럼\s*|그러면\s*|지금\s*|현재\s*|혹시\s*)?"
-_SPELLED = re.compile(r"(?<![\w.-])데이타\s*(스토어|저장소|센터)(?![A-Za-z0-9_.-])")
+_SPELLED = re.compile(r"(?<![\w.-])(?:데이타\s*(스토어|저장소|센터)|데이[터타]\s+(스토어))(?![A-Za-z0-9_.-])")
 
 
 def spelled(request: Any) -> Any:
-    """"데이타스토어 용량" as it is written in every rule: the search had "용량" alone left of it, and gave the deployment sizes of a vCenter."""
-    return _SPELLED.sub(r"데이터\1", request) if isinstance(request, str) else request
+    """"데이타스토어 용량" as it is written in every rule: the search had "용량" alone left of it, and gave the deployment sizes of a vCenter.
+    "데이터 스토어" too: half of the rules here know the word written as one, and "데이터 스토어 목록" was asked back what list it is."""
+    return _SPELLED.sub(lambda m: f"데이터{m.group(1) or m.group(2)}", request) if isinstance(request, str) else request
 
 
 # "꺼진 VM 이랑 스냅샷 있는 VM": two lists. Read as one condition on top of the other it was "0개가 해당합니다", with one of each there.
@@ -483,10 +486,10 @@ NO_BACKUP = "vCenter 파일 기반 백업의 기록이 0건입니다(백업 작�
 # The whole sentence, as above: "로컬 데이터스토어와 vSAN 데이터스토어 용량", "로컬 포함 전체" were cut to the local ones because the word was in them.
 _AND = r"(?:,|와|과|랑|이랑|하고|및)"
 _LOCAL = re.compile(rf"(?:(?P<hosts>{_ESX}(?:\s*{_AND}?\s*{_ESX})*)\s*(?:호스트)?\s*(?:의|에서만|에만|에서|에)?\s*(?:(?:쓰는|사용하는|있는|연결된|붙은)\s*)?(?:전용\s*)?)?"
-                    r"(?:로컬|(?<![a-z])local)\s*(?:데이터\s*스토어|datastores?|스토리지|디스크)(?:\s*들)?\s*(?:(?:은|는|을|를|만|의)(?![가-힣]))?\s*(?P<out>빼고|제외(?:하고|한)|말고(?!\s*도)|(?:(?:이|가)\s*)?아닌(?=\s*(?:것|거)))?", re.I)
+                    r"(?:로컬|(?<![a-z])local)\s*(?P<none>(?:이\s*)?아닌\s*)?(?:데이터\s*스토어|datastores?|스토리지|디스크)(?:\s*들)?\s*(?:(?:은|는|을|를|만|의)(?![가-힣]))?\s*(?P<out>빼고|제외(?:하고|한)|말고(?!\s*도)|(?:(?:이|가)\s*)?아닌(?=\s*(?:것|거)))?", re.I)
 # What may stand behind it: the columns, an order, a bound, how many, and the words that ask for a list.
 _OF_LIST = re.compile(r"\s*(?:(?:전체\s*)?(?:용량|크기)|사용(?:률|량)|사용\s*(?:공간|용량)|(?:여유|남은)\s*(?:공간|용량)?|공간|이름|합계|총합|총량"
-                      r"|(?:가장|제일)?\s*(?:큰|작은|많은|적은|높은|낮은)(?:\s*(?:순서|순)(?:으로|대로)?)?|순(?:으로)?|(?:상위|하위|top)|\d+(?:\.\d+)?\s*(?:개|gb|tb|%|퍼센트)|이상(?:인)?|이하(?:인)?|초과(?:인)?|미만(?:인)?|중(?:에서?)?"
+                      r"|(?:가장|제일)?\s*(?:큰|작은|많은|적은|높은|낮은)(?:\s*(?:순서|순)(?:으로|대로)?)?|순(?:으로)?|(?:상위|하위|top)|\d+(?:\.\d+)?\s*(?:개|gb|tb|%|퍼센트)|이상(?:인)?|이하(?:인)?|초과(?:인)?|미만(?:인)?|넘는|안\s*되는|중(?:에서?)?"
                       r"|목록|리스트|현황|상태|몇\s*개(?:야|예요|인가요)?|있(?:어요?|나요?|는지)|얼마(?:야|예요|나)?|뭐가|좀|(?:보여|알려|찾아|정리해?)\s*(?:줘요?|주세요|줄래요?)|(?:확인|조회|정리)\s*해\s*(?:줘요?|주세요)|tb\s*로"
                       r"|(?:은|는|이|가|을|를|만|의|인)(?=\s|[?.!~]|$)|(?:것|거)(?:만)?(?=\s|[?.!~]|$)|[?.!~])", re.I)
 
@@ -496,11 +499,13 @@ class Local(NamedTuple):
     hosts: Tuple[str, ...] = ()                            # of these hosts alone
 
 
-def local_asked(request: Any) -> Optional[Local]:
-    """Whether a list of datastores is to be cut by which are one host's own, None for a sentence with any other word in it."""
-    text = _line(request)
+def _hosts_of(m: Optional["re.Match[str]"]) -> Tuple[str, ...]:
+    return tuple(dict.fromkeys(h.lower() for h in re.findall(_ESX, m.group("hosts") or "", re.I))) if m else ()
+
+
+def _local_of(text: str) -> Optional[Local]:
     m = _LOCAL.match(text)
-    if not m:
+    if not m or m.group("none") and m.group("out"):
         return None
     at = m.end()
     while at < len(text):
@@ -508,7 +513,189 @@ def local_asked(request: Any) -> Optional[Local]:
         if not word:
             return None
         at = word.end()
-    return Local(bool(m.group("out")), tuple(dict.fromkeys(h.lower() for h in re.findall(_ESX, m.group("hosts") or "", re.I))))
+    return Local(bool(m.group("out") or m.group("none")), _hosts_of(m))
+
+
+def local_asked(request: Any) -> Optional[Local]:
+    """Whether a list of datastores is to be cut by which are one host's own, None for a sentence with any other word in it."""
+    local, bounds = _local_and_bound(request)
+    return local if bounds else _local_in_order(request)[0] or _local_of(_line(request))
+
+
+# "로컬 데이터스토어 중 여유 100GB 이하": a bound in % was read and one in GB was not, and every local one "해당합니다".
+_BOUND_OF = r"(?:(?P<free>(?:여유|남은|빈|가용)\s*(?:공간|용량)?)|(?P<used>사용\s*(?:량|공간|용량|중인\s*(?:공간|용량)))|(?P<size>(?:(?:전체|총)\s*)?(?:용량|크기)))"
+_ROOM_BOUND = re.compile(rf"{_BOUND_OF}\s*(?:이|가|은|는)?\s*(?P<n>\d[\d,]*(?:\.\d+)?)\s*(?P<unit>gi?b|ti?b|기가|테라|g|t)(?:\s*바이트)?\s*(?P<op>이상|이하|초과|미만|넘는|넘게|안\s*되는|보다\s*(?:적은|작은|많은|큰))(?:인|\s*남은)?", re.I)
+_AND_BOUND = re.compile(rf"\s*(?:,|이고|이며|이면서|고|그리고)?\s*{_ROOM_BOUND.pattern.replace(_BOUND_OF, _BOUND_OF + '?')}", re.I)      # "500GB 이상 2TB 이하": of the same
+_TURNED_AGAIN = re.compile(r"\s*(?:것|거)?\s*(?:들)?\s*(?:은|는|을|를|이|가)?\s*(?:빼고|뺀|제외|말고|아닌|않)")
+_BOUND_OP = {"이상": ">=", "이하": "<=", "초과": ">", "넘는": ">", "넘게": ">", "미만": "<", "안되는": "<", "보다적은": "<", "보다작은": "<", "보다많은": ">", "보다큰": ">", "보다낮은": "<", "보다높은": ">"}
+_STORE_WORD = re.compile(r"(?:(?:전체|모든)\s*)*(?:데이터\s*스토어|datastores?)(?:\s*들)?", re.I)
+
+
+class RoomBound(NamedTuple):
+    of: str                                                # "free", "used", "size"
+    op: str
+    gib: float
+
+
+_SHARE_BOUND = re.compile(r"(?:(?P<used>사용\s*(?:률|율|량))|(?P<free>(?:여유|남은)\s*(?:율|비율|공간|용량)?))\s*(?:이|가|은|는)?\s*(?P<n>\d{1,3}(?:\.\d+)?)\s*(?:%|％|퍼센트|프로)\s*(?P<op>이상|이하|초과|미만|넘는|안\s*되는|보다\s*(?:적은|작은|낮은|많은|큰|높은))(?:인)?", re.I)
+_LINK = re.compile(r"\s*(?:,|이고|이며|이면서|(?<![말빼하])고|그리고)?\s*\x00\s*(?:,|이고|이며|이면서|고|그리고)?\s*")
+
+
+def mixes_share(request: Any) -> bool:
+    """A bound in % and one in GB in one sentence: tools.infer_threshold takes the one for "여유" by the word of the other, so neither is its to read."""
+    text = _line(request)
+    return bool(re.search(r"\d\s*(?:gi?b|ti?b|기가|테라|g|t)(?:\s*바이트)?\s*(?:이상|이하|초과|미만|넘|안\s*되|보다)", text, re.I) and re.search(r"\d\s*(?:%|％|퍼센트|프로)", text))
+
+
+# A bound in % alone. "여유 20% 이하" and "사용률 80% 이상" are tools.infer_threshold's; it took every other one for room: "80% 이상 찬 데이터스토어" gave the empty one.
+_ONE_SHARE = (r"(?:(?:(?P<used>사용\s*(?:률|율|량|공간|용량))|(?P<free>(?:여유|남은|빈|가용|잔여)\s*(?:율|비율|공간|용량)?))\s*(?:이|가|은|는)?\s*)?(?P<n>\d{1,3}(?:\.\d+)?)\s*(?:%|％|퍼센트|프로)\s*"
+              r"(?P<op>이상|이하|초과|미만|넘는|넘게|안\s*되는|보다\s*(?:적은|작은|낮은|많은|큰|높은))(?:인)?(?:\s*(?:(?P<filled>찬|차\s*있는|채워진|쓴|쓰는|사용한|사용된|사용\s*중인)|(?P<left>남은|비어\s*있는|빈))(?![가-힣]))?")
+_SHARE = re.compile(_ONE_SHARE, re.I)
+_AND_SHARE = re.compile(rf"\s*(?:,|이고|이며|이면서|고|그리고)?\s*{_ONE_SHARE}", re.I)
+_TURNED_STORE = re.compile(r"\s*(?:데이터\s*스토어|datastores?)(?:\s*들)?\s*(?:은|는|을|를|이|가)?(?=\s*(?:빼고|뺀|제외|말고|아닌))", re.I)
+
+
+def _whose(m: "re.Match[str]") -> str:
+    return "used_pct" if m.group("used") or m.group("filled") else "free_pct" if m.group("free") or m.group("left") else ""
+
+
+def _share_alone(text: str) -> Optional["re.Match[str]"]:
+    """The bound in % of a sentence that infer_threshold reads wrong: one that does not say of what, or says it behind, a second one, or one turned round."""
+    m = _SHARE.search(text) if _STORE_WORD.search(text) and not mixes_share(text) else None
+    if not m:
+        return None
+    turned = vm_counts.TURNED_ROUND.search(text, m.end())
+    if m.group("filled") or turned or _SHARE.search(text, m.end()):
+        return m
+    return m if not _whose(m) and not re.search(r"여유|남은|남아|빈|비어|가용|잔여|사용|free|used", text, re.I) else None
+
+
+def reads_share(request: Any) -> bool:
+    """Whether the % of the sentence is room_bounds' to read, or to say it is not read, and not infer_threshold's."""
+    text = _line(request)
+    return mixes_share(text) or _share_alone(text) is not None
+
+
+def _never(bounds: Sequence[RoomBound]) -> bool:
+    """"여유 500GB 이하 2TB 이상": two of one figure that nothing is inside of."""
+    for of in {b.of for b in bounds}:
+        low = max(((b.gib, b.op == ">") for b in bounds if b.of == of and b.op[0] == ">"), default=None)
+        high = min(((b.gib, b.op != "<") for b in bounds if b.of == of and b.op[0] == "<"), default=None)
+        if low and high and (low[0] > high[0] or low[0] == high[0] and (low[1] or not high[1])):
+            return True
+    return False
+
+
+def _rest_of(left: str) -> Tuple[bool, Optional[Local]]:
+    """(whether every word beside the bounds is known, whose datastores they are)."""
+    left = " ".join(left.split())
+    if re.search(r"\d\s*(?:gb|tb|%|퍼센트)|이상|이하|초과|미만", left, re.I):
+        return False, None
+    local = _local_of(left)
+    return local is not None or not (re.search(r"로컬|local", left, re.I) or not _STORE_WORD.search(left) or _OF_LIST.sub("", _STORE_WORD.sub(" ", left, count=1)).strip()), local
+
+
+def _of_shares(text: str, m: "re.Match[str]") -> Tuple[Optional[Local], Tuple[RoomBound, ...]]:
+    second = _AND_SHARE.match(text, m.end())
+    end = (second or m).end()
+    store = _TURNED_STORE.match(text, end)
+    turned = vm_counts.TURNED_ROUND.match(text, store.end() if store else end)
+    if turned and (second or _TURNED_AGAIN.match(text, turned.end())):
+        return None, ()
+    read, local = _rest_of(f"{text[:m.start()]} {'데이터스토어' if store and turned else ''} {text[turned.end() if turned else end:]}")
+    if not read or local and local.out and not turned and re.search(r"(?:로컬|local).*(?:빼고|제외|말고)", text[end:], re.I):
+        return None, ()                                    # "80% 이상 찬 로컬 데이터스토어 빼고": all but those, or the full ones that are not local
+    first = _whose(m) or (_whose(second) if second else "") or "used_pct"
+    bounds = []
+    for b in filter(None, (m, second)):
+        op = _BOUND_OP["".join(b.group("op").split())]
+        bounds.append(RoomBound(_whose(b) or first, {">=": "<", "<": ">=", "<=": ">", ">": "<="}[op] if turned else op, float(b.group("n"))))
+    return (None, ()) if _never(bounds) else (local, tuple(bounds))
+
+
+def share_read_as(request: Any) -> str:
+    """"데이터스토어 80% 이상" does not say of what: how it was read is said."""
+    m = _share_alone(_line(request))
+    return "%는 사용률로 읽었습니다." if m and not re.search(r"사용|여유|남은|남아|빈|비어|가용|잔여", _line(request)) and not _whose(m) and room_bounds(request) else ""
+
+
+def _local_and_bound(request: Any) -> Tuple[Optional[Local], Tuple[RoomBound, ...]]:
+    """Both read off one sentence: the bound is taken out first with the "빼고" behind it, and what is left says which datastores. Read apart, a bound that only one of
+    the two knew ("1테라 이상") listed the vSAN one as local. (None, None) where any other word, a second bound, or a "로컬" not read is left."""
+    text = _line(request)
+    m = _ROOM_BOUND.search(text)
+    if not m:
+        alone = _share_alone(text)
+        return _of_shares(text, alone) if alone else (None, ())
+    share = _SHARE_BOUND.search(text) if mixes_share(text) else None
+    if share:                                              # "사용률 50% 이하이고 여유 1TB 이상": the share is taken out, whose it is said right before it
+        around = _LINK.sub(" ", f"{text[:share.start()]} \x00 {text[share.end():]}").replace("\x00", " ")
+        if vm_counts.TURNED_ROUND.match(text, share.end()) or vm_counts.TURNED_ROUND.search(text, m.end()):
+            return None, ()                                # of which of the two, or of both
+        local, bounds = _local_and_bound(around)
+        of = "used_pct" if share.group("used") else "free_pct"
+        return (local, (*bounds, RoomBound(of, _BOUND_OP["".join(share.group("op").split())], float(share.group("n"))))) if bounds else (None, ())
+    if mixes_share(text):
+        return None, ()
+    second = _AND_BOUND.match(text, m.end())
+    end = (second or m).end()
+    turned = vm_counts.TURNED_ROUND.match(text, end)
+    if turned and (second or _TURNED_AGAIN.match(text, turned.end())):
+        return None, ()                                    # what is outside of two bounds is not one list, and "아닌 것 말고" is not one turn
+    read, local = _rest_of(f"{text[:m.start()]} {text[turned.end() if turned else end:]}")
+    if not read:
+        return None, ()
+    first, bounds = next(k for k in ("free", "used", "size") if m.group(k)), []
+    for b in filter(None, (m, second)):
+        op = _BOUND_OP["".join(b.group("op").split())]
+        size = float(b.group("n").replace(",", "")) * (1024 if b.group("unit").lower()[0] in "t테" else 1)
+        bounds.append(RoomBound(next((k for k in ("free", "used", "size") if b.group(k)), first), {">=": "<", "<": ">=", "<=": ">", ">": "<="}[op] if turned else op, size))
+    return (None, ()) if _never(bounds) else (local, tuple(bounds))
+
+
+def room_bounds(request: Any) -> Tuple[RoomBound, ...]:
+    """The bounds a list of datastores is cut by: in GB or TB, one or two, and one in % beside them."""
+    return _local_and_bound(request)[1]
+
+
+def room_bound(request: Any) -> Optional[RoomBound]:
+    """The bound of a sentence that has one alone."""
+    bounds = room_bounds(request)
+    return bounds[0] if len(bounds) == 1 else None
+
+
+def not_applied_line(request: Any) -> str:
+    """A figure in GB or TB with a bound beside it that the list was not cut by: the list alone read as what fits it. Said, with a
+    "로컬" that was not read either; "" where there is none."""
+    text = _line(request)
+    lost = bool(re.search(r"\d\s*(?:gi?b|ti?b|기가|테라|g|t)(?![a-z])", text, re.I) and re.search(r"이상|이하|초과|미만|넘|안\s*되|보다|~|사이", text)) and not room_bounds(text)
+    share = reads_share(text) and not mixes_share(text) and not room_bounds(text)
+    both = "로컬·" if re.search(r"로컬|(?<![a-z])local(?![a-z])", text, re.I) and local_asked(text) is None else ""
+    if share:
+        return f"문장의 {both}비율(%) 조건은 읽지 못했거나 함께 맞을 수 없어 적용하지 않았습니다."
+    if lost:
+        return f"문장의 {both}용량 조건은 읽지 못했거나 함께 맞을 수 없어 적용하지 않았습니다." if len(_ROOM_BOUND.findall(text)) + len(_SHARE_BOUND.findall(text)) > 1 or _AND_BOUND.search(text, getattr(_ROOM_BOUND.search(text), "end", lambda: len(text))()) else \
+            f"문장의 {both}용량 조건은 읽지 못해 적용하지 않았습니다."
+    # "esx08 에서 가장 여유 있는 로컬 데이터스토어", "로컬 빼고 가장 여유 있는 데이터스토어": every datastore came with no word of it.
+    if both and (re.search(r"가장|제일", text) or re.search(r"(?:로컬|local)\s*(?:데이터스토어\s*)?(?:를|을|은)?\s*(?:빼고|제외|말고|(?:이\s*)?아닌)", text, re.I)):
+        return f"문장의 '{'·'.join([*re.findall(_ESX, text, re.I), '로컬'])}' 은(는) 조건으로 적용하지 않았습니다."
+    return ""
+
+
+def within_room(rows: Sequence[Any], bound: RoomBound) -> Tuple[List[Any], int]:
+    """(the datastores inside the bound, how many gave no such figure)."""
+    def figure(r: Any) -> Optional[float]:
+        cap, free = (r.get("capacity"), r.get("free_space")) if isinstance(r, dict) else (None, None)
+        if not isinstance(cap, (int, float)) or not isinstance(free, (int, float)):
+            got = {"free": free, "size": cap}.get(bound.of)
+        elif bound.of.endswith("_pct"):
+            return (round(100 * free / cap, 1) if bound.of == "free_pct" else round(100 - round(100 * free / cap, 1), 1)) if cap else None      # as the table says it
+        else:
+            got = {"free": free, "size": cap, "used": cap - free}[bound.of]
+        return got / 1024 ** 3 if isinstance(got, (int, float)) else None
+    inside = {"<": lambda x: x < bound.gib, "<=": lambda x: x <= bound.gib, ">": lambda x: x > bound.gib, ">=": lambda x: x >= bound.gib}[bound.op]
+    each = [(r, figure(r)) for r in rows]
+    return [r for r, f in each if f is not None and inside(f)], sum(1 for _r, f in each if f is None)
 
 
 _FREE_TOTAL = re.compile(rf"(?:전체\s*|로컬\s*)?데이터\s*스토어\s*(?:의\s*)?(?:전체\s*)?(?:여유|남은)\s*(?:공간|용량)?\s*(?:합계|총합|총량)(?:\s*(?:을|를|은|는|이))?(?:\s*(?:tb|테라)\s*(?:로|단위로)?)?(?:\s*얼마(?:야|예요|나\s*돼)?)?{_TELL}", re.I)
@@ -530,7 +717,8 @@ def free_total(rows: Sequence[Any], request: Any) -> str:
 # sentence is matched whole and without its blanks: a "말고", a type, a line ("1TB 이상"), a period or a how-to is not this and keeps what it had.
 _ROOM_OF = (r"(?:(?P<free>(?:여유|남은|남아있는|빈|가용|잔여)(?:공간|용량)?|여유공간)|(?P<rate>사용률|사용율)|(?P<used>사용량|사용(?:공간|용량))|(?P<size>(?:전체|총)?용량|(?:전체)?크기|사이즈))(?:이|가|의)?")
 _MOST = r"(?:가장|제일)"
-_WAY = r"(?:(?P<down>큰|많은|높은)|(?P<up>작은|적은|낮은|부족한))"
+_WITH_ROOM = ("있는", "로운", "넉넉한")                       # "가장 여유 있는", "여유로운": of the room alone. "여유 없는" keeps the fullest first, as it was
+_WAY = r"(?:(?P<down>큰|많은|높은|있는|로운|넉넉한)|(?P<up>작은|적은|낮은|부족한))"
 _STORES = r"데이[터타]스토어(?:들)?"
 _ROOM_TAIL = (r"(?:상위)?(?:\d{1,3}개)?(?:만)?(?:은|는|이|가|을|를)?(?:목록|리스트)?(?:을|를)?(?:전부|모두|전체|다)?(?:뭐(?:야|예요|지|가있(?:어|나)요?)|무엇인가요|어디(?:야|예요|지|인가요)|어느거야|있어요?)?"
               r"(?:좀)?(?:(?:알려|보여|찾아|뽑아)(?:줘요?|주세요|줄래요?)|(?:확인|조회|정렬|정리)(?:해(?:줘요?|주세요))?)?[?.!~]*")
@@ -538,6 +726,7 @@ _DATASTORE_ORDER = [re.compile(p, re.I) for p in (
     rf"(?:지금|현재)?{_MOST}?(?:{_ROOM_OF})?{_MOST}?{_WAY}{_STORES}{_ROOM_TAIL}",
     rf"(?:지금|현재)?{_STORES}(?:중(?:에서?)?|의)?{_MOST}?(?:{_ROOM_OF})?{_MOST}?{_WAY}(?:거|것|게|건|곳|데|(?:순서|순)(?:으로|대로|로)?){_ROOM_TAIL}",
     r"(?:(?:what|which)(?:is|are)|(?:showme|list|show|find))?(?:the)?(?:top)?(?:\d{1,3})?(?:(?P<down>biggest|largest)|(?P<up>smallest))(?:\d{1,3})?datastores?[?.!]*",
+    r"(?:(?:what|which)(?:is|are)?|showme|list|show|find)?(?:the)?datastores?(?:with|has|have)(?:the)?(?:(?P<down>most)|(?P<up>least))(?P<free>free(?:space)?|space)[?.!]*",
 )]
 
 
@@ -555,10 +744,27 @@ def datastore_order(request: Any) -> Tuple[str, bool]:
         way = said.get("down") or said.get("up")
         if not what and way not in ("큰", "작은") and not way.isascii():
             return "", False                               # "제일 많은 데이터스토어": of what, it does not say
-        if way == "부족한" and what != "free" or what == "size" and way == "적은":
+        if way in ("부족한", *_WITH_ROOM) and what != "free" or what == "size" and way == "적은":
             return "", False                               # "용량 부족한 데이터스토어" is one short of room, not a small one: the fullest first, as it was
         return what or "size", bool(said.get("down"))
     return "", False
+
+
+def _local_in_order(request: Any) -> Tuple[Optional[Local], Tuple[str, bool]]:
+    """"가장 여유 있는 로컬 데이터스토어", "esx09 로컬 데이터스토어 중 가장 여유 있는 것": whose they are, and the order of the sentence without that."""
+    text = _line(request)
+    m = _LOCAL.match(text)
+    if m and (m.group("out") or m.group("none")):
+        return None, ("", False)
+    plain = f"데이터스토어 {text[m.end():]}" if m else re.sub(r"(?:로컬|(?<![a-z])local)\s*(?=데이터스토어|datastore)", "", text, count=1, flags=re.I)
+    order = datastore_order(plain) if plain != text else ("", False)
+    return (Local(False, _hosts_of(m)), order) if order[0] else (None, order)
+
+
+def order_asked(request: Any) -> Tuple[str, bool]:
+    """datastore_order, of the local ones too."""
+    order = datastore_order(request)
+    return order if order[0] else _local_in_order(request)[1]
 
 
 def in_datastore_order(rows: Sequence[Any], what: str, largest_first: bool) -> List[Any]:
@@ -571,3 +777,173 @@ def in_datastore_order(rows: Sequence[Any], what: str, largest_first: bool) -> L
     known = [(figure(r), r) for r in rows]
     return ([r for _, r in sorted(((f, r) for f, r in known if f is not None), key=lambda fr: fr[0], reverse=largest_first)]
             + [r for f, r in known if f is None])
+
+
+# ---- a sum over every VM, or over the hosts, and vCPUs against cores (sweep of 12-29) ----------------------
+# "VM 총 메모리" and "클러스터 총 메모리" were the plain list with no sum, "esx10 에 있는 VM 들 vCPU 합이 물리 코어 대비 몇 배" every VM. The whole sentence, as above: how much
+# is used ("총 메모리 사용량"), an order ("총 메모리 큰 VM"), a "말고" and a period keep the route they had.
+_A_PLACE = r"(?P<place>(?!(?:vms?|v?cpus?|esxi?|vcenter|vsphere|vsan|hosts?|clusters?|total)(?![A-Za-z0-9_.-]))[A-Za-z0-9][A-Za-z0-9_.-]*)"
+_AT_PLACE = rf"(?:{_A_PLACE}\s*(?:(?P<as>호스트|클러스터)(?!\s*별))?\s*(?:의|에서|에)?\s*(?:(?:있는|올라간|올라가\s*있는|떠\s*있는|돌아가는)\s*)?)?"
+_IN_ALL = r"(?:(?:vcenter|vsphere)\s*(?:의|에\s*있는|에서)?\s*)?(?:(?:전체|모든)\s*)?"
+_OF_VMS = rf"(?:(?:전원\s*(?:이\s*)?)?(?P<power>켜진|꺼진|켜져\s*있는|꺼져\s*있는)\s*)?(?P<vms>{_VM})\s*(?:의|에)?\s*(?:(?:할당|배정)(?:된|한)\s*)?"
+_OF_PLACES = r"(?P<kind>(?:esxi\s*)?호스트|클러스터)(?:\s*들)?\s*(?:의)?\s*"
+_ADDED_UP = r"합계|총합|총량|총계|합"
+_TOTAL = re.compile(rf"{_THAT}{_AT_PLACE}{_IN_ALL}(?:{_OF_VMS}|{_OF_PLACES})?(?:(?P<first>총)\s*)?(?:물리\s*)?(?:할당\s*)?(?P<what>메모리|v?cpu(?:\s*코어)?|코어)\s*(?:할당)?\s*(?P<size>용량|크기|개수|갯수|량|수)?"
+                    rf"\s*(?:의\s*)?(?P<last>{_ADDED_UP})?\s*(?:은|는|이|가|을|를)?\s*(?:얼마(?:야|예요|나\s*돼요?|인가요)?|몇\s*(?:개|gb|기가|코어)?\s*(?:야|예요|인가요|인지)?)?{_TELL}", re.I)
+_AGAINST_CORES = re.compile(
+    rf"{_THAT}{_AT_PLACE}{_IN_ALL}(?:{_OF_PLACES}(?:에\s*)?(?:있는\s*)?)?(?:{_VM}\s*(?:의\s*)?)?(?:할당(?:된|한)\s*)?"
+    rf"(?:v?cpu\s*(?:할당)?\s*(?:개수|수|량)?\s*(?:의\s*)?(?:{_ADDED_UP})?\s*(?:이|가|은|는)?\s*(?:대|:|/)?\s*(?:물리\s*(?:cpu\s*)?(?:코어|cpu)|p-?cpu|코어)\s*(?:수|개수)?\s*(?:의|에)?\s*(?:대비\s*)?(?:몇\s*배|비율|배수)"
+    r"|v?cpu\s*(?:의\s*)?(?:오버\s*커밋(?:먼트)?|over-?commit(?:ment)?)\s*(?:비율|률|율|배수|정도|ratio)?)"
+    rf"\s*(?:은|는|이|가|을|를)?\s*(?:(?:몇\s*배|얼마)(?:나\s*돼|야|예요|인가요|인지|이야|나\s*되는지)?|야|예요|인가요|인지|이야)?{_TELL}", re.I)
+
+
+class Sum(NamedTuple):
+    what: str                                              # "memory", "cpu" (vCPUs of VMs, cores of hosts), "ratio"
+    of: str                                                # "vm", "host", "cluster", "" for what the place is
+    place: str = ""
+    power: str = ""                                        # "켜진", "꺼진"
+
+
+def sum_asked(request: Any) -> Optional[Sum]:
+    """What a sentence wants added up, None for any other."""
+    text = _line(request)
+    m = _AGAINST_CORES.fullmatch(text)
+    if m:
+        kind = m.group("as") or m.group("kind") or ""
+        return Sum("ratio", "cluster" if kind == "클러스터" else "host" if kind else "", m.group("place") or "")
+    m = _TOTAL.fullmatch(text)
+    if not m or not (m.group("first") or m.group("last")):
+        return None
+    said, kind = m.group("what").lower(), m.group("as") or m.group("kind") or ""
+    what = "memory" if said == "메모리" else "cpu"
+    if said == "cpu" and m.group("size") in ("용량", "크기", "량") and not m.group("vms"):
+        return None                                        # "클러스터 총 CPU 용량" is in GHz, not in cores
+    power = (m.group("power") or "")[:1]
+    power = f"{power}진" if power else ""
+    if m.group("vms") or said == "vcpu":                   # only a VM has vCPUs
+        return Sum(what, "vm", m.group("place") or "", power) if m.group("vms") or not m.group("kind") else Sum("vcpu", "cluster" if kind == "클러스터" else "host", m.group("place") or "")
+    if not (kind or m.group("place")):
+        return None                                        # "총 메모리": of the VMs or of the hosts, it does not say
+    return Sum(what, "cluster" if kind == "클러스터" else "host" if kind else "", m.group("place") or "")
+
+
+def _amount(rows: Sequence[Row], key: str) -> str:
+    got = sum(r[key] for r in rows if isinstance(r.get(key), (int, float)))
+    return f"{got:,}개" if key == "cpu" else f"{got / 1024:,.1f}".removesuffix(".0") + " GiB "      # said right before 입니다
+
+
+def _lacking(rows: Sequence[Row], key: str, of: str) -> str:
+    n = sum(1 for r in rows if not isinstance(r.get(key), (int, float)))
+    return f" {of} {n}대는 크기를 읽지 못해 합계에 없습니다." if n else ""
+
+
+def vms_total_line(kind: str, vms: Sequence[Row], templates: int, power: str = "", where: str = "") -> str:
+    """`vms`: {"on", "off", "cpu", "memory" in MiB}, templates not among them; `templates` is how many were left out."""
+    rows = [r for r in vms if r.get("on" if power == "켜진" else "off")] if power else list(vms)
+    what = "vCPU" if kind == "cpu" else "메모리"
+    who = f"{where + ' 에 있는 ' if where else ''}{power + ' ' if power else '전체 ' if not where else ''}VM {len(rows)}대"
+    if not rows:
+        return f"{where + ' 에 ' if where else ''}{power + ' ' if power else ''}VM 이 없습니다."
+    if not any(isinstance(r.get(kind), (int, float)) for r in rows):
+        return f"{who}의 {what} 크기를 읽지 못해 합계를 낼 수 없습니다."
+    on = [r for r in rows if r.get("on")]
+    part = "" if power else f" 꺼진 VM 도 센 값이고, 켜진 VM {len(on)}대만은 {_amount(on, kind)}입니다."
+    return (f"{who}에 할당된 {what} 합계는 {_amount(rows, kind)}입니다.{part}{f' 템플릿 {templates}대는 뺐습니다.' if templates else ''}"
+            f" 실제 사용량이 아니라 할당한 크기입니다.{_lacking(rows, kind, 'VM')}")
+
+
+def hosts_total_line(kind: str, hosts: Sequence[Row], clusters: Sequence[str] = (), where: str = "") -> str:
+    """`hosts`: {"name", "cluster", "cpu" cores, "memory" in MiB, "lost"}. `clusters`: said one by one."""
+    what = "물리 CPU 코어" if kind == "cpu" else "물리 메모리"
+    if not any(isinstance(r.get(kind), (int, float)) for r in hosts):
+        return f"{where or '호스트'} 의 {what} 크기를 읽지 못해 합계를 낼 수 없습니다."
+    each = [(c, [h for h in hosts if h.get("cluster") == c]) for c in clusters]
+    who = f"{where} {'호스트' if len(hosts) == 1 and first_part(where) == first_part(str(hosts[0].get('name'))) else f'클러스터의 호스트 {len(hosts)}대'}" if where else \
+        f"{f'클러스터 {len(clusters)}개의 ' if clusters else ''}호스트 {len(hosts)}대"
+    lost = sum(1 for h in hosts if h.get("lost"))
+    split = f" ({', '.join(f'{c} {_amount(rows, kind).strip()}·호스트 {len(rows)}대' for c, rows in each[:8])}{' 등' if len(each) > 8 else ''})" if len(each) > 1 else ""
+    return (f"{who}의 {what} 합계는 {_amount(hosts, kind)}입니다{split}. 장착된 전체 크기이고, 사용량이나 VM 에 할당한 크기가 아닙니다."
+            f"{' 하이퍼스레딩은 세지 않았습니다.' if kind == 'cpu' else ''}{f' 연결이 끊긴 호스트 {lost}대도 넣은 값입니다.' if lost else ''}{_lacking(hosts, kind, '호스트')}")
+
+
+def first_part(name: str) -> str:
+    return name.lower().split(".")[0]
+
+
+def ratio_line(where: str, vms: Sequence[Row], hosts: Sequence[Row]) -> str:
+    """vCPUs given to the VMs there against the cores of its hosts; not a number where one side was not read whole."""
+    cores = [h.get("cpu") for h in hosts]
+    if not hosts or not all(isinstance(c, int) and c > 0 for c in cores):
+        return f"{where} 의 물리 코어 수를 읽지 못해 몇 배인지 계산할 수 없습니다."
+    if not vms:
+        return f"{where} 에는 VM 이 없습니다(물리 코어 {sum(cores)}개)."
+    if any(not isinstance(r.get("cpu"), int) for r in vms):
+        return f"{where} 에 있는 VM 가운데 vCPU 수를 읽지 못한 것이 있어 몇 배인지 계산할 수 없습니다."
+    on, lost = [r for r in vms if r.get("on")], sum(1 for h in hosts if h.get("lost"))
+    def times(rows: Sequence[Row]) -> Tuple[int, str]:
+        n = sum(r["cpu"] for r in rows)
+        return n, f"{n / sum(cores):.2f}".rstrip("0").rstrip(".")
+    (n, x), (n_on, x_on) = times(vms), times(on)
+    return f"{where} 에 있는 VM {len(vms)}대의 vCPU 합계 {n}개는 물리 코어 {sum(cores)}개의 {x}배입니다(켜진 VM {len(on)}대만은 {n_on}개, {x_on}배)." + (f" 연결이 끊긴 호스트 {lost}대의 코어도 넣은 값입니다." if lost else "")
+
+
+RATIO_BASIS = "템플릿과 하이퍼스레딩은 세지 않았고, 할당한 개수의 비율이지 CPU 사용률이 아닙니다."
+
+
+# "호스트별 vCPU 오버커밋", "클러스터별 총 메모리", "호스트별 VM 메모리 합계": the same sums, a row each. They were the list of hosts with no figure in it.
+_EACH = re.compile(rf"{_THAT}(?:(?:전체|모든|각)\s*)?(?:esxi\s*)?(?P<per>호스트|클러스터)\s*별(?:로|\s*의)?\s*(?P<rest>\S.*)", re.I)
+
+
+def sums_by(request: Any) -> Tuple[str, str]:
+    """("host" | "cluster", "ratio" | "vm_cpu" | "vm_memory" | "cpu" | "memory"), ("", "") for any other sentence."""
+    m = _EACH.fullmatch(_line(request))
+    asked = (sum_asked(f"{m.group('per')} {m.group('rest')}") or sum_asked(m.group("rest"))) if m else None
+    if asked is None or asked.place or asked.power or asked.what in ("memory", "cpu") and asked.of == "cluster" and m.group("per") == "호스트":
+        return "", ""
+    what = "ratio" if asked.what == "ratio" else "vm_cpu" if asked.what == "vcpu" else f"vm_{asked.what}" if asked.of == "vm" else asked.what
+    return ("host" if m.group("per") == "호스트" else "cluster"), what
+
+
+_SUMS_SAID = {"ratio": ("vCPU 합계 ÷ 물리 코어", RATIO_BASIS), "vm_cpu": ("VM 에 할당된 vCPU 합계", "꺼진 VM 도 센 값이고 템플릿은 뺐습니다. 사용량이 아니라 할당한 크기입니다."),
+              "vm_memory": ("VM 에 할당된 메모리 합계", "꺼진 VM 도 센 값이고 템플릿은 뺐습니다. 사용량이 아니라 할당한 크기입니다."),
+              "cpu": ("물리 CPU 코어", "하이퍼스레딩은 세지 않았고, 사용량이 아니라 장착된 크기입니다."), "memory": ("물리 메모리", "사용량이나 VM 에 할당한 크기가 아니라 장착된 크기입니다.")}
+
+
+def sums_table(per: str, what: str, places: Sequence[Tuple[str, Sequence[Row], Sequence[Row]]], room: int) -> Tuple[str, str]:
+    """(the first line, the table) of `places` [(name, its VMs, its hosts)], the largest first; a figure not read whole is "-", and goes last. Rows past `room` characters are
+    left off and said to be."""
+    def total(rows: Sequence[Row], key: str) -> Optional[float]:
+        got = [r.get(key) for r in rows]
+        return sum(got) if all(isinstance(g, (int, float)) for g in got) else None
+    def cell(v: Optional[float], key: str) -> str:
+        return "-" if v is None else f"{v:,.0f}" if key == "cpu" else f"{v / 1024:,.1f}".removesuffix(".0")
+    heads = {"ratio": ["VM 수", "vCPU 합계", "물리 코어", "배수", "켜진 VM 만의 배수"], "vm_cpu": ["VM 수", "vCPU 합계", "켜진 VM 만"], "vm_memory": ["VM 수", "메모리 합계(GiB)", "켜진 VM 만(GiB)"],
+             "cpu": ["물리 코어"], "memory": ["물리 메모리(GiB)"]}[what]
+    each = []
+    for name, vms, hosts in places:
+        on, key = [v for v in vms if v.get("on")], "memory" if what.endswith("memory") else "cpu"
+        given, given_on, held = total(vms, key), total(on, key), total(hosts, key)
+        if what == "ratio":
+            times = [n / held if n is not None and held else None for n in (given, given_on)]
+            each.append((times[0], [name, str(len(vms)), cell(given, key), cell(held, key), *("-" if t is None else f"{t:.2f}".rstrip("0").rstrip(".") for t in times)]))
+        elif what.startswith("vm_"):
+            each.append((given, [name, str(len(vms)), cell(given, key), cell(given_on, key)]))
+        else:
+            each.append((held, [name, *([str(len(hosts))] if per == "cluster" else []), cell(held, key)]))
+    each.sort(key=lambda e: (e[0] is None, -(e[0] or 0), e[1][0]))
+    if per == "cluster" and not (what == "ratio" or what.startswith("vm_")):
+        heads = ["호스트 수", *heads]
+    table = [f"| {'호스트' if per == 'host' else '클러스터'} | {' | '.join(heads)} |", "|" + "---|" * (len(heads) + 1)]
+    size = len(table[0]) + len(table[1])
+    for _v, row in each:
+        line = f"| {' | '.join(row)} |"
+        size += len(line) + 2
+        if size > room and len(table) > 2:
+            break
+        table.append(line)
+    shown, unread, lost = len(table) - 2, sum(1 for v, _ in each if v is None), sum(1 for _n, _v, hosts in places for h in hosts if h.get("lost"))
+    title, basis = _SUMS_SAID[what]
+    counted = f"{'호스트' if per == 'host' else '클러스터'} {len(each)}{'대' if per == 'host' else '개'}"
+    return (f"{counted}의 {title}입니다(큰 순). {basis}"
+            + (f" 길이 때문에 앞의 {shown}줄만 보였습니다." if shown < len(each) else "") + (f" '-' 는 읽지 못한 값입니다({unread}줄)." if unread else "")
+            + (f" 연결이 끊긴 호스트 {lost}대도 넣은 값입니다." if lost and not what.startswith("vm_") else "")), "\n".join(table)

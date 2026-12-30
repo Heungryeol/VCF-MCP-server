@@ -143,7 +143,7 @@ _BOUND = (("이상", ("이상", "at least")), ("이하", ("이하", "at most")),
 
 _OTHER_WAY = {"이상": "미만", "미만": "이상", "이하": "초과", "초과": "이하"}
 # "메모리 32GB 이상 빼고", "이상인 것 말고", "이상이 아닌 VM": the VMs on the other side, not on this one (QA r4 of #1186).
-_TURNED_ROUND = re.compile(r"\s*(?:이|인|가)?\s*(?:(?:것|거|건|가상\s*머신|vms?)\s*들?)?\s*(?:만)?\s*(?:은|는|을|를|이|가)?\s*"
+TURNED_ROUND = re.compile(r"\s*(?:이|인|가)?\s*(?:(?:것|거|건|가상\s*머신|vms?)\s*들?)?\s*(?:만)?\s*(?:은|는|을|를|이|가)?\s*"
                            r"(?:빼고|뺀|제외하고|제외한|제외|말고(?!\s*도)|아닌|이?외(?:에는|에|의)?(?![가-힣])|지\s*않은)(?:\s*(?:것|거|건)(?:만|들만)?)?")
 _NEGATED = re.compile(r"빼(?!곡)|뺀|말고|제외|아닌|아니|않|없|못|(?<![가-힣])안\s|(?<![a-z])(?:except|excluding|without|not|non)(?![a-z])|n['’]t(?![a-z])")
 _SET_ASIDE = re.compile(r"됐고|상관|무시|숨기|걸러|거르|버리|버려|제쳐|치우|(?<![가-힣])외(?:에|의)?(?![가-힣])|이외")
@@ -156,7 +156,7 @@ _TOGETHER = re.compile(r"\s*(?:인\s*(?:것|거))?\s*(?:과|와|이랑|랑|하�
 
 def turned_round(text: str, end: int) -> bool:
     """Whether the bound that ends at `end` is one to leave out ("… 이상 빼고")."""
-    return bool(_TURNED_ROUND.match(text or "", end))
+    return bool(TURNED_ROUND.match(text or "", end))
 
 
 class Bound(NamedTuple):
@@ -180,7 +180,7 @@ def _bounds(text: str) -> Tuple[Dict[Tuple[str, str], Bound], str]:
             if not bound or (what == "cpu") is (unit in ("기가", "gb", "gib", "g", "tb", "mb")) and unit:
                 continue                                   # "디스크 2개 이상" is no size
             end = m.end()
-            turned = _TURNED_ROUND.match(part, end)
+            turned = TURNED_ROUND.match(part, end)
             if turned:
                 bound, end = _OTHER_WAY[bound], turned.end()
             value = float(m.group("num")) * {"tb": 1024, "mb": 1 / 1024}.get(unit, 1)

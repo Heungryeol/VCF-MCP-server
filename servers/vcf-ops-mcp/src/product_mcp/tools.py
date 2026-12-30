@@ -1467,6 +1467,10 @@ class ToolService:
             # The scope's own members: matched against a list cut at 1,000, a cluster of 1,500 VMs read "전체 500개".
             objs, narrowed = dict(within["members"]), True
             placed = f" 범위(scope): {within['label']}."
+            if kind == "VirtualMachine":
+                # esx08 의 VM 이 29개였고 vCenter 는 39대였다(158 12-29): 이 수는 Operations 의 관계에 있는 것이다. / 29 VMs where vCenter had 39: the count is what Operations relates to it.
+                gone = within.get("gone") or 0
+                placed += (" VM 수는 Operations 의 관계 조회로 센 것이라" + (f"(없어진 객체 {gone}개 제외)" if gone else "") + " vCenter 와 다를 수 있습니다(count by Operations relationships).")
         else:
             if (new or old_clock) and not name:
                 records, why, cut = await scope.list_kind(self, kind)          # every page, up to 10,000
@@ -1690,7 +1694,7 @@ class ToolService:
             return None
         where = await scope.find(self, [name])
         got = await scope.members(self, where, kind) if where else {}
-        return {"label": (where or {}).get("label") or name, "said": name, "members": got.get("members") or {}}
+        return {"label": (where or {}).get("label") or name, "said": name, "members": got.get("members") or {}, "gone": got.get("gone") or 0}
 
     async def _catalog_place(self, request: str, kind: str) -> Optional[Dict[str, Any]]:
         """"esx08 VM 목록이랑 메모리 사용률" 의 esx08: 그 안의 VM 만. 읽지 못하면 거르지 않았다고 말한다. 이름이 없거나 물은 종류의 객체면 None(전의 표).
@@ -3065,6 +3069,11 @@ class ToolService:
         말없이 버리고 전체를 줄 세우지 않게.
         A bare-CPU ranking with its metric named, or as it was. A name standing first with no particle is a scope only when it
         resolves to a cluster or host, so that a VM's name is not dropped and everything ranked."""
+        counted = asked_shapes.counts_in_digits(request)
+        if counted != request:
+            # "CPU 제일 낮은 VM 세 대": 말로 쓴 개수에 이 꼴이 아니게 되어 큰 순서의 전체 표였다(159 12-29). / A count in words kept the sentence out of this shape: all, largest first.
+            read = await self._rank_canonical(counted, name)
+            return request if read == counted else read
         request = self._low_canonical(request)
         folded = re.sub(r"\s+", " ", request or "")
         if len(folded) > 200:
@@ -7752,8 +7761,8 @@ class ToolService:
                 or bool(re.search(r"암호(?!화)|비번(?!호)", low)))
 
     @_offers("password")
-    async def _password_query(self, request: str, budget):
-        """VCF 관리 계정의 비밀번호 상태별 개수와 만료가 가까운 계정."""
+    async def _password_query(self, request: str, budget, name: str = "", only: bool = False):
+        """VCF 관리 계정의 비밀번호 상태별 개수와 만료가 가까운 계정. 노드나 계정을 말했으면 그 줄만."""
         import time as _time
         op = self.index.get("getVcfPasswordAccounts")
         if op is None:
@@ -7770,6 +7779,16 @@ class ToolService:
         counts = ", ".join(f"{s} {status.count(s)}개" for s in sorted(set(status), key=lambda s: -status.count(s)))
         types = sorted({str(a.get("accountType") or "-") for a in accts})
         now = int(_time.time() * 1000)
+        asked = asked_answers.accounts_asked(request, name, accts)
+        if asked is not None and asked.unknown and any([await self._kinds_of(w) - {"HostSystem", "VirtualMachine"} for w in asked.unknown]):
+            asked = None                    # 클러스터 이름은 노드가 아니다: "없습니다" 라 하지 않는다 / a cluster is no node, and is not said to be absent
+        hidden = asked.hidden if asked is not None else ""
+        if hidden:
+            asked = None                    # 비밀번호일 수 있는 이름: 되풀이하지 않고 요약 앞에 없다고만 / it may be the password: said to be in no row, not repeated
+        if asked is None and only:
+            return None
+        if asked is not None:
+            return asked_answers.accounts(self, asked, accts, now, budget, op.op_id, whole=len(accts) < 500)
         # expiryDate 0 은 "만료 없음" 이다(SDDC Manager admin, vCenter root 등 4개).
         # 그대로 정렬했더니 1970-01-01, -20735일 로 맨 위에 올라왔다(2026-10-08).
         dated = sorted((a for a in accts if isinstance(a.get("expiryDate"), (int, float))
@@ -7802,6 +7821,7 @@ class ToolService:
         # Asked for the expired ones, the first number is read as the answer (QA P3-1 on #1087): those first.
         if re.search(r"만료\s*(?:된|됐|되었|돼)|expired", request or "", re.I) and not re.search(r"임박|expiring|soon", request or "", re.I):
             head = f"만료된 계정 {expired}개, 만료 임박 계정 {expiring}개입니다."
+        head = f"{hidden} {head}" if hidden else head
         info = [("전체 계정(Accounts)", f"VCF 비밀번호 계정 {len(accts)}개"),
                 ("상태(Status)", counts),
                 ("만료일 미설정(No expiry date)", f"총 {no_expiry}개"),
@@ -11726,6 +11746,8 @@ class ToolService:
     @staticmethod
     def _period_said(request: str, now: int) -> str:
         """끝까지 읽은 기간의 말, 없으면 "". / The words of a period that was read to its end, else ""."""
+        if timeofday.NIGHT_SAID.get():
+            return timeofday.NIGHT_SAID.get()
         asked = timeofday.without_deadline(request, now)
         said = timeofday.ago(asked, now) or timeofday.points(asked, now) or timeofday.nearest_hours(asked, now)
         week = None if said else timeofday.until(asked, now)
@@ -11793,6 +11815,13 @@ class ToolService:
             if kwargs.get("request"):
                 kwargs["request"] = timeofday.days_kept(trend.than_then(str(kwargs["request"]), str(kwargs.get("name") or "")))
             asked, off, night = str(kwargs.get("request") or ""), phrases.LEARNT_OFF.get(), ""
+            twelve = timeofday.night_twelve_said(asked)
+            if twelve and timeofday.NIGHT_SAID.get() != twelve:
+                token = timeofday.NIGHT_SAID.set(twelve)
+                try:
+                    return await said(*args, **kwargs)
+                finally:
+                    timeofday.NIGHT_SAID.reset(token)
             if not off and self._read_as_before(asked):
                 token = phrases.LEARNT_OFF.set(True)
                 try:
@@ -15789,6 +15818,13 @@ class ToolService:
             request = digits if self._parse_time_range(digits) is not None else request
         return request
 
+    @staticmethod
+    def _no_rank_kind() -> Dict[str, Any]:
+        return {"error": "no_kind",
+                "detail": "순위를 매길 대상 종류(kind)를 질문에서 찾지 못했습니다.",
+                "suggested_reply": ("순위를 매길 대상 종류와 지표를 함께 적어 다시 물어봐 주세요(예: \"CPU 사용률 상위 5개 VM\", "
+                                    "\"메모리 사용률 상위 5개 호스트\").")}
+
     async def _asked_again(self, request: str, name: str, budget: Optional[int] = None, **kw) -> Optional[Dict[str, Any]]:
         """같은 뜻의 다른 문장으로 답하고 다른 점은 첫 줄에 말하는 물음들(asked_shapes 의 둘째 묶음), 아니면 None.
         Questions answered through another sentence of the same meaning, the difference said on the first line; None for any other."""
@@ -15815,9 +15851,16 @@ class ToolService:
                 out = await ask(short.request, line=short.note)
                 # 순위의 키에 값이 없으면 전의 표. / With no value under the ranked key, the table there was.
                 return None if out.get("error") in ("no_data", "no_metric", "not_found") else out
+            if asked_shapes.topped_without_kind(request) and not self._detect_resource_kind(name):
+                return self._no_rank_kind()
             if asked_shapes.there(request):
                 line = "'거기' 가 어디인지 읽지 못해, 이 VCF Operations 의 전체 알림입니다(place not read, all alerts here). 이름을 붙이면 그 대상만 봅니다."
                 return await ask(re.sub(r"^\s*(?:거기|저기|그쪽|그곳)(?:에서?|에는|는|엔)?", "", request).strip(), line=line)
+        if not asked_answers.kind_argument(name) and self._asks_password(request.lower()):
+            # 이름 칸이 채워지면 비밀번호 표에 닿지 못해 "모르는 질문" 이었다. / With the name field filled the password table was out of reach.
+            out = await self._password_query(request, budget, name, only=True)
+            if out is not None:
+                return out
         who = asked_shapes.fine(request)
         if who and (asked_answers.kind_argument(name) or first_label(name) == first_label(who)):
             if await self._kinds_of(who) & {"VirtualMachine", "HostSystem", "ClusterComputeResource"}:
@@ -15847,6 +15890,13 @@ class ToolService:
             # The gateway's marked call (#659 G-04, admin decision 11-19): the kinds of the Operations objects of that
             # name, nothing else. Paging and chart memory stay as they are: the gateway may discard this answer.
             return await self._object_kinds(request[len(KIND_MARK):].strip() or name)
+        twelve = timeofday.night_twelve_said(request)
+        if twelve and timeofday.NIGHT_SAID.get() != twelve:
+            token = timeofday.NIGHT_SAID.set(twelve)
+            try:
+                return await self.query(request=request, name=name, query=query, select=select, limit=limit, sort=sort, top=top, budget=budget)
+            finally:
+                timeofday.NIGHT_SAID.reset(token)
         request = self._time_said(request)
         out = await self._asked_again(request, name, query=query, select=select, limit=limit, sort=sort, top=top, budget=budget)
         if out is not None:
@@ -15890,6 +15940,8 @@ class ToolService:
         # 낮은 쪽 순위 꼴의 과거형·맨 CPU("어제 CPU 낮았던 VM") -- 지표 낱말 표에 과거형을 넣으면 다른 지표를 이겼으므로(#952 r5·r6)
         # 표는 그대로 두고 이 꼴의 문장만 지금 꼴로 읽는다(_low_canonical, 관리자 12-22 #956 O-58).
         # The low shape's past forms and bare CPU read in the present form; the metric table stays (#952 r5·r6).
+        if name and asked_answers.kind_argument(name) and (self._says_low_only(request) or self._BARE_CPU_RANK.fullmatch(re.sub(r"\s+", " ", asked_shapes.counts_in_digits(request)))):
+            name = ""                       # name="VM" 은 객체 이름이 아닌데 'VM' 을 찾지 못했다고 했다 / name="VM" names no object, and was looked up as one
         request = await self._rank_canonical(request, name)
         ranked = asked_shapes.ranking(request)
         if ranked != request and "지연" not in ranked:        # latency is _asked_again's, which keeps the old table when no value is there
@@ -17179,7 +17231,7 @@ class ToolService:
                 return await self._vcf_versions_query(request, budget)
             # 비밀번호 만료 -> Fleet 비밀번호 관리(상태·만료일, 비밀번호 값은 없음).
             if self._asks_password(low):
-                out = await self._password_query(request, budget)
+                out = await self._password_query(request, budget, name)
                 if out is not None:
                     return out
             # 암호화 상태 -> 이 서버는 읽지 못함, 확인할 곳. 비밀번호 표가 이 문장들을 가로채던 자리다(#517).
@@ -17572,10 +17624,7 @@ class ToolService:
         # 내부 오류가 답이었다(#1134 F-3). ops_top_n 의 no_kind 와 같이 되묻는다. / A ranking with no kind made the search pick the
         # stats topn operation, and its internal error was the answer (#1134 F-3). Asked back as ops_top_n's no_kind does.
         if query is None and chosen.full_path.rstrip("/").endswith("/stats/topn"):
-            return {"error": "no_kind",
-                    "detail": "순위를 매길 대상 종류(kind)를 질문에서 찾지 못했습니다.",
-                    "suggested_reply": ("순위를 매길 대상 종류와 지표를 함께 적어 다시 물어봐 주세요(예: \"CPU 사용률 상위 5개 VM\", "
-                                        "\"메모리 사용률 상위 5개 호스트\").")}
+            return self._no_rank_kind()
         # 검색이 종류 없이 일반 자원 목록(getResources)을 골랐을 때도 위 종류 목록과 같은 두 가지(#1134): 다른 제품의 질문은 그 제품으로,
         # 목록에는 무엇을 나열했는지 첫 줄을. / The search picking the generic resource list without a kind gets the same two
         # things as the kind list above (#1134): another product's question names that product, and the list gets a first line.

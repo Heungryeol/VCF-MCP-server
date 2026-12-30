@@ -35,6 +35,7 @@ import test_gateway as G                                             # noqa: E40
 
 from brcm_mcp import fleet, handover, infra, ledger, notgreen, targets                           # noqa: E402
 from brcm_mcp import targets as T                                    # noqa: E402
+from vcenter_mcp import tools as vc_tools                            # noqa: E402
 
 VC_DEMO = TI.VC_DEMO
 ALL_Q = "전체 환경 클러스터 목록 보여줘"
@@ -2241,6 +2242,52 @@ class TestAShortQuestionGoesOnFromTheVmJustShown(Base):
             out = self.talk(follow, ("vcenter_query", "bvx-testvm01 VM 상태"), ("vcenter_query", "스냅샷은?"))
             self.assertIsNone(out.get("resolved_name"), follow)
 
+    def test_operations_is_asked_of_the_vm_just_shown(self):
+        # 158, 12-29: "이 VM CPU 사용률은?" right after a VM's answer was asked back.
+        first, back = ("vcenter_query", "bvx-testvm01 VM 상태"), "어느 VM 인지 이름을 붙여"
+
+        def named(follow, *chat):
+            seen = []
+            real = handover.vm_just_shown
+
+            def spy(*a):
+                seen.append(real(*a))
+                return seen[-1]
+            with mock.patch.object(handover, "vm_just_shown", spy):
+                out = self.talk(follow, *chat)
+            return seen[-1], json.dumps(out, ensure_ascii=False)
+        for q in ("이 VM CPU 사용률은?", "이 VM 메모리 사용률 추이", "어제 그 VM CPU 어때?"):
+            for follow in ("", "read"):
+                got, out = named(follow, first, ("ops_query", q))
+                self.assertEqual(got, "bvx-testvm01", (follow, q))
+                self.assertNotIn(back, out)
+                self.assertIn(vc_tools._ASSUMED_VM.format("bvx-testvm01"), out, q)      # one conversation for every user: which VM is always said
+            for follow in ("off", "on", "shadow"):
+                self.assertEqual(named(follow, first, ("ops_query", q))[0], "", (follow, q))
+        self.assertEqual(vc_tools._ASSUMED_VM, handover.ASSUMED_VM)
+        self.assertNotIn("직전에 다룬", named("", first, ("ops_query", "bvx-testvm01 CPU 사용률은?"))[1])
+        # Another vCenter's VM, the object group not read, and a ledger that rests: asked back.
+        turn = handover.Turn()
+        args = ("ops_query", "이 VM CPU 사용률은?", {})
+        turn.one_vm, turn.follow = ("", "a-vm"), {"": {"ts": time.time(), "slot": {}}}
+        self.assertEqual(handover.vm_just_shown(turn, *args), "a-vm")
+        self.assertEqual(handover.vm_just_shown(turn, "vcenter_query", *args[1:]), "")
+        with mock.patch.dict(os.environ, {"BRCM_LEDGER_FOLLOW_GROUPS": "doc,rest"}):
+            self.assertEqual(handover.vm_just_shown(turn, *args), "")
+        turn.unread = time.monotonic()
+        self.assertEqual(handover.vm_just_shown(turn, *args), "")
+        turn.unread, turn.one_vm = None, ("legacy/ks-vcs7", "a-vm")
+        self.assertEqual(handover.vm_just_shown(turn, *args), "")
+        self.assertEqual(named("", ("vcenter_query", "ks-vcs7 bvx-testvm01 VM 상태"), ("ops_query", "이 VM CPU 사용률은?"))[0], "")
+        for between in (("vcenter_query", "호스트 목록 보여줘"), ("vcenter_query", "esx99 상태"), ("ops_query", "알림 보여줘"), ("vcenter_query", "ks-vcs7 VM 목록 보여줘")):
+            got, out = named("", first, between, ("ops_query", "이 VM CPU 사용률은?"))
+            self.assertEqual(got, "", between)
+        self.assertEqual(named("", ("ops_query", "이 VM CPU 사용률은?"))[0], "")
+        for q in ("이 VM 들 CPU 사용률은?", "이 호스트 CPU 사용률은?", "bvx-testvm02 CPU 사용률은?", "이 VM 말고 CPU 사용률", "VM CPU 사용률은?"):
+            self.assertEqual(named("", first, ("ops_query", q))[0], "", q)
+        with mock.patch.dict(os.environ, {"VC_TURN_MEMORY_TTL": "-1"}):
+            self.assertEqual(named("", first, ("ops_query", "이 VM CPU 사용률은?"))[0], "")
+
     def test_this_host_and_what_came_between(self):
         # "이 호스트" is the one host just shown (vCenter's pointing.py). What another product, another vCenter or a failure said
         # since is the gateway's to tell (turn_memory.Boundary), with the follow off as well. "이 VM" goes on as it did.
@@ -2540,6 +2587,56 @@ class TestAVCenterSaidByItsVersion(Base):
             out = lab.ask("vcenter_query", q)
             self.assertEqual((asked(lab.vc9), asked(lab.vc8), asked(lab.vc7)), ([(q, "")], [], []), q)
             self.assertNotIn("의 값입니다", head(out), q)
+
+    def test_no_vcenter_of_that_version_is_said(self):
+        """"8.0 vCenter VM 보여줘" with none of 8.0 was the 9.x vCenter's VMs with no word of it (sweep of 12-29)."""
+        def seven():
+            return vcenter("vc8", [("c", 1, "green")], "7.0.3")
+        for q in ("8.0 vCenter VM 보여줘", "vCenter 8.0 VM 목록", "8.0 버전 vCenter 의 VM 알려줘", "8.0 vCenter 에 VM 몇 대 있어", "8.0 vCenter 에 있는 호스트 보여줘", "vSphere 8.0 VM 목록"):
+            infra._RELEASES.clear()
+            lab = Lab(vc8=seven())
+            out = lab.ask("vcenter_query", q)
+            self.assertTrue(head(out).startswith("8.0 vCenter 는 등록돼 있지 않습니다(등록된 vCenter: ks-vcs9-mgmt 9.1, ks-vcs7 7.0, ks-vcs8 7.0). 아래는 기본 vCenter 에서 읽은 것입니다."), (q, head(out)))
+            self.assertEqual((asked(lab.vc9), asked(lab.vc8), asked(lab.vc7)), ([(q, "")], [], []), q)
+        for q in ("8.0 호스트 목록", "9.1 vCenter VM 보여줘", "8.0 vCenter 말고 VM 보여줘", "8.0 vCenter VM 보여줘도 돼?", "VM 보여줘"):      # the hosts' own version, the one there is, and other sentences
+            self.assertNotIn("등록돼 있지 않", head(Lab(vc8=seven()).ask("vcenter_query", q)), q)
+        infra._RELEASES.clear()
+        lab = Lab(vc8=vcenter("vc8", [("c", 1, "green")], "8.0.3", broken=RuntimeError("down")))
+        self.assertIn("버전을 읽은 vCenter(ks-vcs9-mgmt 9.1, ks-vcs7 7.0) 가운데 8.0 은(는) 없고, 버전을 읽지 못한 vCenter 가 있습니다.", head(lab.ask("vcenter_query", "8.0 vCenter VM 보여줘")))
+
+    def test_a_sum_and_a_version_of_three_parts(self):
+        for q, sent in (("8.0 vCenter VM 총 메모리", "VM 총 메모리"), ("8.0.3 vCenter VM 목록", "VM 목록"), ("vCenter 8.0.3 의 호스트 메모리 합계 알려줘", "호스트 메모리 합계 알려줘")):
+            infra._RELEASES.clear()
+            lab = Lab()
+            lab.ask("vcenter_query", q)
+            self.assertEqual((asked(lab.vc9), asked(lab.vc8), asked(lab.vc7)), ([], [(sent, "")], []), q)
+        self.assertIn("레거시 vCenter 는 ks-vcs7, ks-vcs8 이니", head(Lab().ask("vcenter_query", "레거시 vCenter VM 총 메모리")))
+        out = head(Lab().ask("vcenter_query", "8.0.2 vCenter VM 목록"))
+        self.assertTrue(out.startswith("8.0.2 vCenter 는 등록돼 있지 않습니다(등록된 vCenter: ks-vcs9-mgmt 9.1.1, ks-vcs7 7.0.3, ks-vcs8 8.0.3)."), out)
+        infra._RELEASES.clear()
+        out = head(Lab(vc8=vcenter("vc8", [("c", 1, "green")], "7.0.3")).ask("vcenter_query", "8.0 vCenter VM 총 메모리"))
+        self.assertTrue(out.startswith("8.0 vCenter 는 등록돼 있지 않습니다"), out)
+        for q in ("8.0.3 vCenter 업그레이드 방법", "8.0.3 에서 9.0 으로", "8.0 vCenter VM 총 메모리 사용률", "8.0 vCenter VM 총 메모리 말고", "8.0.3.1 vCenter VM 목록"):
+            self.assertIsNone(infra.vcenter_by_version(q), q)
+
+    def test_no_version_read_at_all_says_nothing(self):
+        site = types.SimpleNamespace(host="ks-vcs9-mgmt.rainbow.lab")
+        estate = [types.SimpleNamespace(sites=[site])]
+        self.assertEqual(infra.none_of_version(infra.ByVersion("8.0", "VM 보여줘", True), estate, False), "")
+        infra._RELEASES["ks-vcs9-mgmt.rainbow.lab"] = "9.1.1.0"
+        self.assertIn("8.0 vCenter 는 등록돼 있지 않습니다", infra.none_of_version(infra.ByVersion("8.0", "VM 보여줘", True), estate, True))
+
+    def test_shown_and_not_only_listed(self):
+        for q, sent in (("8.0 vCenter VM 보여줘", "VM 보여줘"), ("vCenter 8.0 의 클러스터를 알려 주세요", "클러스터를 알려 주세요")):
+            lab = Lab()
+            lab.ask("vcenter_query", q)
+            self.assertEqual((asked(lab.vc9), asked(lab.vc8)), ([], [(sent, "")]), q)
+
+    def test_with_no_legacy_vcenter_at_all(self):
+        lab = Lab()
+        with mock.patch.object(T, "_TARGETS", []), mock.patch.object(infra, "_TARGETS", []):
+            for q, said in (("8.0 vCenter VM 보여줘", "8.0"), ("레거시 vCenter VM 목록", "레거시")):
+                self.assertTrue(head(lab.ask("vcenter_query", q)).startswith(f"{said} vCenter 는 등록돼 있지 않습니다(등록된 vCenter: ks-vcs9-mgmt 9.1)."), q)
 
     def test_the_accounts_of_an_operations_node_are_operations(self):
         for tool in ("ops_query", "vcenter_query"):

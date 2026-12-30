@@ -948,7 +948,9 @@ class Vim:
                                            if v["host"] == h["moid"]]}
                                    if "vm" in properties else {}),
                                 **({"config.sharedPassthruGpuTypes": gpu[h["moid"]]}
-                                   if h["moid"] in gpu and "config.sharedPassthruGpuTypes" in properties else {})}
+                                   if h["moid"] in gpu and "config.sharedPassthruGpuTypes" in properties else {}),
+                                **({"hardware.memorySize": 512 * 1024 ** 3, "hardware.cpuInfo": types.SimpleNamespace(numCpuPackages=2, numCpuCores=64),
+                                    "runtime.connectionState": "connected"} if "hardware.memorySize" in properties else {})}
                     for h in HOSTS}
         if kind == "Datastore":
             return {s["moid"]: {"name": s["name"], **({"summary.type": s.get("type", "")} if "summary.type" in properties else {})}

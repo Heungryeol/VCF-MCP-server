@@ -33,6 +33,16 @@ env_value() {  # env_value KEY -> value from the env file, or empty
   sed -n "s/^$1=//p" "$ENV_FILE" | tail -1 | tr -d '"'"'"
 }
 
+# A VM deployed with the product fields left blank: the gateway exits 2 at start (nothing to serve) until one is registered.
+# Read with the gateway's own exit code (update.sh), never alone: it decides what a failed start means.
+no_product() {
+  local key v
+  for key in VC_HOST NSX_HOST API_HOST OPS_HOST LOGS_HOST LOGS_OPS_HOST AVI_HOST VDEFEND_HOST NI_HOST; do
+    v=$(env_value "$key")
+    [[ -z ${v//[[:space:]]/} || $key == LOGS_HOST && ${v,,} == auto ]] || return 1
+  done
+}
+
 port() { local p; p=$(env_value MCP_PORT); echo "${p:-8080}"; }
 
 # Install the four packages from the clone into the venv, editable.

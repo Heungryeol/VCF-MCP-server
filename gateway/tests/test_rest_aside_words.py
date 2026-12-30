@@ -158,6 +158,26 @@ class TestAnOrderToChangeSomething(unittest.TestCase):
         with mock.patch.dict("os.environ", {"BRCM_READ_ONLY_LINE": "off"}):
             self.assertEqual(RO.line("VS 꺼줘"), "")
 
+    def test_the_number_or_the_name_behind_the_thing(self):
+        # "규칙 1005 삭제해줘" (159 sweep, 12-29): the list took the thing right before the verb alone, and the answer said nothing of the order.
+        for q in ("규칙 1005 삭제해줘", "DFW 규칙 1005 비활성화해줘", "규칙 ID 1005 삭제해 주세요", "규칙 #1005 지워줘", "규칙 1005번을 삭제해줘", "규칙 1005 삭제 부탁해요", "NAT 규칙 12 수정해줘", "규칙 1005 허용으로 바꿔줘", "알림 ID 12 닫아줘",
+                  "인증서 web-cert 갱신해줘", "BGP 이웃 10.0.0.1 삭제해줘", "rule 1005 삭제해줘", "delete rule 1005", "please disable firewall rule #1005", "포트 22 막아줘", "22번 포트 열어줘", "10.0.0.5 차단해줘", "IP 10.0.0.0/24 허용해줄래?", "규칙 1005, 1006 삭제해줘", "규칙 1005와 1006번 삭제해줘", "규칙 1005,1006,1007 꺼줘"):
+            self.assertEqual(RO.line(q, "", "nsx"), RO.LINE, q)
+        for q in ("규칙 1005 삭제 방법", "규칙 1005 삭제하는 방법 알려줘", "규칙 1005 보여줘", "규칙 1005 삭제해도 돼?", "규칙 1005 삭제됐어?", "규칙 1005 누가 삭제했어", "규칙 1005 삭제하면 어떻게 돼?", "규칙 1005 말고 1006 보여줘", "규칙 1005 삭제 이력",
+                  "규칙 1005 삭제하지 마", "표에서 규칙 1005 지워줘", "삭제된 VM 목록", "삭제된 규칙 1005 있어?", "포트 22 열려 있어?", "포트 22 막혔어?", "포트 22 여는 방법", "포트 22 열어줘야 돼?", "10.0.0.5 차단됐어?", "10.0.0.5 막지 마", "규칙 1005 허용이야?",
+                  "규칙 1005 보여줘, 1006 삭제해줘", "규칙 1005, 1006 보여줘", "규칙 1005, 삭제해줘", "규칙 page 바꿔줘", "규칙 name 변경해줘", "how to delete rule 1005", "rule 1005"):
+            self.assertEqual(RO.line(q, "", "nsx"), "", q)
+
+    def test_three_numbers_behind_the_thing(self):
+        for q in ("규칙 1005, 1006, 1007 삭제해줘", "규칙 1005와 1006과 1007번 삭제해줘"):
+            self.assertEqual(RO.line(q, "", "nsx"), RO.LINE, q)
+        self.assertEqual(RO.line("규칙 1005, 1006, 1007 보여줘", "", "nsx"), "")
+
+    def test_vcenter_that_has_no_answer_to_the_order(self):
+        none = {"error": "no_match", "detail": "nothing matched"}
+        self.assertEqual(Fakes(vcenter_query=none).ask("vcenter_query", "규칙 1005 삭제해줘")["headline"], RO.LINE)
+        self.assertNotIn("headline", Fakes(vcenter_query=none).ask("vcenter_query", "규칙 1005 보여줘"))
+
     def test_a_service_is_not_powered(self):
         self.assertEqual((RO.line("web-vs 꺼줘", "", "avi"), RO.line("web-vs 꺼줘"), RO.line("새 세그먼트 하나 추가해줘")), (RO.LINE,) * 3)
         self.assertIn("전원", RO.line("bvx-mcp 꺼줘"))

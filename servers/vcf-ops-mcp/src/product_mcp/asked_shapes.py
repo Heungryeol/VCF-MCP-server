@@ -349,6 +349,14 @@ def short_rank(request: str, n: int = 0) -> Optional[Rank]:
     return None
 
 
+_TOPPED_ALONE = re.compile(rf"{_FIRST}(?:cpu|메모리){_USED}\s*{_TOP_N}{_TAIL}", re.I)
+
+
+def topped_without_kind(request: str) -> bool:
+    """"CPU 탑5": 무엇의 순위인지 말하지 않았다. "CPU 사용률 TOP 5" 는 되물었는데 이 꼴은 못 찾았다고 했다(159 12-29). / A ranking of no kind, asked back as "CPU 사용률 TOP 5" is; it was not found."""
+    return bool(_whole(_TOPPED_ALONE, counts_in_digits(request or "")))
+
+
 def usage_field(metric: str, ranked: str = "CPU 사용률") -> bool:
     """metric 칸이 비었거나 순위와 같은 것을 말하는가: "CPU ready" 를 준 부름을 사용률로 답하지 않게. / Whether the metric field is empty or says the ranked usage itself."""
     word = {"C": "cpu", "메": r"메모리|memory|mem", "디": r"디스크|disk"}[re.sub(r"^.*?(?=CPU|메모리|디스크)", "", ranked)[0]]
@@ -372,6 +380,8 @@ def bare_cpu_is_usage(request: str, name: str = "") -> bool:
         return False                            # "CPU 4개 이상 VM": the count given / 구성한 개수다
     for said in sorted({w for w in (name, name.split(".")[0]) if w}, key=len, reverse=True):
         text = re.sub(re.escape(said), " ", text, flags=re.I)
+    if name:
+        text = re.sub(rf"(?<![가-힣]){_THAT}\s*(?:vm|가상\s*머신|호스트|서버)(?![a-z])", " ", text, flags=re.I)         # "그 VM CPU 어때?" + 이름: 클럭이 나갔다 / the clock was the answer
     text = re.sub(r"(%|퍼센트|[?？.!~,·/]+)(?=[가-힣a-z])", r"\1 ", re.sub(r"(?<=\d)\s+(?=%|퍼센트|프로|개|대)", "", text), flags=re.I)
     return all(_USAGE_WORDS.fullmatch(w.strip("?？.!~,")) for w in text.split() if w.strip("?？.!~,"))
 
@@ -391,6 +401,11 @@ _THERE = re.compile(rf"\s*(?:거기|저기|그쪽|그곳)(?:에서?|에는|는|�
 
 
 POINTER_NAME = re.compile(rf"\s*{_THAT}\s*(?:vm|가상\s*머신|호스트|서버)\s*", re.I)
+
+
+def names_no_vm(request: str, name: str = "") -> bool:
+    """가리키기만 하고 이름은 없는 VM 물음인가: 어느 VM 인지 게이트웨이가 알면 이름을 채운다. / Points at a VM and names none: the gateway fills the name in where it knows which."""
+    return (not (name or "").strip() or bool(POINTER_NAME.fullmatch(name))) and points_at(request) == "VM"
 
 
 def there(request: str) -> bool:

@@ -9,6 +9,7 @@ half-installed venv (review 2026-10-16). These run the real lib.sh in bash
 against a stub venv whose pip fails where the case says.
 """
 import os
+import re
 import shutil
 import subprocess
 import tarfile
@@ -790,6 +791,50 @@ FAKE_OVFTOOL = textwrap.dedent("""\
 
 
 @unittest.skipUnless(shutil.which("bash") and shutil.which("openssl") and os.path.exists(DEPLOY_OVA), "needs bash, openssl and deploy/ova")
+class TestNoProductYet(unittest.TestCase):
+    """12-30: a VM deployed with the product fields blank went back to the old version at every update -- its service has nothing to serve."""
+
+    def run_block(self, settings, healthy=False, code="2"):
+        with open(os.path.join(HERE, "update.sh"), encoding="utf-8") as fh:
+            text = fh.read()
+        block = text[text.index("# --- health ("):]
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.path.join(tmp, "env")
+            with open(env, "w") as fh:
+                fh.write(settings)
+            stubs = (f'ENV_FILE="$1" NEW=abc1234 VENV={tmp} APP_DIR={tmp}\nmkdir -p {tmp}/bin; printf "#!/bin/sh\\nexit 0\\n" > {tmp}/bin/python; chmod +x {tmp}/bin/python\n'
+                     f'wait_healthy() {{ {"true" if healthy else "false"}; }}\nsystemctl() {{ echo {code}; }}\njournalctl() {{ :; }}\nloaded_products() {{ echo p; }}\n'
+                     'restore() { echo RESTORED; }\nlog_deploy() { echo "LOGGED $1"; }\n')
+            return subprocess.run(["bash", "-c", 'set -euo pipefail\nsource "$LIB"\n' + stubs + block, "_", env], env=dict(os.environ, LIB=LIB), capture_output=True, text=True, timeout=60)
+
+    def test_it_stays_updated(self):
+        for settings in ("VC_HOST=\nNSX_HOST=\nOPS_HOST=\nLOGS_HOST=auto\n", "#VC_HOST=vc.lab\nLOGS_HOST=AUTO\n", 'VC_HOST=""\n', ""):
+            with self.subTest(settings=settings):
+                r = self.run_block(settings)
+                self.assertEqual((r.returncode, "LOGGED ok" in r.stdout, "RESTORED" in r.stdout), (0, True, False), r.stdout + r.stderr)
+                self.assertIn("brcm-setup infra add", r.stdout)
+
+    def test_any_other_failed_start_goes_back(self):
+        # A product that is set up and does not come up, or a gateway that ended some other way.
+        cases = [(f"VC_HOST=\nLOGS_HOST=auto\n{key}=x.lab\n", "2") for key in ("VC_HOST", "NSX_HOST", "OPS_HOST", "API_HOST", "AVI_HOST", "NI_HOST", "VDEFEND_HOST", "LOGS_HOST", "LOGS_OPS_HOST")]
+        for settings, code in cases + [("VC_HOST=\n", "1"), ("VC_HOST=\n", "")]:
+            with self.subTest(settings=settings, code=code):
+                r = self.run_block(settings, code=code)
+                self.assertEqual((r.returncode, "LOGGED failed-health" in r.stdout, "RESTORED" in r.stdout), (1, True, True), r.stdout + r.stderr)
+
+    def test_one_that_answers_is_served_whatever_the_file_says(self):
+        # Logs through its own Operations account, a key with a space before it: the gateway reads more ways than no_product does.
+        r = self.run_block(" VC_HOST = vc.lab\n", healthy=True)
+        self.assertEqual((r.returncode, "Serving abc1234" in r.stdout, "infra add" in r.stdout), (0, True, False), r.stdout + r.stderr)
+
+    def test_the_keys_are_the_gateways(self):
+        with open(os.path.join(HERE, "..", "..", "gateway", "src", "brcm_mcp", "backends.py"), encoding="utf-8") as fh:
+            hosts = set(re.findall(r'host_env="(\w+)"', fh.read()))
+        with open(LIB, encoding="utf-8") as fh:
+            keys = set(re.search(r"no_product\(\) \{.*?for key in ([\w ]+);", fh.read(), re.S)[1].split())
+        self.assertEqual(keys, hosts | {"OPS_HOST", "LOGS_OPS_HOST"})
+
+
 class TestDeployOva(unittest.TestCase):
     """deploy-ova.sh start to end with ovftool, ping, curl and getent stubbed; the products are a TLS server on 127.0.0.1."""
 
@@ -825,10 +870,28 @@ class TestDeployOva(unittest.TestCase):
     def test_the_network_is_read_from_an_ovf_tool_9_and_the_vm_is_deployed(self):
         for net, old in (("seg-test", ""), ("VM Network", ""), ("VM Network", "1")):      # 9.x, 9.x, 4.x
             with self.subTest(net=net, old=old):
-                r, text = self.deploy(net=net, YES="1", OLD_OVFTOOL=old)
+                r, text = self.deploy("PRODUCT_VC_HOST=vc9.lab\nPRODUCT_VC_USER=ro\n", net=net, YES="1", OLD_OVFTOOL=old, PRODUCT_VC_PASSWORD="x",
+                                      SKIP_LOGIN_CHECK="1")
                 self.assertEqual(r.returncode, 0, text)
                 self.assertIn("endpoint answers", text)
                 self.assertIn(f"--net:{net}=target", self.args())
+
+    def test_with_no_product_it_waits_for_ssh_and_says_what_is_next(self):
+        # 12-30: a good VM with the product fields blank ended in five minutes of waiting and a warning.
+        with open(os.path.join(self.tmp, "bin", "timeout"), "w") as fh:
+            fh.write('#!/bin/sh\nexit "${PORT_22:-0}"\n')
+        os.chmod(fh.name, 0o755)
+        for env, rc, said, unsaid in (({}, 0, "SSH answers", "[WARN]"), ({"PORT_22": "1"}, 1, "SSH (22) does not answer", "brcm-setup infra add")):
+            with self.subTest(env=env):
+                r, text = self.deploy(YES="1", WAIT_SECS="5", **env)
+                self.assertEqual(r.returncode, rc, text)
+                self.assertIn(said, text)
+                self.assertNotIn(unsaid, text.replace("[WARN]\033[0m vm.lab is not in DNS", ""))
+                self.assertNotIn("endpoint answers", text)
+                self.assertEqual("ssh -t root@192.0.2.9 brcm-setup infra add" in text, rc == 0)       # without a terminal it asks nothing and stops
+        r, text = self.deploy("SSH_ENABLED=false\n", YES="1", PORT_22="1")
+        self.assertEqual(r.returncode, 0, text)
+        self.assertIn("on the VM console in vCenter and run: brcm-setup infra add", text)
 
     def test_no_network_name_says_so_instead_of_ending_without_a_word(self):
         r, text = self.deploy(net="", YES="1")

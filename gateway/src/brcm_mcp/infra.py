@@ -480,9 +480,9 @@ def kind_label(host: str, release: str = "") -> str:
 # vCenter by its version (or 레거시), one kind of object, and a list or a count of it -- so an upgrade, a document, a "말고", a period and every other
 # word keep the answer they had. "vSphere 8" and a bare "8.0 호스트" may be the hosts' own ESXi version: those are only told whose answer it is.
 _VC_WORD = r"(?:vcenter|브이센터)(?:\s*(?:서버|server))?"
-_VC_NUMBER = r"(?P<{0}>[6-9](?:\.\d{{1,2}})?)(?:\.x)?(?:\s*버전)?"
+_VC_NUMBER = r"(?P<{0}>[6-9](?:\.\d{{1,2}}){{0,2}})(?:\.x)?(?:\s*버전)?"
 _LISTED = (r"\s*(?:(?:에|에서|의|에\s*있는)\s+|\s)(?P<ask>(?:(?:켜진|꺼진)\s*)?(?:vms?|가상\s*머신|(?:esxi\s*)?호스트|클러스터|데이터\s*스토어)\s*(?:은|는|이|가|들)?\s*"
-           r"(?:목록|리스트|(?:총\s*)?(?:몇\s*(?:대|개)|개수|수|대수)|용량)(?:\s*(?:을|를|은|는|이|가))?(?:\s*(?:야|예요|이야|인가요|인지|있어요?|있나요?|있습니까|있는지|돼요?))?"
+           r"(?:목록|리스트|총\s*(?:메모리|v?cpu|코어)|(?:메모리|v?cpu|코어)\s*(?:합계|총합|총량)|(?:총\s*)?(?:몇\s*(?:대|개)|개수|수|대수)|용량|(?:을|를)?\s*(?:좀\s*)?(?=(?:보여|알려)\s*(?:줘|주)))(?:\s*(?:을|를|은|는|이|가))?(?:\s*(?:야|예요|이야|인가요|인지|있어요?|있나요?|있습니까|있는지|돼요?))?"
            r"(?:\s*(?:좀\s*)?(?:(?:보여|알려)\s*(?:줘요?|주세요|줄래요?)|(?:조회|확인)(?:\s*해\s*(?:줘요?|주세요))?))?)\s*[?.!~]*")
 _BY_VERSION = re.compile(rf"\s*(?:(?P<vc>{_VC_WORD}\s*(?:버전\s*)?{_VC_NUMBER.format('a')}|{_VC_NUMBER.format('b')}\s*{_VC_WORD}|(?:레거시|legacy)\s*{_VC_WORD})"
                          rf"|vsphere\s*(?:버전\s*)?{_VC_NUMBER.format('c')}|(?P<d>[6-9]\.\d))(?={_LISTED})", re.I)
@@ -518,6 +518,21 @@ async def of_version(asked: ByVersion, estate: List["Infra"]) -> Tuple[List["Inf
         await read_rows(estate)
     hits = [i for i in estate if any(_is_version(known_release(s.host), asked.said) for s in i.sites)]
     return hits, all(known_release(s.host) for i in estate for s in i.sites)
+
+
+def none_of_version(asked: ByVersion, estate: List["Infra"], sure: bool) -> str:
+    """What is said over the default vCenter's answer where no vCenter is of the version asked: its VMs were shown as that one's (sweep of 12-29).
+    "" for "8.0 호스트 목록", which may be the hosts' own ESXi version, and where nothing was read of any."""
+    if not asked.vcenter and re.search(r"호스트", asked.ask):
+        return ""
+    known = [(s.host, known_release(s.host)) for i in estate for s in i.sites if s.host and known_release(s.host)]
+    if asked.said and not known:
+        return ""
+    said = f"{asked.said}{'' if '.' in asked.said else '.x'}" if asked.said else "레거시"
+    have = ", ".join(f"{_short(h)} {'.'.join(r.split('.')[:max(2, asked.said.count('.') + 1)])}" for h, r in known[:4]) + (" 등" if len(known) > 4 else "")
+    none = f"{said} vCenter 는 등록돼 있지 않습니다{f'(등록된 vCenter: {have})' if have else ''}." if sure else \
+        f"버전을 읽은 vCenter({have}) 가운데 {said} 은(는) 없고, 버전을 읽지 못한 vCenter 가 있습니다."
+    return f"{none} 아래는 기본 vCenter 에서 읽은 것입니다."
 
 
 def infra_of(host: str, estate: List["Infra"]) -> Optional["Infra"]:

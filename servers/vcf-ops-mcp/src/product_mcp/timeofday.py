@@ -10,6 +10,7 @@ _asks_hour_profile, _mask_series, _hour_profile …)은 얇은 위임으로 남�
 """
 from __future__ import annotations
 
+from contextvars import ContextVar
 import datetime as _dt
 import re
 import sys
@@ -711,11 +712,58 @@ def _hour_to_now(text: str) -> str:
     return f"{text[:begin]}{'오늘' if today else '어제'} {at // 60}시" + (f" {at % 60}분" if at % 60 else "") + f"부터 지금까지{text[m.end():]}"          # "9시~지금까지" 는 0시~9시로 읽혔다 / was read as 00:00 to 09:00
 
 
+# "어제 밤 12시" 는 그 밤이 끝나는 자정, 곧 다음 날 0시다: 낮 12시로 읽었다(159 12-29). "낮 12시"·"정오"·"새벽 12시" 는 전부터 제대로 읽는다. 시각이 둘이면 범위로 이미 읽는다.
+# That night's midnight, 0:00 of the next day; it was read as noon. A sentence with two clocks is a range, which was read rightly.
+_NIGHT_TWELVE = re.compile(r"(?<![가-힣\d-])(?:(?P<word>어제|그제|그저께)|(?P<iso>20\d\d-\d\d-\d\d)|(?P<y>20\d\d\s*년\s*)?(?P<mo>\d{1,2})\s*월\s*(?P<d>\d{1,2})\s*일)(?:의)?\s*밤\s*(?:에\s*)?12(?:\s*시(?!간)|(?=:[0-5]\d))(?P<to>\s*까지)?")
+
+
+_AROUND = re.compile(r"\s*(?:에\s*)?(?:전후|앞뒤)(?:로|에|의)?(?![가-힣])")
+
+
+def night_twelve(request: str) -> str:
+    text = request or ""
+    m = _NIGHT_TWELVE.search(text)
+    if m is None or len(re.findall(r"\d\s*시(?!간)|\d:[0-5]\d", text)) != 1 or not m["to"] and re.match(r"\s*(?::?[0-5]?\d\s*분?|반)?\s*(?:이전|전(?!후)|직전|까지|부터(?!\s*(?:지금|현재)\s*까지).*까지)", text[m.end():]):
+        return text                                         # "밤 12시 이전", "12시 30분까지": 어디서부터인지 모른다 / from when is not said
+    if m["to"] and m["word"]:
+        return f"{text[:m.start()]}{re.sub(r'밤.*', '', m[0]).rstrip()} 24시까지{text[m.end():]}"
+    if m["word"]:
+        day = "오늘" if m["word"] == "어제" else "어제"
+        around = _AROUND.match(text, m.end())
+        if around:                                          # 0시부터만 읽었다: 자정의 앞뒤 한 시간 / only what is after it was read
+            return f"{text[:m.start()]}{m['word']} 23시부터 {day} 1시까지{text[around.end():]}"
+    else:
+        today = _dt.datetime.fromtimestamp(time.time(), KST).date()
+        try:
+            said = _dt.date.fromisoformat(m["iso"]) if m["iso"] else _dt.date(int(m["y"][:4]) if m["y"] else today.year, int(m["mo"]), int(m["d"]))
+            if said > today and not (m["iso"] or m["y"]):
+                if (said - today).days <= 180:
+                    return text                             # 아직 오지 않은 날 / a day to come
+                said = said.replace(year=said.year - 1)
+        except ValueError:
+            return text                                     # in no calendar: said by the reader of dates
+        if said == today:
+            return text if m["to"] else f"{text[:m.start()]}오늘 밤 12시{text[m.end():]}"           # 아직 오지 않았다고 답한다 / answered as one to come, as "오늘 밤 12시" is
+        if m["to"]:
+            return f"{text[:m.start()]}{re.sub(r'밤.*', '', m[0]).rstrip()} 24시까지{text[m.end():]}"
+        next_day = said + _dt.timedelta(days=1)
+        day = f"{f'{next_day.year}년 ' if m['y'] or m['iso'] else ''}{next_day.month}월 {next_day.day}일"
+    return f"{text[:m.start()]}{day} 0{'' if text[m.end():m.end() + 1] == ':' else '시'}{text[m.end():]}"
+
+
+# 고쳐 쓰기 전의 말: 기간을 쓰지 않은 답이 "요청한 기간('어제 밤 12시')은 …" 이라고 말할 때 쓴다. / The words before they were rewritten, for the line that says the period was not used.
+NIGHT_SAID: ContextVar[str] = ContextVar("night_twelve_said", default="")
+
+
+def night_twelve_said(request: str) -> str:
+    return _NIGHT_TWELVE.search(request)[0].strip() if night_twelve(request or "") != (request or "") else ""
+
+
 def as_read(request: str) -> str:
     """기간 읽기가 아는 꼴로 쓴 문장: 어젯밤의 시각, 점으로 쓴 날짜. "2026.12.21 9시~18시" 는 날짜를 못 보고 오늘의 9시~18시였다. / The sentence with last night's hours
     and a dotted date as the readers know them: the date in "2026.12.21 9시~18시" was not seen, so today's hours were read."""
     dotted = re.sub(r"(?<![\w.])(20\d\d)\.\s?(1[0-2]|0?[1-9])\.\s?(3[01]|[12]\d|0?[1-9])(?![\d.]*\d)\.?(?![a-z-])", lambda m: f"{m[1]}-{int(m[2]):02d}-{int(m[3]):02d}", _utc_as_kst(re.sub(r"\s{2,}", " ", request or "")), flags=re.I)
-    dotted = night_to_today(dotted)
+    dotted = night_to_today(night_twelve(dotted))
     dotted = _days_kept(_of_a_meeting(_hour_to_now(_next_day_dated(_into_the_morning(_both_ends(dotted)), _dt.datetime.fromtimestamp(time.time(), KST)))))
     if filters_hours(dotted) or CLOCKS.search(dotted) or re.search(r"평일|주중|주말", dotted) and not re.search(r"알림|알람|경보|alert|alarm", dotted, re.I):       # 알림은 요일로 거르지 않는다 / alerts are filtered by no weekday
         rest = _HOURS_WORD.sub(" ", _OFF_BUSINESS.sub(" ", CLOCKS.sub(" ", _BARE_LENGTH.sub(" ", dotted))))

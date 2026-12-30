@@ -761,6 +761,11 @@ def unread_stretch(request: str, now: Optional[int] = None) -> Tuple[str, bool]:
     "금요일 저녁부터 월요일 아침까지" was answered over the last 24 hours and "월요일부터 수요일까지 매일 9시~18시" over today's 9 to 18: the caller
     asks back, since lines of another period look like the ones asked for."""
     now = now if now is not None else now_ms()
+    minute = _NO_MINUTE.search(request or "")
+    if minute:
+        return minute[0], False                         # "9시 99분": no such time, and the readers below raised on it
+    if not _day_not_read(request or "", dt.datetime.fromtimestamp(now / 1000, tz=KST).date()):
+        request = dated(request, now)
     text, learnt = _learnt(request, now)
     if not learnt:
         return timewin_before.unread_stretch(request, now)
@@ -996,19 +1001,181 @@ def _calendar_month(request: str, end: int) -> Optional[Tuple[int, int, str]]:
     return _ms(start), min(_ms(until), end), how + (" 1일부터 지금까지" if until > now else " 한 달")
 
 
+# "지난달 20일 로그" was the last 20 days, "11월 한 달" the last 24 hours, and "크리스마스 에러 로그" as well (159 sweep, 12-29, fourth round). Each is written as the date or the month
+# it is, before any reader sees it, so that all of them read it as they read "11월 20일" and "11월".
+_DAY_OF_MONTH = re.compile(r"(?<![가-힣\w.])(?P<rel>(?:지지난|저저번|지난|저번|이번|다음)\s*달|전월|금월|당월)(?:의)?\s*(?P<d>3[01]|[12]\d|0?[1-9])\s*일"
+                           r"(?!\s*(?:간(?!밤)|동안|치(?![가-힣])|이상|이내|연속|째|넘|마다|정도))")
+_ONE_WHOLE_MONTH = re.compile(r"(?P<month>(?<![가-힣\w.])(?:(?:지난|저번|이번)\s*달|전월|금월|당월|(?:1[0-2]|0?[1-9])\s*월))\s*한\s*달(?:\s*(?:동안|내내|간(?=의|\s|$)))?(?!\s*(?:전|뒤|후|이상|이내|넘|쯤|정도|마다))(?=의|에|\s|$|[,.?!])")
+# The holidays of one date in every year. Those of the lunar calendar have none, and a run of days ("크리스마스 연휴") is no one day: said not to be read.
+_HOLIDAYS = {"크리스마스이브": (12, 24), "성탄전야": (12, 24), "christmaseve": (12, 24), "크리스마스": (12, 25), "성탄절": (12, 25), "christmasday": (12, 25), "christmas": (12, 25), "신정": (1, 1), "새해첫날": (1, 1),
+             "삼일절": (3, 1), "3.1절": (3, 1), "근로자의날": (5, 1), "노동절": (5, 1), "어린이날": (5, 5), "현충일": (6, 6), "제헌절": (7, 17), "광복절": (8, 15), "개천절": (10, 3), "한글날": (10, 9)}
+_HOLIDAY_NAMES = (r"크리스마스\s*이브|성탄\s*전야|크리스마스|성탄절|신정|새해\s*첫\s*날"
+                  r"|삼일절|3\.1절|근로자의\s*날|노동절|어린이날|현충일|제헌절|광복절|개천절|한글날|christmas(?:\s+(?:eve|day))?(?![a-z0-9_.-])")
+_HOLIDAY = re.compile(rf"(?<![가-힣A-Za-z0-9_.-])(?P<day>{_HOLIDAY_NAMES})(?:\s*(?:당일|날))?"
+                      r"(?!\s*(?:연휴|전날|전야|다음\s*날|이튿날|주간|주말|시즌|기간|특수|때마다|마다|이벤트\s*(?:서버|페이지)))(?=\s|에|의|은|는|날|랑|이랑|와|과|하고|부터|까지|이후|$|[,.?!~])", re.I)
+_NO_DATE = re.compile(r"(?<![가-힣A-Za-z0-9_.-])(?:(?:(?:설날?|추석|크리스마스|성탄절|신정|구정)\s*)?연휴|설날|추석|한가위|구정|부처님\s*오신\s*날|석가\s*탄신일|명절|" + _HOLIDAY_NAMES
+                      + r")(?=\s|에|의|은|는|때|날|부터|까지|이후|전날|$|[,.?!~])", re.I)
+
+
+# What makes the day said not the one asked of, or not the only one: "빼고", "이전", "사흘 전", "랑 21일".
+_NOT_THAT_DAY = re.compile(r"\s*(?:에\s*(?:난|뜬|발생한|나온)|에|의|자)?\s*(?:(?:에러|오류|경고)\s*)?(?:로그|기록|메시지|이벤트|에러|오류|것|거|건|날)\s*(?:들)?\s*(?:은|는|이|가|을|를|만)?\s*(?:말고|빼고|빼|뺀|제외|아닌|아니|이외|외(?=[에의\s]))"
+                           r"|\s*(?:에|은|는|이|가|을|를|만|의|자|날|당일)?\s*(?:되기\s*(?:이?전|직전)|전후|앞뒤|전날|다음\s*날|이튿날|익일|말고|빼고|빼|뺀|제외하고|제외|아닌|아니|이외|외(?=[에의\s])|이전|전(?=\s|에|까지|의|부터|$)|사이|대비|보다"
+                           r"|(?:하루|이틀|사흘|나흘|며칠|일주일|\d{1,3}\s*(?:일|주일?|시간|개월|달))\s*(?:이?전|이?후|뒤|동안|간)|(?:이랑|랑|와|과|하고|및|,)\s*(?:(?:\d{1,2}\s*월\s*)?\d{1,2}\s*일|어제|오늘|그제|이브|크리스마스|[월화수목금토일]요일))", re.I)
+_NOT_FROM_IT = re.compile(r"(?<![a-z])(?:since|before|until|till|except|excluding|without|not|after|by|from)\s+(?:the\s+)?$", re.I)
+_ENDS_THERE = re.compile(r"\s*(?:에|의)?\s*(?:까지|부터|이후|후(?![가-힣])|뒤)")
+_ANOTHER_DAY = re.compile(r"어제|오늘|그제|그저께|(?<![\d월])\s\d{1,2}\s*일(?![가-힣]*\s*(?:간|동안))|[월화수목금토일]요일|비교|대비")
+# The year a holiday or a date is said to be of. Only these three are read, and right before it; "지난 크리스마스" is the last one past, as it is with no word.
+_ITS_YEAR = re.compile(r"(?:(?P<read>올해|금년|작년|지난해|\d{4}\s*년)|(?P<this>이번)|(?P<last>지난(?:번)?|last)|(?P<other>재작년|내년|후년|내후년|다음|next|this|\d+\s*년\s*(?:전|후)|몇\s*년\s*전|(?<![\d.])(?:20)?\d\d\s*년?))(?:의)?\s*$", re.I)
+# "christmas 2025 errors": a year not written as one was dropped, and the last Christmas shown.
+_BARE_YEAR = re.compile(r"(?<![\w.:/-])(?:20\d\d(?![\w.:/-]|\s*(?:년|건|개|줄))|\d\d\s*년(?!\s*(?:전|후|간|동안)))")
+_DATE_SAID = re.compile(r"(?<![\d.])(?:1[0-2]|0?[1-9])\s*월\s*(?:3[01]|[12]\d|0?[1-9])\s*일")
+_DATE_LEFT_OUT = re.compile(r"\s*(?:은|는|을|를|만)?\s*(?:말고|빼고|빼|뺀|제외하고|제외)")
+# "11월 20일 이전", "2026-11-20까지": only an end, and that day alone was read. "전 호스트" is every host.
+_ONLY_AN_END = re.compile(r"\s*(?:은|는|의|에)?\s*(?:되기\s*(?:이?전|직전)|전후|앞뒤|직전|이전(?!한|된|할|하[는던다고면여]|되[는던다고면어었]|됐|했|\s*(?:작업|중(?![가-힣])|완료|실패|된|되는|하는|하던|후(?![가-힣])|대상|절차|계획|(?i:vmotion|migration)))|까지|전(?:에|의|까지|(?![가-힣])" + _TO_THE_END + r"))")
+_A_DATE = re.compile(_DATE_SAID.pattern + r"|(?<![\w.:/-])20\d\d-\d\d-\d\d(?![0-9A-Za-z_:/-])")
+# "에서" is a start only behind a time: "esx08 에서 11월 20일까지" has none.
+_A_START = re.compile(r"부터|[~∼〜]|(?:\d\s*[일월시]|\d-\d\d|달|주|요일|어제|그제|그저께|오늘|크리스마스|신정)\s*에서")
+_HOLIDAY_ASIDE = re.compile(r"\s*(?:은|는|을|를)?\s*(?P<how>말고|빼고|제외하고|대비|보다)")
+_YEAR_NOT_READ = re.compile(r"(?:재작년|내년|후년)(?:의)?\s*$")
+_NO_MINUTE = re.compile(r"\d{1,2}\s*시(?!간|작|스)\s*(?:[6-9]\d)\s*분")
+
+
+def _holiday(text: str) -> "Optional[re.Match[str]]":
+    found = [m for m in _HOLIDAY.finditer(text) if not len(_QUOTE.findall(text[:m.start()])) % 2]
+    return found[0] if len(found) == 1 else None
+
+
+def _day_not_read(text: str, today: dt.date) -> str:
+    """The day said in a way that is not read: the day itself was shown for "빼고 …", "… 이전" and a holiday of another year."""
+    if len(text) > 300:
+        return ""
+    bad = _NO_MINUTE.search(text)
+    if bad:
+        return bad[0]
+    for m in _DATE_SAID.finditer(text):
+        aside, year = _DATE_LEFT_OUT.match(text, m.end()), _YEAR_NOT_READ.search(text[:m.start()])
+        if aside or year:
+            return text[year.start() if year else m.start():aside.end() if aside else m.end()].strip()
+    holiday = _holiday(text)
+    for m in list(_DAY_OF_MONTH.finditer(text)) + ([holiday] if holiday else []):
+        aside = _NOT_THAT_DAY.match(text, m.end())
+        start = _A_START.search(text[:m.start()])
+        if not aside and not start:
+            aside = re.compile(r"\s*까지").match(text, m.end())
+        if aside:
+            return text[m.start():aside.end()].strip()
+        before = _NOT_FROM_IT.search(text[:m.start()])
+        if before:
+            return text[before.start():m.end()].strip()
+    if holiday:
+        head = text[:holiday.start()]
+        year = _ITS_YEAR.search(head)
+        if year and year["this"]:
+            month, day = _HOLIDAYS[re.sub(r"\s+", "", holiday["day"]).lower()]
+            past = min((today - dt.date(y, month, day)).days for y in (today.year, today.year - 1) if dt.date(y, month, day) <= today)
+            if past > 60:
+                return text[year.start():holiday.end()].strip()          # the one to come, or the one past: not told by the word
+        elif year and year["other"] or _BARE_YEAR.search(head) or _BARE_YEAR.search(text[holiday.end():]) or not (year and year["read"]) and (_YEAR_WORD.search(text) or re.search(r"\d{4}\s*년", text)):
+            return text[year.start() if year else holiday.start():holiday.end()].strip()
+    return ""
+
+
+def dated(request: str, now: Optional[int] = None) -> str:
+    text = request or ""
+    if len(text) > 300 or not (_DAY_OF_MONTH.search(text) or _ONE_WHOLE_MONTH.search(text) or _HOLIDAY.search(text)):
+        return request
+    if _DAY_OF_MONTH.search(text):
+        read = _read_window(in_digits(text), now, 24)[2]
+        if not read.startswith("기본 ") and _DAY_OF_MONTH.search(read):
+            return request                                  # "지난달 20일 이후", "11월 20일부터 이번 달 30일까지": read as it stands
+    today = dt.datetime.fromtimestamp((now if now is not None else now_ms()) / 1000, tz=KST).date()
+    month = _ONE_WHOLE_MONTH.sub(lambda m: m["month"], text)
+
+    def day(m: "re.Match[str]") -> str:
+        word = re.sub(r"\s+", "", m["rel"])
+        back = {"지지난달": 2, "저저번달": 2, "지난달": 1, "저번달": 1, "전월": 1, "다음달": -1}.get(word, 0)
+        at = today.year * 12 + today.month - 1 - back
+        try:
+            said = dt.date(at // 12, at % 12 + 1, int(m["d"]))
+        except ValueError:
+            return m[0]
+        # The year only where it is another one: "12월 30일부터" in January is read as that day alone.
+        return m[0] if said > today else f"{f'{said.year}년 ' if said.year != today.year else ''}{said.month}월 {said.day}일"
+
+    def holiday(m: "re.Match[str]") -> str:
+        month_, day_ = _HOLIDAYS[re.sub(r"\s+", "", m["day"]).lower()]
+        year = "" if (month_, day_) <= (today.month, today.day) or _YEAR_WORD.search(text) or re.search(r"\d{4}\s*년", text) else f"{today.year - 1}년 "
+        return f"{year}{month_}월 {day_}일"
+    out = month if len(_ONE_WHOLE_MONTH.findall(text)) == 1 else text
+    if not _YEAR_WORD.search(out):
+        out = _DAY_OF_MONTH.sub(day, out)
+    one = _holiday(out)
+    return re.sub(r"이번\s*$", "", out[:one.start()]) + holiday(one) + out[one.end():] if one else out
+
+
+def undated(request: str) -> str:
+    """The day the sentence says that `dated` could not write as a date: to come, in no calendar, or with a date of its own each year."""
+    m = _DAY_OF_MONTH.search(request or "") or _NO_DATE.search(request or "") if len(request or "") <= 300 else None
+    return "" if m is None or len(_QUOTE.findall(request[:m.start()])) % 2 else m[0].strip()
+
+
 def parse_window(request: str, now: Optional[int] = None,
                  default_hours: int = 24) -> Tuple[int, int, str]:
     """(start ms, end ms, how it was read)."""
     now = now if now is not None else now_ms()
+    today = dt.datetime.fromtimestamp(now / 1000, tz=KST).date()
+    aside = _day_not_read(request or "", today)
+    if aside:
+        holiday = _holiday(request)
+        turn = _HOLIDAY_ASIDE.match(request, holiday.end()) if holiday else None
+        rest = f"{request[:holiday.start()]} {request[turn.end():]}" if holiday and turn and not _ITS_YEAR.search(request[:holiday.start()]) else ""      # "작년 크리스마스 말고 11월 20일": of which year the date is, is not told
+        if rest:
+            # "크리스마스 말고 어제 오류": the time that is left is the one asked of.
+            a, b, how = parse_window(rest, now, default_hours)
+            if not _default((a, b, how)):
+                month, of = _HOLIDAYS[re.sub(r"\s+", "", holiday["day"]).lower()]
+                there = any(a < _ms(dt.datetime(y, month, of, tzinfo=KST)) + DAY and _ms(dt.datetime(y, month, of, tzinfo=KST)) < b for y in (today.year - 1, today.year))
+                compared = turn["how"] in ("대비", "보다")
+                said = request[holiday.start():turn.end()].strip()
+                return a, b, how + (f"; '{said}' 은(는) 비교하지 않음" if compared else f"; '{said}' 은(는) 적용하지 않음(not left out)" if there else "")
+        return now - default_hours * 3600 * 1000, now, f"기본 {default_hours}시간(default); '{aside}' 은(는) 읽지 못함(not read)"
+    said, request = request or "", dated(request, now)
+    left = undated(request)
+    day = _holiday(said) if left == "" and request != said and len(said) <= 300 else None
+    if left and _DAY_OF_MONTH.search(left):
+        read = _read_window(in_digits(request), now, default_hours)
+        if not _default(read) and _DAY_OF_MONTH.search(read[2]):
+            return read
+        return now - default_hours * 3600 * 1000, now, f"기본 {default_hours}시간(default); '{left}' 은(는) 읽지 못함(not read)"      # its "30일" is no length
     a, b, how = _read_window(in_digits(request), now, default_hours)
+    one = day or (_DAY_OF_MONTH.search(said) if request != said and len(said) <= 300 else None)
+    if one and how == "그날 하루" and (_ENDS_THERE.match(said, one.end()) or _ANOTHER_DAY.search(f"{said[:one.start()]} {said[one.end():]}")):
+        # The one day alone was read of "지난달 20일이랑 21일", "크리스마스와 어제 비교".
+        return now - default_hours * 3600 * 1000, now, f"기본 {default_hours}시간(default); '{one[0].strip()}' 은(는) 읽지 못함(not read)"
+    part = _PART_ALONE.match(said[one.end():].lstrip("에의 ")) if one and how == "그날 하루" else None
+    if how == "그날 하루":
+        for m in _A_DATE.finditer(request):
+            end = _ONLY_AN_END.match(request, m.end())
+            if end:                                         # with a start too ("배포부터 11월 20일까지"): it was not read, or how would be the stretch
+                return now - default_hours * 3600 * 1000, now, f"기본 {default_hours}시간(default); '{request[m.start():end.end()].strip()}' 은(는) 읽지 못함(not read)"
+    if day and not how.startswith("기본 "):
+        # Which day was read, for the reader and for the gateway (backends.logs_reads_period); the year where it is another one.
+        month, of = _HOLIDAYS[re.sub(r"\s+", "", day["day"]).lower()]
+        year = re.search(rf"(\d{{4}})년 {month}월 {of}일", request)
+        its = int(year[1]) if year else today.year - 1 if re.search(r"작년|지난해", said[:day.start()]) else today.year
+        shown = f"{day['day']}({f'{its}년 ' if its != today.year else ''}{month}월 {of}일)"
+        written = re.search(rf"(?:\d{{4}}년\s*|작년\s*|지난해\s*|올해\s*|금년\s*)?{month}월 {of}일", how)
+        how = f"{shown} 하루" if how == "그날 하루" else how.replace(written[0], shown, 1) if written else f"{how}; {shown}"
+    if part:
+        how += f"; '{part[0]}' 은(는) 몇 시인지 읽지 못함"                        # "크리스마스 밤": all of that day, as "월요일 밤"
     if how == f"기본 {default_hours}시간(default)":
         whole = _calendar_month(request, now)
         if whole:
             return whole
         # Of a sentence with two times, which is asked of is not judged (_learnt): it is read, and said, as before.
         unread = (_MONTH_WORD.search(request or "") or _YEAR_WORD.search(request or "")) if len(request or "") <= 300 and len(phrases.phrases(request)) < 2 else None
-        if unread:
-            how += f"; '{unread[0].strip()}' 은(는) 읽지 못함(not read)"
+        if left or unread:
+            how += f"; '{left or unread[0].strip()}' 은(는) 읽지 못함(not read)"
     quarter = _QUARTER.search(request or "") if how.startswith("기본 ") or how == "지난 1시간" else None
     return a, b, how + (f"; '{quarter[0].strip()}' 은(는) 읽지 못함(quarter not read)" if quarter else "")
 
